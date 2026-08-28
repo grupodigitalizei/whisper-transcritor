@@ -56,6 +56,16 @@ def _magic_ok(path: str, esperado_video: bool) -> bool:
         return not esperado_video
     if head[:8] == b"\x89PNG\r\n\x1a\n":             # PNG
         return not esperado_video
+    if head[:6] in (b"GIF87a", b"GIF89a"):          # GIF
+        return not esperado_video
+    # WebP é o que o CDN do Instagram serve na maior parte das fotos hoje, e
+    # AVIF/HEIC aparecem no Facebook — sem estes três, foto de carrossel era
+    # baixada e descartada como "assinatura não confere".
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return not esperado_video
+    if head[4:8] == b"ftyp" and head[8:12] in (b"avif", b"avis", b"heic",
+                                               b"heix", b"hevc", b"mif1"):
+        return not esperado_video
     if head[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"skip"):   # MP4/MOV
         return True
     if head[:4] == b"\x1aE\xdf\xa3":                # Matroska/WebM

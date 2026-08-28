@@ -180,6 +180,138 @@ def save_dataset(probe_result):
     return ds_id, path
 
 
+# Extensões que reconhecemos como imagem ao nomear o que veio do CDN.
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic"}
+
+
+def _melhor_imagem(entry):
+    """URL da maior imagem de um item.
+
+    O extractor do Instagram NÃO transforma foto em `format` — ele joga as
+    variantes de `image_versions2` em `thumbnails` e, se o post não tiver
+    vídeo nenhum, levanta "There is no video in this post". Por isso um post
+    de foto (ou o item-foto de um carrossel) só é alcançável por aqui.
+    """
+    thumbs = [t for t in (entry.get("thumbnails") or []) if t.get("url")]
+    if not thumbs:
+        return entry.get("thumbnail")
+    # Ordem explícita em vez de "o último da lista": o extractor inverte a
+    # lista, e depender disso quebra em silêncio se ele parar de inverter.
+    return max(thumbs, key=lambda t: ((t.get("width") or 0) * (t.get("height") or 0),
+                                      t.get("preference") or 0)).get("url")
+
+
+def _ext_de_imagem(url):
+    ext = os.path.splitext((url or "").split("?")[0])[1].lower()
+    return ext if ext in IMAGE_EXTS else ".jpg"
+
+
+def download_all(url, dest=None, audio_only=False, cookies_browser=None,
+                 on_progress=None):
+    """Baixa TODAS as mídias do link, em ordem. Devolve `files` (lista).
+
+    Um post de rede social não é sempre um arquivo: pode ser um carrossel com
+    várias fotos, vários vídeos ou os dois misturados. `download()` pedia
+    `noplaylist`, então trazia só o primeiro item e o resto se perdia em
+    silêncio — e um post só de foto nem chegava a baixar, porque o yt-dlp
+    trata "sem vídeo" como erro.
+
+    Aqui a playlist fica ligada, o erro de "sem vídeo" deixa de ser fatal, e o
+    que sobrou como imagem é baixado do CDN pelo caminho já validado do
+    downloader (allowlist de host, tamanho mínimo, magic bytes).
+    """
+    dest = dest or os.path.join(MEDIA_DIR, "links")
+    os.makedirs(dest, exist_ok=True)
+    from . import downloader
+
+    baixados = []
+
+    def hook(d):
+        if d.get("status") == "downloading" and on_progress:
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            on_progress(d.get("downloaded_bytes", 0), total,
+                        os.path.basename(d.get("filename") or ""))
+        elif d.get("status") == "finished" and d.get("filename"):
+            baixados.append(d["filename"])
+
+    opts = {
+        "outtmpl": os.path.join(
+            dest, "%(playlist_index|0)s_%(extractor_key)s_%(id)s.%(ext)s"),
+        "progress_hooks": [hook],
+        "noplaylist": False,          # o carrossel É a playlist que queremos
+        "ignore_no_formats_error": True,   # post de foto não é falha
+        "format": "bestaudio/best" if audio_only else "bestvideo*+bestaudio/best",
+        "merge_output_format": "mp4",
+    }
+    if audio_only:
+        opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
+                                   "preferredcodec": "mp3"}]
+
+    import time
+    info = None
+    for tentativa in range(3):
+        try:
+            with _ydl(opts, cookies_browser) as ydl:
+                info = ydl.extract_info(url, download=True)
+            break
+        except Exception:
+            info = None
+            if tentativa < 2:
+                time.sleep(2 * (tentativa + 1))
+
+    entradas = []
+    if info:
+        entradas = list(info.get("entries") or [info])
+
+    arquivos = []
+    for i, entrada in enumerate(entradas, 1):
+        if not isinstance(entrada, dict):
+            continue
+        # 1) o yt-dlp já gravou (vídeo, ou áudio extraído dele)
+        caminho = None
+        for d in (entrada.get("requested_downloads") or []):
+            caminho = d.get("filepath") or d.get("_filename") or caminho
+        if caminho and audio_only:
+            mp3 = os.path.splitext(caminho)[0] + ".mp3"
+            if os.path.isfile(mp3):
+                caminho = mp3
+        if caminho and os.path.isfile(caminho):
+            arquivos.append(caminho)
+            continue
+        # 2) não gravou porque é foto — o áudio de uma foto não existe, então
+        #    em audio_only ela é simplesmente pulada.
+        if audio_only:
+            continue
+        img = _melhor_imagem(entrada)
+        if not img:
+            continue
+        nome = _safe(f"{i}_{entrada.get('id') or 'img'}") + _ext_de_imagem(img)
+        alvo = os.path.join(dest, nome)
+        try:
+            downloader.download_media(img, alvo, timeout=120)
+        except Exception:
+            continue          # um item ilegível não pode derrubar o post inteiro
+        arquivos.append(alvo)
+
+    # Sem entries utilizáveis (post privado, extractor quebrado): o navegador
+    # logado ainda resolve. `baixados` cobre o caso do hook ter gravado algo
+    # que não apareceu em requested_downloads.
+    if not arquivos:
+        arquivos = [f for f in baixados if os.path.isfile(f)]
+    if not arquivos:
+        if audio_only:
+            raise RuntimeError("não consegui extrair o áudio dessa URL "
+                               "(tente baixar o vídeo e converter depois)")
+        via_navegador = _download_via_browser(url, dest, on_progress)
+        via_navegador["files"] = [via_navegador["file"]]
+        return via_navegador
+
+    return {"dest": dest, "files": arquivos, "file": arquivos[0],
+            "title": (info or {}).get("title"),
+            "platform": platform_of(info or {}), "via": "yt-dlp",
+            "row": _row(info) if info else None}
+
+
 def _download_via_browser(url, dest, on_progress=None):
     """Plano B: o navegador logado resolve a URL do CDN e o Python baixa.
 

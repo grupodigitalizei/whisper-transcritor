@@ -3686,26 +3686,26 @@ function setAdvType(type) {
   const rotulo = document.getElementById('adv-url-label');
   if (rotulo) {
     rotulo.textContent = ehAuto ? 'Endereço (vídeo, áudio, imagem ou playlist)'
-      : ehImagem ? 'Endereço da imagem'
+      : ehImagem ? 'Endereço da imagem ou do post'
       : (type === 'audio' ? 'URL do áudio ou playlist' : 'URL do vídeo, áudio ou playlist');
   }
   const campo = document.getElementById('adv-url-input');
   if (campo) {
     campo.placeholder = ehImagem
-      ? 'https://site.com/foto.jpg'
+      ? 'https://site.com/foto.jpg ou https://instagram.com/p/...'
       : 'https://youtube.com/watch?v=... ou link de playlist';
   }
 
-  // O texto de ajuda muda: para imagem o link precisa apontar para o ARQUIVO,
-  // não para a página que o exibe — é o erro mais provável aqui.
+  // O texto de ajuda muda conforme o tipo. Vale tanto o endereço do arquivo
+  // quanto o do post: um carrossel vira vários arquivos na Biblioteca.
   const dica = document.getElementById('adv-url-hint');
   if (dica) {
     dica.textContent = ehAuto
       ? 'Descobre sozinho se cada link é vídeo, áudio ou imagem — pode misturar '
-      + 'tipos diferentes na mesma lista.'
+      + 'tipos diferentes na mesma lista. Post com carrossel vem inteiro.'
       : ehImagem
-      ? 'Cole o endereço direto da imagem (terminado em .jpg, .png, .webp…). '
-      + 'Clique com o botão direito na imagem e escolha "Copiar endereço da imagem".'
+      ? 'Vale o endereço direto do arquivo (.jpg, .png, .webp…) ou o link do post. '
+      + 'Se for um carrossel, todas as fotos vêm juntas, numeradas.'
       : '';
     dica.style.display = (ehAuto || ehImagem) ? '' : 'none';
   }

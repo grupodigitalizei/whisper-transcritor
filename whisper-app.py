@@ -2,7 +2,9 @@
 """Whisper Transcritor — FastAPI + HTML frontend"""
 from __future__ import annotations
 import os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess
-from urllib.parse import urlparse, quote
+from urllib.parse import urlparse, quote, urljoin
+from html.parser import HTMLParser
+from html import unescape as html_unescape
 # requests era usado em /api/social/media e no download de imagem sem nunca
 # ter sido importado — a rota levantava NameError ao ser chamada.
 import requests
@@ -3040,19 +3042,40 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None, 
     tmpdir = tempfile.mkdtemp(dir=UPLOAD_DIR)
     try:
         with _download_sem:
-            res = social_medialink.download(url, dest=tmpdir, audio_only=audio_only, on_progress=_prog)
-        src = res["file"]
-        ext = os.path.splitext(src)[1].lower() or (".mp3" if audio_only else ".mp4")
-        fn = existing_filename or f"{task_id[:8]}_social{ext}"
-        if fn != prov:
-            _remove_media_entry(prov)   # nome/ext real difere do provisório
-        state["filename"] = fn
-        os.replace(src, os.path.join(UPLOAD_DIR, fn))
-        title = res.get("title") or os.path.splitext(fn)[0]
-        _mark_pending_visibility(fn, visibility)
-        _save_media(fn, f"{title}{ext}", url=url, is_transcribed=False, status="done", force_name=True)
+            # download_all, não download: um post pode ser um carrossel com
+            # várias fotos/vídeos, e antes só o primeiro item vinha.
+            res = social_medialink.download_all(url, dest=tmpdir, audio_only=audio_only,
+                                                on_progress=_prog)
+        origens = [f for f in (res.get("files") or [res.get("file")]) if f and os.path.isfile(f)]
+        if not origens:
+            raise RuntimeError("o link não devolveu nenhuma mídia")
+
+        # Um item continua com o nome de sempre; um carrossel ganha o sufixo
+        # _1.._N, o mesmo padrão que a aba de Redes Sociais já usa (e que a
+        # limpeza de sidecars em _cleanup_social_sidecars sabe desmontar).
+        base = re.sub(r"_\d+$", "", os.path.splitext(existing_filename)[0]) if existing_filename \
+               else f"{task_id[:8]}_social"
+        titulo_post = res.get("title") or base
+        finais = []
+        for i, src in enumerate(origens, 1):
+            ext = os.path.splitext(src)[1].lower() or (".mp3" if audio_only else ".mp4")
+            fn = f"{base}{ext}" if len(origens) == 1 else f"{base}_{i}{ext}"
+            os.replace(src, os.path.join(UPLOAD_DIR, fn))
+            rotulo = titulo_post if len(origens) == 1 else f"{titulo_post} ({i}/{len(origens)})"
+            _mark_pending_visibility(fn, visibility)
+            _save_media(fn, f"{rotulo}{ext}", url=url, is_transcribed=False,
+                        status="done", force_name=True)
+            finais.append(fn)
+
+        # A entrada provisória só sai depois de os arquivos reais estarem no
+        # catálogo — se sair antes e algo falhar no meio, o item some da tela
+        # sem deixar rastro do erro.
+        if prov not in finais:
+            _remove_media_entry(prov)
+        state["filename"] = finais[0]
+        nome_tarefa = titulo_post if len(finais) == 1 else f"{titulo_post} — {len(finais)} itens"
         _set_task(task_id, status="done", progress=100, phase="done", phase_progress=100,
-                  name=title, filename=fn)
+                  name=nome_tarefa, filename=finais[0], files=finais)
     except Exception as e:
         _cleanup_task_files(os.path.splitext(state["filename"])[0])
         _save_media(state["filename"], "Erro no Download", url=url, is_transcribed=False, status="error")
@@ -3552,6 +3575,154 @@ def _baixar_imagem(url: str, destino_sem_ext: str, on_progress=None) -> tuple[st
         raise RuntimeError(f"Não foi possível baixar: {e}")
 
 
+# Quantas imagens no máximo trazer de uma página. Um post de carrossel tem no
+# máximo 20 no Instagram; o teto existe para o caso de a URL ser uma galeria
+# gigante (ou uma home cheia de <img>), não para limitar carrossel.
+_GALERIA_MAX_ITENS = 40
+
+
+class _ColetorDeImagens(HTMLParser):
+    """Acha as imagens de uma página sem depender de biblioteca externa.
+
+    Duas listas separadas de propósito: `curadas` vem das metatags que o
+    próprio publicador declarou (og:image e irmãs), e é o que um post de
+    carrossel expõe. `soltas` são os <img> do corpo — cheio de logo, avatar e
+    ícone, então só entram em cena se não houver nenhuma metatag.
+    """
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.curadas: list[str] = []
+        self.soltas: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "meta":
+            chave = (a.get("property") or a.get("name") or "").lower()
+            if chave in ("og:image", "og:image:url", "og:image:secure_url",
+                         "twitter:image", "twitter:image:src"):
+                self._add(self.curadas, a.get("content"))
+        elif tag == "link" and "image_src" in (a.get("rel") or "").lower():
+            self._add(self.curadas, a.get("href"))
+        elif tag == "img":
+            # srcset traz a maior variante; o último item costuma ser o maior,
+            # mas a ordem não é garantida — pega o de maior descritor.
+            melhor = a.get("src")
+            if a.get("srcset"):
+                candidatos = []
+                for parte in a["srcset"].split(","):
+                    campos = parte.strip().split()
+                    if campos:
+                        peso = 0
+                        if len(campos) > 1:
+                            try:
+                                peso = float(re.sub(r"[wx]$", "", campos[1]))
+                            except ValueError:
+                                peso = 0
+                        candidatos.append((peso, campos[0]))
+                if candidatos:
+                    melhor = max(candidatos)[1]
+            self._add(self.soltas, melhor)
+
+    @staticmethod
+    def _add(destino, valor):
+        valor = (valor or "").strip()
+        if valor and not valor.startswith("data:") and valor not in destino:
+            destino.append(valor)
+
+
+# Nomes que quase sempre são enfeite da página, não o conteúdo pedido.
+_IMG_DECORATIVA = re.compile(
+    r"(sprite|logo|icon|favicon|avatar|placeholder|pixel|spacer|badge|emoji)", re.I)
+
+
+def _urls_de_imagem_da_pagina(url: str, timeout: int = 20) -> list[str]:
+    """Lista as imagens de uma PÁGINA (carrossel, galeria, post).
+
+    Devolve [] quando não encontra nada — quem chama decide o que dizer ao
+    usuário. Nunca levanta por causa da página em si.
+    """
+    cabecalhos = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+    }
+    try:
+        with requests.get(url, timeout=timeout, headers=cabecalhos, stream=True) as r:
+            _validate_media_url(r.url)
+            r.raise_for_status()
+            # 5 MB de HTML é muito mais do que qualquer página real precisa; o
+            # teto evita puxar um arquivo enorme servido como text/html.
+            base = r.url
+            html = r.raw.read(5 * 1024 * 1024, decode_content=True).decode(
+                r.encoding or "utf-8", errors="replace")
+    except (requests.RequestException, ValueError):
+        return []
+
+    coletor = _ColetorDeImagens()
+    try:
+        coletor.feed(html)
+    except Exception:      # noqa: BLE001 — HTML quebrado não pode derrubar o download
+        pass
+
+    achadas = coletor.curadas or [u for u in coletor.soltas if not _IMG_DECORATIVA.search(u)]
+
+    # JSON-LD costuma listar o carrossel inteiro quando as metatags só trazem a capa.
+    for bloco in re.findall(r'<script[^>]+ld\+json[^>]*>(.*?)</script>', html,
+                            re.S | re.I)[:5]:
+        for candidata in re.findall(r'"(?:contentUrl|image)"\s*:\s*"([^"]+)"', bloco):
+            if candidata not in achadas:
+                achadas.append(candidata)
+
+    resolvidas = []
+    for u in achadas:
+        absoluta = urljoin(base, html_unescape(u))
+        try:
+            _validate_media_url(absoluta)
+        except Exception:   # noqa: BLE001 — endereço interno/inválido é descartado
+            continue
+        if absoluta not in resolvidas:
+            resolvidas.append(absoluta)
+    return resolvidas[:_GALERIA_MAX_ITENS]
+
+
+def _baixar_imagens(url: str, destino_sem_ext: str, on_progress=None) -> list[tuple[str, int]]:
+    """Baixa tudo que o link tem de imagem: um arquivo só ou um carrossel.
+
+    Link direto para o arquivo → uma imagem, com o nome pedido.
+    Link de página → todas as imagens que a página declara, numeradas _1.._N.
+    """
+    try:
+        return [_baixar_imagem(url, destino_sem_ext, on_progress=on_progress)]
+    except RuntimeError as erro_direto:
+        # A única falha que vale reinterpretar é "isso não era um arquivo de
+        # imagem" — nesse caso o link provavelmente é a página que as exibe.
+        if "não devolveu uma imagem" not in str(erro_direto):
+            raise
+        paginas = _urls_de_imagem_da_pagina(url)
+        if not paginas:
+            raise
+
+    resultados = []
+    total = len(paginas)
+    for i, img in enumerate(paginas, 1):
+        alvo = destino_sem_ext if total == 1 else f"{destino_sem_ext}_{i}"
+        try:
+            caminho, tamanho = _baixar_imagem(
+                img, alvo,
+                on_progress=lambda pct, _i=i: on_progress(
+                    ((_i - 1) + pct / 100) / total * 100) if on_progress else None)
+        except RuntimeError:
+            continue      # uma imagem ilegível não derruba o resto do carrossel
+        resultados.append((caminho, tamanho))
+
+    if not resultados:
+        raise RuntimeError(
+            "A página foi lida, mas nenhuma das imagens dela pôde ser baixada. "
+            "Ela pode exigir login ou carregar as fotos só depois de abrir.")
+    return resultados
+
+
 # Tipos aceitos no download. "auto" descobre pela URL/servidor — é o padrão,
 # porque quem cola uma lista de links mista não deveria ter que separar antes
 # o que é vídeo, o que é áudio e o que é imagem.
@@ -3630,6 +3801,25 @@ def _detectar_tipo_de_midia(url: str, timeout: int = 8) -> str:
         return "video"
 
 
+# Como o yt-dlp diz "aqui não tem vídeo". A lista é de mensagens dele, não
+# nossas, então cada entrada é literal do projeto — nada de casar por palavra
+# solta, que pegaria falha de rede ("no route to host") por engano.
+_ERROS_DE_SEM_VIDEO = (
+    "there is no video in this post",
+    "no video formats found",
+    "unsupported url",
+    "no media found",
+    "requested format is not available",
+    "unable to extract video",
+    "no video could be found",
+)
+
+
+def _erro_sugere_imagem(erro: Exception) -> bool:
+    msg = str(erro).lower()
+    return any(marca in msg for marca in _ERROS_DE_SEM_VIDEO)
+
+
 def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
                        subtitles: bool = False, sub_langs: str = "pt,en",
                        auto_subs: bool = False, thumbnail: bool = False,
@@ -3641,6 +3831,7 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
     # "auto": o tipo é resolvido AQUI, dentro da thread, e não no endpoint —
     # assim cada URL de um lote misto descobre o seu próprio tipo, e a consulta
     # de rede não segura a resposta do request.
+    tipo_era_auto = (media_type == "auto")
     if media_type == "auto":
         media_type = _detectar_tipo_de_midia(url)
         _set_task(task_id, detected_type=media_type)
@@ -3677,26 +3868,34 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
                     _remove_media_entry(filename)
                     return
                 base_sem_ext = os.path.join(UPLOAD_DIR, os.path.splitext(filename)[0])
-                caminho, tamanho = _baixar_imagem(
+                # _baixar_imagens, no plural: o link pode ser o arquivo em si
+                # ou a página de um carrossel com várias fotos.
+                baixadas = _baixar_imagens(
                     url, base_sem_ext,
                     on_progress=lambda pct: _set_task(task_id, phase="download",
                                                       phase_progress=pct, progress=pct))
             # O nome final carrega a extensão real descoberta no conteúdo, então
             # a entrada provisória (…​.img) precisa sair do catálogo.
             _remove_media_entry(filename)
-            filename = os.path.basename(caminho)
-            _mark_pending_visibility(filename, visibility)
-            titulo = os.path.basename(urlparse(url).path) or "imagem"
-            _save_media(filename, titulo, url=url, is_transcribed=False, status="done")
+            titulo_base = os.path.basename(urlparse(url).path) or "imagem"
+            nomes = []
+            for i, (caminho, _tam) in enumerate(baixadas, 1):
+                fn = os.path.basename(caminho)
+                _mark_pending_visibility(fn, visibility)
+                rotulo = titulo_base if len(baixadas) == 1 else f"{titulo_base} ({i}/{len(baixadas)})"
+                _save_media(fn, rotulo, url=url, is_transcribed=False, status="done")
+                nomes.append(fn)
             if folder:
                 with _media_lock:
                     media = _load_media()
                     for m in media:
-                        if m.get("file") == filename:
+                        if m.get("file") in nomes:
                             m["folder"] = folder
                     _atomic_write_json(MEDIA_FILE, media)
+            filename = nomes[0]
+            nome_tarefa = titulo_base if len(nomes) == 1 else f"{titulo_base} — {len(nomes)} imagens"
             _set_task(task_id, status="done", progress=100, phase="done",
-                      phase_progress=100, name=titulo, filename=filename)
+                      phase_progress=100, name=nome_tarefa, filename=filename, files=nomes)
             return
 
         def _hook(d):
@@ -3817,6 +4016,19 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
                   name="Download cancelado", filename=filename)
     except Exception as e:
         _cleanup_task_files(os.path.splitext(filename)[0])   # remove partial/.part downloads (finding #5)
+        # O tipo foi ADIVINHADO e a adivinhação era "vídeo": uma página de
+        # fotos cai exatamente aqui, porque o yt-dlp só sabe dizer que não
+        # achou vídeo. Quem escolheu "vídeo" na mão recebe o erro — não
+        # queremos entregar em silêncio algo diferente do que foi pedido.
+        if tipo_era_auto and not is_image and _erro_sugere_imagem(e):
+            _remove_media_entry(filename)
+            _set_task(task_id, detected_type="image")
+            return _run_download_only(
+                task_id, url, "image", quality, subtitles=subtitles, sub_langs=sub_langs,
+                auto_subs=auto_subs, thumbnail=thumbnail, metadata=metadata,
+                audio_lang=audio_lang, existing_filename=None, visibility=visibility,
+                container=container, audio_format=audio_format, resuming=False,
+                folder=folder)
         _save_media(filename, "Erro no Download", url=url, is_transcribed=False, status="error")
         _set_task(task_id, status="error", progress=0, phase="error",
                   name="Erro no Download", error=str(e), filename=filename)
