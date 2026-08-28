@@ -2370,6 +2370,74 @@ async def api_transcribe(
     t.start()
     return {"task_id": task_id, "filename": filename}
 
+@app.post("/api/transcribe-existing")
+async def api_transcribe_existing(request: Request,
+                                  files: str = Form(...),
+                                  model: str = Form("turbo"),
+                                  language: str = Form("pt"),
+                                  task: str = Form("transcribe"),
+                                  filter_fillers: str = Form("false"),
+                                  folder: str = Form("")):
+    """Transcreve arquivos que JÁ estão no disco (Biblioteca de Mídia).
+
+    Diferente de /api/transcribe (que recebe um upload) e de /api/retry (que
+    refaz o pedido original a partir da URL): aqui a mídia já foi baixada e só
+    falta passar pelo Whisper. Sem isto, transcrever um vídeo da Biblioteca
+    exigia baixá-lo de novo.
+
+    `files` vem separado por \\n — nome de arquivo pode conter vírgula.
+    """
+    _validate_transcribe_params(model, task)
+    folder = _validate_folder_name(folder) if folder else ""
+    _ensure_folder_tree(folder)
+
+    pedidos = [_safe_filename(f.strip()) for f in (files or "").split("\n") if f.strip()]
+    if not pedidos:
+        raise HTTPException(400, "Nenhum arquivo informado")
+    if len(pedidos) > _BATCH_MAX_ITEMS:
+        raise HTTPException(400, f"No máximo {_BATCH_MAX_ITEMS} arquivos por vez.")
+
+    iniciados, ignorados = [], []
+    for filename in pedidos:
+        _require_file_access(filename, request)
+        caminho = os.path.join(UPLOAD_DIR, filename)
+        if not os.path.isfile(caminho):
+            ignorados.append({"file": filename, "motivo": "o arquivo não está mais no disco"})
+            continue
+        # Imagem não tem áudio para transcrever, e um arquivo em uso agora
+        # geraria duas gravações concorrentes no mesmo destino.
+        if _media_type_for(filename) not in ("video", "audio"):
+            ignorados.append({"file": filename, "motivo": "não é áudio nem vídeo"})
+            continue
+        if _active_task_for(filename):
+            ignorados.append({"file": filename, "motivo": "já está sendo processado"})
+            continue
+
+        task_id = str(uuid.uuid4())
+        nome_exibicao = _original_media_name_for(filename) or filename
+        _set_task(task_id, status="queued", progress=0,
+                  name=nome_exibicao, filename=filename)
+        # Entra no histórico já como "queued" para aparecer na lista antes de
+        # a thread começar — o mesmo que o upload faz.
+        _save_to_history(filename, {}, model, status="queued", task_id=task_id,
+                         original_name=_result_base(nome_exibicao), folder=folder,
+                         source="library", task_type=task,
+                         filter_fillers=(filter_fillers == "true"))
+        _save_media(filename, nome_exibicao, is_transcribed=True, status="queued")
+        threading.Thread(
+            target=_run_transcription,
+            args=(task_id, caminho, filename, model, language, task,
+                  filter_fillers == "true"),
+            daemon=True).start()
+        iniciados.append({"file": filename, "task_id": task_id})
+
+    if not iniciados:
+        motivo = ignorados[0]["motivo"] if ignorados else "nenhum arquivo compatível"
+        raise HTTPException(400, f"Nada foi enviado para transcrição: {motivo}.")
+    return {"ok": True, "iniciados": iniciados, "ignorados": ignorados,
+            "count": len(iniciados)}
+
+
 @app.get("/api/progress/{task_id}")
 async def api_progress(task_id: str, request: Request):
     # task_id is a UUID; reject anything else to prevent abuse

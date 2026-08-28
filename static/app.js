@@ -947,15 +947,22 @@ async function promptDeleteFolder(path) {
 // ───── Folder picker modal (usado pelo "Mover para pasta") ─────
 // Target can be a single fileId or an array (bulk move).
 let _pickerTargetFileIds = [];
+// De qual lista os ids do seletor de pasta vêm: 'files' (Transcrições) ou
+// 'media' (Biblioteca). Sem isto o seletor procurava tudo em `files` e não
+// achava nada quando aberto da Biblioteca.
+let _pickerFonte = 'files';
+function _pickerItens() { return _pickerFonte === 'media' ? _mediaFiles : files; }
 let _pickerSelected = ''; // '' = raiz
 
-function openFolderPicker(fileIdOrIds) {
+function openFolderPicker(fileIdOrIds, fonte = 'files') {
   const ids = Array.isArray(fileIdOrIds) ? fileIdOrIds : [fileIdOrIds];
   _pickerTargetFileIds = ids;
-  const first = ids.length === 1 ? files.find(x => x.id === ids[0]) : null;
+  _pickerFonte = fonte;
+  const lista = _pickerItens();
+  const first = ids.length === 1 ? lista.find(x => x.id === ids[0]) : null;
   // Pre-select shared folder if all selected items live in the same folder
   if (ids.length > 1) {
-    const folders = ids.map(id => (files.find(x => x.id === id) || {}).folder || '');
+    const folders = ids.map(id => (lista.find(x => x.id === id) || {}).folder || '');
     const allSame = folders.every(f => f === folders[0]);
     _pickerSelected = allSame ? folders[0] : '';
   } else {
@@ -1297,8 +1304,9 @@ async function folderPickerCreateNew() {
 async function folderPickerConfirm() {
   if (!_pickerTargetFileIds.length) return;
   const target = _pickerSelected;
+  const lista = _pickerItens();
   const targets = _pickerTargetFileIds
-    .map(id => files.find(x => x.id === id))
+    .map(id => lista.find(x => x.id === id))
     .filter(Boolean);
   if (!targets.length) { closeFolderPicker(); return; }
 
@@ -1316,8 +1324,12 @@ async function folderPickerConfirm() {
   }
   closeFolderPicker();
   await loadFolders();
-  renderFiles();
-  syncBulkBar();
+  if (_pickerFonte === 'media') {
+    await loadMedia();
+  } else {
+    renderFiles();
+    syncBulkBar();
+  }
   if (ok && !failed) {
     showToast(
       targets.length > 1
@@ -4862,6 +4874,16 @@ enhanceSelects();
                   Tentar novamente
                 </div>
                 <div class="dd-sep"></div>` : ''}
+                ${f.on_disk && (f.type === 'video' || f.type === 'audio') ? `
+                <div class="dd-item" role="menuitem" tabindex="-1" onclick="transcribeOneMedia('${jsAttr(f.id)}')">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                  ${f.is_transcribed && f.status === 'done' ? 'Transcrever de novo' : 'Transcrever'}
+                </div>` : ''}
+                <div class="dd-item" role="menuitem" tabindex="-1" onclick="moveOneMediaToFolder('${jsAttr(f.id)}')">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                  Mover para pasta${f.folder ? ` (${esc(f.folder)})` : ''}
+                </div>
+                <div class="dd-sep"></div>
                 ${f.on_disk ? `
                 <div class="dd-item" role="menuitem" tabindex="-1" onclick="dlMediaFile('${jsAttr(f.file)}')">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -7019,4 +7041,86 @@ function _prevMediaErro(el) {
                     + 'o formato pode não ser suportado pelo navegador. '
                     + 'Use "Baixar para o computador".';
   el.replaceWith(aviso);
+}
+
+// ── Biblioteca: transcrever e organizar o que já está no disco ──
+// O arquivo já foi baixado; só falta passar pelo Whisper. Antes disso não
+// havia caminho: o jeito era baixar de novo pela aba de Transcrições.
+async function transcribeSelectedMedia() {
+  const ids = _selectedVisibleMediaIds();
+  if (!ids.length) return;
+
+  const itens = ids.map(id => _mediaFiles.find(m => m.id === id)).filter(Boolean);
+  // Imagem não tem áudio, e o que não está no disco não tem o que transcrever.
+  const alvos   = itens.filter(m => m.on_disk && (m.type === 'video' || m.type === 'audio'));
+  const fora    = itens.length - alvos.length;
+  const jaFeito = alvos.filter(m => m.is_transcribed && m.status === 'done').length;
+
+  if (!alvos.length) {
+    showToast('Selecione áudio ou vídeo que ainda esteja no disco.', 'error');
+    return;
+  }
+
+  const escolha = await showChoice({
+    title: `Transcrever ${alvos.length} ${alvos.length === 1 ? 'arquivo' : 'arquivos'}`,
+    message: 'O arquivo já está aqui — nada será baixado de novo.'
+      + (jaFeito ? ` ${jaFeito} já tem transcrição e será refeita.` : '')
+      + (fora ? ` ${fora} da seleção não é áudio/vídeo e fica de fora.` : '')
+      + ' Escolha o modelo:',
+    iconKind: 'info',
+    choices: [
+      { value: 'turbo', label: 'Turbo', description: 'Rápido — recomendado',
+        icon: `<polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>` },
+      { value: 'medium', label: 'Medium', description: 'Meio-termo entre velocidade e precisão',
+        icon: `<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>` },
+      { value: 'large-v3', label: 'Large-v3', description: 'Máxima precisão, bem mais lento',
+        icon: `<polygon points="12 2 15 9 22 9 16 13 18 21 12 17 6 21 8 13 2 9 9 9 12 2"/>` },
+    ],
+  });
+  if (!escolha) return;
+
+  try {
+    const fd = new FormData();
+    fd.append('files', alvos.map(m => m.file).join('\n'));
+    fd.append('model', escolha);
+    fd.append('language', 'pt');
+    const r = await fetch('/api/transcribe-existing', { method: 'POST', body: fd });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { showToast(d.detail || 'Não foi possível transcrever.', 'error'); return; }
+
+    showToast(`${d.count} ${d.count === 1 ? 'arquivo enviado' : 'arquivos enviados'} para transcrição.`, 'success');
+    if (d.ignorados?.length) {
+      showToast(`${d.ignorados.length} ignorado(s): ${d.ignorados[0].motivo}.`, '');
+    }
+    _mediaSelected.clear();
+    await loadMedia();
+    // O progresso vive na aba de Transcrições — leva o usuário para onde a
+    // coisa acontece, em vez de deixá-lo olhando uma lista que não muda.
+    switchMainTab('transcriptions');
+    await loadHistory();
+    (d.iniciados || []).forEach(i => pollProgressForRow(i.task_id, i.file));
+  } catch {
+    showToast('Erro de rede ao enviar para transcrição.', 'error');
+  }
+}
+
+// Mover mídia para pasta: reusa o mesmo seletor da aba de Transcrições.
+function moveSelectedMediaToFolder() {
+  const ids = _selectedVisibleMediaIds();
+  if (!ids.length) return;
+  openFolderPicker(ids, 'media');
+}
+
+// Versões de um item só, para o menu da linha — reusam o caminho em lote.
+async function transcribeOneMedia(id) {
+  closeAllDDs();
+  const antes = new Set(_mediaSelected);
+  _mediaSelected.clear(); _mediaSelected.add(id);
+  try { await transcribeSelectedMedia(); }
+  finally { _mediaSelected.clear(); antes.forEach(x => _mediaSelected.add(x)); }
+}
+
+function moveOneMediaToFolder(id) {
+  closeAllDDs();
+  openFolderPicker([id], 'media');
 }
