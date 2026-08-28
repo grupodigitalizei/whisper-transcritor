@@ -839,7 +839,16 @@ def _load_media() -> list:
     except (json.JSONDecodeError, ValueError):
         return []
 
-def _save_media(filename: str, original_name: str, url: str | None = None, is_transcribed: bool = False, status: str = "done", force_name: bool = False):
+def _save_media(filename: str, original_name: str, url: str | None = None, is_transcribed: bool = False,
+                status: str = "done", force_name: bool = False,
+                group: str | None = None, group_name: str | None = None,
+                group_index: int | None = None):
+    """Grava/atualiza uma entrada do catálogo de mídia.
+
+    `group` liga os arquivos que vieram do MESMO link — um carrossel de 8 fotos
+    são 8 arquivos de um post só. Sem isso a Biblioteca virava 8 linhas soltas
+    sem nada indicando que pertencem juntas.
+    """
     # Atomic read-modify-write under a single lock to prevent lost updates
     with _media_lock:
         media = _load_media()
@@ -867,6 +876,16 @@ def _save_media(filename: str, original_name: str, url: str | None = None, is_tr
             # Mesma regra do history: gravado vence, senão a intenção do kickoff.
             "visibility": existing.get("visibility") or _pending_visibility(filename),
         }
+        # Só grava o vínculo quando ele existe — arquivo avulso não ganha
+        # campo vazio, e uma regravação (o _run_transcription salva de novo)
+        # não pode apagar o grupo já registrado.
+        for chave, valor in (("group", group), ("group_name", group_name),
+                             ("group_index", group_index)):
+            se_ja_tinha = existing.get(chave)
+            if valor is not None:
+                entry[chave] = valor
+            elif se_ja_tinha is not None:
+                entry[chave] = se_ja_tinha
 
         media = [m for m in media if m.get("file") != filename]
         media.insert(0, entry)
@@ -3063,8 +3082,13 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None, 
             os.replace(src, os.path.join(UPLOAD_DIR, fn))
             rotulo = titulo_post if len(origens) == 1 else f"{titulo_post} ({i}/{len(origens)})"
             _mark_pending_visibility(fn, visibility)
+            # Vários arquivos do mesmo post andam juntos na Biblioteca: o grupo
+            # é o que faz as 8 fotos de um carrossel aparecerem como um item só.
             _save_media(fn, f"{rotulo}{ext}", url=url, is_transcribed=False,
-                        status="done", force_name=True)
+                        status="done", force_name=True,
+                        group=(base if len(origens) > 1 else None),
+                        group_name=(titulo_post if len(origens) > 1 else None),
+                        group_index=(i if len(origens) > 1 else None))
             finais.append(fn)
 
         # A entrada provisória só sai depois de os arquivos reais estarem no
@@ -3883,7 +3907,10 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
                 fn = os.path.basename(caminho)
                 _mark_pending_visibility(fn, visibility)
                 rotulo = titulo_base if len(baixadas) == 1 else f"{titulo_base} ({i}/{len(baixadas)})"
-                _save_media(fn, rotulo, url=url, is_transcribed=False, status="done")
+                _save_media(fn, rotulo, url=url, is_transcribed=False, status="done",
+                            group=(task_id if len(baixadas) > 1 else None),
+                            group_name=(titulo_base if len(baixadas) > 1 else None),
+                            group_index=(i if len(baixadas) > 1 else None))
                 nomes.append(fn)
             if folder:
                 with _media_lock:

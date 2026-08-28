@@ -2583,3 +2583,36 @@ body[data-role="public"] .nav-group-label.group-empty-for-public { display: none
   color: var(--blue-dk);
 }
 .bulk-btn-primary:hover { background: var(--surface); filter: brightness(.94); }
+
+/* ── Biblioteca: post com vários arquivos ──────────────────────────────────
+   Um carrossel é UM download que rende N arquivos. Listá-los soltos enchia a
+   tabela de linhas sem relação aparente, então eles passam a viver sob uma
+   linha-mestre que abre e fecha. Nada de componente novo: o twist e o contador
+   são os mesmos da árvore de pastas, e a linha continua sendo uma <tr> comum. */
+.group-twist { width:20px; height:20px; padding:0; flex-shrink:0; border:none;
+               background:transparent; color:var(--slate-500); cursor:pointer;
+               display:inline-flex; align-items:center; justify-content:center;
+               border-radius:var(--r-sm);
+               transition:transform var(--t) var(--ease),
+                          background var(--t) var(--ease), color var(--t) var(--ease); }
+.group-twist:hover { background:var(--slate-200); color:var(--slate-700); }
+.group-twist.expanded { transform:rotate(90deg); }
+.media-group-row .ficon-media { color:var(--slate-400); flex-shrink:0; }
+.media-group-row .file-name { font-weight:700; }
+
+/* O filho é o mesmo tipo de linha, recuado para caber sob o pai. A borda à
+   esquerda é o que amarra a coluna visualmente do primeiro ao último item. */
+.media-child-row > td:nth-child(2) { padding-left:34px; position:relative; }
+.media-child-row > td:nth-child(2)::before {
+  content:""; position:absolute; left:20px; top:0; bottom:0;
+  width:2px; background:var(--slate-200);
+}
+.media-child-row:last-child > td:nth-child(2)::before { bottom:50%; }
+.media-child-row { background:var(--slate-50); }
+.media-child-row:hover { background:var(--slate-100); }
+.media-child-row .file-name { font-weight:600; color:var(--slate-600); }
+
+@media (max-width:720px) {
+  .media-child-row > td:nth-child(2) { padding-left:26px; }
+  .media-child-row > td:nth-child(2)::before { left:12px; }
+}

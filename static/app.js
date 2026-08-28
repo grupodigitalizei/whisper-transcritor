@@ -4828,21 +4828,87 @@ enhanceSelects();
       } catch { /* ignore */ }
     }
 
-    function renderMedia(data) {
-      const tbody = document.getElementById('media-tbody');
-      const empty = document.getElementById('empty-media-state');
-      const table = tbody.closest('table');
-      tbody.innerHTML = '';
+    // Grupos abertos na Biblioteca. Vive fora do render porque um loadMedia()
+    // não pode fechar o que o usuário acabou de abrir.
+    let _mediaGruposAbertos = new Set();
 
-      if (!data.length) {
-        table.style.display = 'none';
-        empty.style.display = 'flex';
-        return;
-      }
-      table.style.display = '';
-      empty.style.display = 'none';
-
+    function _agruparMedia(data) {
+      // Um item por post: as N fotos de um carrossel são um download só, e
+      // listá-las soltas enche a Biblioteca de linhas sem relação aparente.
+      // A ordem de aparição do primeiro membro define onde o grupo entra.
+      const grupos = [];
+      const porId = new Map();
       data.forEach(f => {
+        if (!f.group) { grupos.push({ solo: f }); return; }
+        let g = porId.get(f.group);
+        if (!g) {
+          g = { id: f.group, nome: f.group_name || f.name, itens: [] };
+          porId.set(f.group, g);
+          grupos.push(g);
+        }
+        g.itens.push(f);
+      });
+      return grupos.map(g => {
+        if (g.solo) return g;
+        g.itens.sort((a, b) => (a.group_index || 0) - (b.group_index || 0));
+        // Sobrou um item só (os outros foram excluídos): a linha-mestre não
+        // agrupa mais nada, então vira item comum.
+        return g.itens.length === 1 ? { solo: g.itens[0] } : g;
+      });
+    }
+
+    // Status do grupo: o pior estado manda. Um carrossel com um item em erro
+    // não pode aparecer como "concluído".
+    function _statusDoGrupo(itens) {
+      for (const s of ['error', 'cancelled', 'processing', 'queued', 'paused']) {
+        if (itens.some(i => i.status === s)) return s;
+      }
+      return 'done';
+    }
+
+    function toggleMediaGroup(gid) {
+      _mediaGruposAbertos.has(gid) ? _mediaGruposAbertos.delete(gid)
+                                   : _mediaGruposAbertos.add(gid);
+      renderMedia(_getVisibleMedia());
+    }
+
+    function toggleMediaGroupAll(gid, cb) {
+      const itens = _mediaFiles.filter(m => m.group === gid);
+      itens.forEach(m => cb.checked ? _mediaSelected.add(m.id) : _mediaSelected.delete(m.id));
+      renderMedia(_getVisibleMedia());
+      syncMediaBulkBar();
+    }
+
+    // As ações do grupo reusam as em lote: selecionam o grupo, chamam a mesma
+    // função que o botão da barra chama, e devolvem a seleção anterior. Assim
+    // não existe uma segunda implementação de mover/excluir/publicar para
+    // manter em dia.
+    async function _comGrupoSelecionado(gid, fn) {
+      const antes = [..._mediaSelected];
+      _mediaSelected.clear();
+      _mediaFiles.filter(m => m.group === gid).forEach(m => _mediaSelected.add(m.id));
+      try {
+        await fn();
+      } finally {
+        _mediaSelected.clear();
+        // Só devolve o que ainda existe — restaurar um id recém-excluído
+        // deixaria a barra contando um item fantasma.
+        const vivos = new Set(_mediaFiles.map(m => m.id));
+        antes.filter(id => vivos.has(id)).forEach(id => _mediaSelected.add(id));
+        syncMediaBulkBar();
+      }
+    }
+
+    function transcribeMediaGroup(gid) { closeAllDDs(); return _comGrupoSelecionado(gid, transcribeSelectedMedia); }
+    function downloadMediaGroup(gid)   { closeAllDDs(); return _comGrupoSelecionado(gid, downloadSelectedMedia); }
+    function deleteMediaGroup(gid)     { closeAllDDs(); return _comGrupoSelecionado(gid, deleteSelectedMedia); }
+    function publishMediaGroup(gid, pub) { closeAllDDs(); return _comGrupoSelecionado(gid, () => publishSelectedMedia(pub)); }
+    function moveMediaGroupToFolder(gid) {
+      closeAllDDs();
+      openFolderPicker(_mediaFiles.filter(m => m.group === gid).map(m => m.id), 'media');
+    }
+
+    function _linhaDeMidia(f, ehFilho) {
         const tr = document.createElement('tr');
         tr.dataset.id = f.file;
         const isActive = (f.status === 'processing' || f.status === 'queued');
@@ -4931,7 +4997,109 @@ enhanceSelects();
               </div>
             </div>
           </td>`;
-        tbody.appendChild(tr);
+        if (ehFilho) {
+          tr.classList.add('media-child-row');
+          tr.dataset.group = f.group;
+        }
+        return tr;
+      }
+
+    function _linhaDeGrupo(g) {
+      const tr = document.createElement('tr');
+      tr.className = 'media-group-row';
+      tr.dataset.group = g.id;
+      const aberto = _mediaGruposAbertos.has(g.id);
+      const marcados = g.itens.filter(i => _mediaSelected.has(i.id)).length;
+      const bytes = g.itens.reduce((soma, i) => soma + (i.size_bytes || 0), 0);
+      const comFoto = g.itens.filter(i => i.type === 'image').length;
+      const resumo = comFoto === g.itens.length ? `${g.itens.length} imagens`
+        : comFoto === 0 ? `${g.itens.length} arquivos`
+        : `${g.itens.length} arquivos · ${comFoto} imagem${comFoto > 1 ? 'ns' : ''}`;
+      const transcritiveis = g.itens.filter(i => i.on_disk && (i.type === 'video' || i.type === 'audio')).length;
+
+      tr.innerHTML = `
+        <td class="col-check"><input type="checkbox" class="checkbox" aria-label="Selecionar os ${g.itens.length} itens de ${esc(g.nome)}"
+            ${marcados === g.itens.length ? 'checked' : ''} onclick="toggleMediaGroupAll('${jsAttr(g.id)}', this)" /></td>
+        <td>
+          <div class="file-name-row">
+            <button type="button" class="group-twist${aberto ? ' expanded' : ''}"
+                    aria-expanded="${aberto}" onclick="toggleMediaGroup('${jsAttr(g.id)}')"
+                    aria-label="${aberto ? 'Recolher' : 'Expandir'} ${esc(g.nome)}">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+            <svg class="ficon-media" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="14" height="14" rx="2"/><path d="M3 7v12a2 2 0 0 0 2 2h12"/></svg>
+            <div class="file-name">${esc(g.nome)}</div>
+            <span class="folder-count" title="${esc(resumo)}">${g.itens.length}</span>
+          </div>
+          <div class="file-tags"><span class="ftag">${esc(resumo)}</span></div>
+        </td>
+        <td class="col-date" data-label="Enviado"><div class="file-date">${esc(g.itens[0].date || '')}</div></td>
+        <td class="col-dur" data-label="Duração"><div class="file-dur">${formatBytes(bytes)}</div></td>
+        <td class="col-status" data-label="Status">${renderStatus(_statusDoGrupo(g.itens), null)}</td>
+        <td class="col-actions">
+          <div class="action-wrap">
+            <button type="button" class="dots-btn" aria-label="Ações do post" aria-haspopup="menu" aria-expanded="false" onclick="toggleDD('grupo-${jsAttr(g.id)}',this,event)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="19" r="1" fill="currentColor"/></svg>
+            </button>
+            <div class="dropdown" id="dd-grupo-${esc(g.id)}" role="menu">
+              ${transcritiveis ? `
+              <div class="dd-item" role="menuitem" tabindex="-1" onclick="transcribeMediaGroup('${jsAttr(g.id)}')">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                Transcrever ${transcritiveis === g.itens.length ? 'tudo' : `os ${transcritiveis} com áudio`}
+              </div>` : ''}
+              <div class="dd-item" role="menuitem" tabindex="-1" onclick="moveMediaGroupToFolder('${jsAttr(g.id)}')">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                Mover tudo para pasta${g.itens[0].folder ? ` (${esc(g.itens[0].folder)})` : ''}
+              </div>
+              <div class="dd-sep"></div>
+              <div class="dd-item" role="menuitem" tabindex="-1" onclick="downloadMediaGroup('${jsAttr(g.id)}')">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                Baixar os ${g.itens.length} para o PC
+              </div>
+              ${_me.is_admin ? `
+              <div class="dd-sep"></div>
+              <div class="dd-item" role="menuitem" tabindex="-1" onclick="publishMediaGroup('${jsAttr(g.id)}', true)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                Publicar tudo na Área Pública
+              </div>
+              <div class="dd-item" role="menuitem" tabindex="-1" onclick="publishMediaGroup('${jsAttr(g.id)}', false)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                Tornar tudo privado
+              </div>` : ''}
+              <div class="dd-sep"></div>
+              <div class="dd-item danger" role="menuitem" tabindex="-1" onclick="deleteMediaGroup('${jsAttr(g.id)}')">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+                Excluir o post inteiro (${g.itens.length})
+              </div>
+            </div>
+          </div>
+        </td>`;
+      // Estado parcial: nem tudo marcado, nem nada — o checkbox precisa dizer isso.
+      const cb = tr.querySelector('input[type="checkbox"]');
+      if (cb) cb.indeterminate = marcados > 0 && marcados < g.itens.length;
+      return tr;
+    }
+
+    function renderMedia(data) {
+      const tbody = document.getElementById('media-tbody');
+      const empty = document.getElementById('empty-media-state');
+      const table = tbody.closest('table');
+      tbody.innerHTML = '';
+
+      if (!data.length) {
+        table.style.display = 'none';
+        empty.style.display = 'flex';
+        return;
+      }
+      table.style.display = '';
+      empty.style.display = 'none';
+
+      _agruparMedia(data).forEach(g => {
+        if (g.solo) { tbody.appendChild(_linhaDeMidia(g.solo, false)); return; }
+        tbody.appendChild(_linhaDeGrupo(g));
+        if (_mediaGruposAbertos.has(g.id)) {
+          g.itens.forEach(f => tbody.appendChild(_linhaDeMidia(f, true)));
+        }
       });
     }
 
