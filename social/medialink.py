@@ -206,8 +206,36 @@ def _ext_de_imagem(url):
     return ext if ext in IMAGE_EXTS else ".jpg"
 
 
+# Como o yt-dlp nomeia o que grava ao lado da mídia, por tipo de extra.
+EXTRA_EXTS = {
+    "capa":    (".jpg", ".jpeg", ".png", ".webp"),
+    "legendas": (".srt", ".vtt", ".ass"),
+    "meta":    (".info.json",),
+}
+
+
+def _extras_no_diretorio(dest, midias):
+    """Separa, do que sobrou em `dest`, o que é capa, legenda e metadados.
+
+    O yt-dlp grava esses arquivos ao lado da mídia com o mesmo nome-base, mas
+    a extensão varia com o site (.webp ou .jpg na capa, .vtt ou .srt na
+    legenda). Classificar pelo que EXISTE no disco evita adivinhar o nome.
+    """
+    achados = {}
+    ja_usados = {os.path.abspath(m) for m in midias}
+    for nome in sorted(os.listdir(dest)):
+        caminho = os.path.join(dest, nome)
+        if not os.path.isfile(caminho) or os.path.abspath(caminho) in ja_usados:
+            continue
+        for tipo, exts in EXTRA_EXTS.items():
+            if nome.lower().endswith(exts) and tipo not in achados:
+                achados[tipo] = caminho
+                break
+    return achados
+
+
 def download_all(url, dest=None, audio_only=False, cookies_browser=None,
-                 on_progress=None):
+                 on_progress=None, extras=None):
     """Baixa TODAS as mídias do link, em ordem. Devolve `files` (lista).
 
     Um post de rede social não é sempre um arquivo: pode ser um carrossel com
@@ -246,6 +274,22 @@ def download_all(url, dest=None, audio_only=False, cookies_browser=None,
     if audio_only:
         opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
                                    "preferredcodec": "mp3"}]
+
+    # Capa, legendas e metadados: gravados COMO ARQUIVO ao lado da mídia, não
+    # só embutidos. Embutido é invisível — quem marcou a opção quer poder abrir
+    # a capa e ler a legenda, e é isso que a Biblioteca passa a mostrar.
+    extras = extras or {}
+    if extras.get("thumbnail"):
+        opts["writethumbnail"] = True
+    if extras.get("metadata"):
+        opts["writeinfojson"] = True
+    if extras.get("subtitles"):
+        opts["writesubtitles"] = True
+        opts["writeautomaticsub"] = bool(extras.get("auto_subs"))
+        opts["subtitleslangs"] = [x.strip() for x in
+                                  (extras.get("sub_langs") or "pt,en").split(",") if x.strip()] or ["pt"]
+        opts.setdefault("postprocessors", []).append(
+            {"key": "FFmpegSubtitlesConvertor", "format": "srt"})
 
     import time
     info = None
@@ -307,6 +351,7 @@ def download_all(url, dest=None, audio_only=False, cookies_browser=None,
         return via_navegador
 
     return {"dest": dest, "files": arquivos, "file": arquivos[0],
+            "extras": _extras_no_diretorio(dest, arquivos) if extras else {},
             "title": (info or {}).get("title"),
             "platform": platform_of(info or {}), "via": "yt-dlp",
             "row": _row(info) if info else None}

@@ -2055,8 +2055,55 @@ async def api_media_history(request: Request):
                 pass
         entry["type"] = _media_type_for(filename)
         entry["visibility"] = _vis_of(entry)
+        # Capa, legendas e metadados que vieram no mesmo download. Sem isto
+        # eles existiam no disco e no ZIP, mas em lugar nenhum da tela — o
+        # usuário marcava a opção e não via nada acontecer.
+        entry["extras"] = [
+            {"kind": sufixo, "label": _SIDECAR_ROTULOS.get(sufixo, sufixo),
+             "file": os.path.basename(caminho),
+             "size_bytes": os.path.getsize(caminho) if os.path.exists(caminho) else 0}
+            for caminho, sufixo in _sidecars_for(filename)
+        ] if on_disk else []
         out.append(entry)
     return out
+
+# Como cada sidecar é entregue. O tipo é EXPLÍCITO: deixar o Starlette
+# adivinhar a partir do nome é o que transforma um arquivo enviado por
+# terceiro numa página executando no domínio do app.
+_SIDECAR_MIME = {
+    ".capa.jpg":     ("image/jpeg", True),
+    ".legendas.srt": ("text/plain; charset=utf-8", False),
+    ".legenda.txt":  ("text/plain; charset=utf-8", False),
+    ".meta.json":    ("application/json", False),
+}
+
+
+@app.get("/api/media-extra/{filename}/{kind}")
+async def api_media_extra(filename: str, kind: str, request: Request,
+                          inline: str = ""):
+    """Serve a capa/legenda/metadados de uma mídia.
+
+    A permissão é a DA MÍDIA, não do sidecar: quem pode ver o vídeo pode ver a
+    capa dele. O sidecar não tem entrada própria no catálogo, então não teria
+    visibilidade para consultar.
+    """
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    sufixo = "." + kind.strip(".")
+    # Casa contra a lista fechada em vez de montar o nome com o que veio na
+    # URL — `kind` é entrada do usuário e não pode virar parte de um caminho.
+    sufixo = next((e for e in _SIDECAR_EXTS if e == sufixo or e.lstrip(".") == kind), None)
+    if not sufixo:
+        raise HTTPException(404, "Extra não encontrado")
+    caminho = next((c for c, e in _sidecars_for(filename) if e == sufixo), None)
+    if not caminho:
+        raise HTTPException(404, "Extra não encontrado")
+    mime, pode_inline = _SIDECAR_MIME.get(sufixo, ("application/octet-stream", False))
+    base = os.path.splitext(_original_media_name_for(filename) or filename)[0]
+    if inline == "1" and pode_inline:
+        return FileResponse(caminho, media_type=mime)
+    return FileResponse(caminho, media_type=mime, filename=base + sufixo)
+
 
 @app.get("/api/download-media/{filename}")
 async def api_download_media(filename: str, request: Request):
@@ -2067,7 +2114,64 @@ async def api_download_media(filename: str, request: Request):
         raise HTTPException(404, "Mídia não encontrada no servidor")
     return FileResponse(path, filename=_original_media_name_for(filename))
 
-_SIDECAR_EXTS = (".legenda.txt", ".meta.json", ".capa.jpg")
+# Arquivos que acompanham uma mídia sem serem mídia. O nome é sempre
+# `<base><ext>`, para a relação com o arquivo principal ser óbvia no disco,
+# no ZIP e na tela.
+_SIDECAR_EXTS = (".legenda.txt", ".meta.json", ".capa.jpg", ".legendas.srt")
+
+# Rótulo de cada sidecar na Biblioteca — é o que o usuário lê no chip.
+_SIDECAR_ROTULOS = {
+    ".capa.jpg":     "Capa",
+    ".legendas.srt": "Legendas",
+    ".legenda.txt":  "Texto do post",
+    ".meta.json":    "Metadados",
+}
+
+# Para onde cada extra devolvido pelo medialink é renomeado.
+_EXTRA_PARA_SIDECAR = {"capa": ".capa.jpg", "legendas": ".legendas.srt",
+                       "meta": ".meta.json"}
+
+
+def _extras_ao_lado(stem: str, midia: str) -> dict:
+    """Acha, no UPLOAD_DIR, os arquivos que o yt-dlp gravou junto desta mídia.
+
+    Filtra pelo stem — o mesmo diretório guarda todos os downloads, então
+    varrer por extensão sem prefixo pegaria a capa de outro item.
+    """
+    achados = {}
+    try:
+        nomes = os.listdir(UPLOAD_DIR)
+    except OSError:
+        return achados
+    for nome in sorted(nomes):
+        if nome == midia or not nome.startswith(stem):
+            continue
+        # Já está na convenção final (retry de um download que deu certo antes).
+        if nome.endswith(_SIDECAR_EXTS):
+            continue
+        for tipo, exts in social_medialink.EXTRA_EXTS.items():
+            if nome.lower().endswith(exts) and tipo not in achados:
+                achados[tipo] = os.path.join(UPLOAD_DIR, nome)
+                break
+    return achados
+
+
+def _guardar_extras(base: str, extras: dict) -> None:
+    """Move capa/legendas/metadados do tmp para a convenção `<base><ext>`.
+
+    O yt-dlp nomeia cada um do seu jeito (.webp, .pt.vtt, .info.json); aqui
+    eles viram nomes previsíveis, que _sidecars_for encontra a partir do
+    arquivo de mídia. Um extra é acessório: falhar em mover um deles nunca
+    pode derrubar o download que já deu certo.
+    """
+    for tipo, origem in (extras or {}).items():
+        destino_ext = _EXTRA_PARA_SIDECAR.get(tipo)
+        if not destino_ext or not origem or not os.path.isfile(origem):
+            continue
+        try:
+            os.replace(origem, os.path.join(UPLOAD_DIR, base + destino_ext))
+        except OSError:
+            pass
 
 def _sidecars_for(filename: str) -> list[tuple[str, str]]:
     """Sidecars de metadados gravados ao lado de uma mídia social baixada com a
@@ -2078,16 +2182,23 @@ def _sidecars_for(filename: str) -> list[tuple[str, str]]:
     com o mesmo nome-base e a relação entre eles seja óbvia.
 
     Num carrossel (`<base>_1.mp4`, `<base>_2.mp4`) os sidecars são do POST, não
-    de cada arquivo — por isso o sufixo `_N` é removido para achar a base."""
+    de cada arquivo — por isso o sufixo `_N` também é procurado sem ele.
+
+    Vale para QUALQUER mídia, não só a da aba de Redes Sociais: o Download
+    Avançado grava os mesmos sidecars quando as opções de capa/legenda/
+    metadados estão marcadas, e enquanto isto exigia o prefixo `ig_` esses
+    arquivos existiam no disco sem nunca aparecer em lugar nenhum."""
     stem = os.path.splitext(filename)[0]
-    if not stem.startswith("ig_"):
-        return []
     base = re.sub(r"_\d+$", "", stem)
     out = []
     for ext in _SIDECAR_EXTS:
-        p = os.path.join(UPLOAD_DIR, base + ext)
-        if os.path.isfile(p):
-            out.append((p, ext))
+        # O nome exato ganha da base: um item de carrossel pode ter legenda
+        # própria, e nesse caso a do post não deve substituí-la.
+        for candidato in (stem, base):
+            p = os.path.join(UPLOAD_DIR, candidato + ext)
+            if os.path.isfile(p):
+                out.append((p, ext))
+                break
     return out
 
 @app.post("/api/download-media-zip")
@@ -2167,17 +2278,19 @@ async def api_download_media_zip(request: Request, files: str = Form(...),
                         background=BackgroundTask(_safe_remove, zip_path))
 
 def _cleanup_social_sidecars(filename: str) -> None:
-    """Ao deletar uma mídia social (ig_<code>[_N].ext), remove os sidecars
-    ig_<code>.legenda.txt / .meta.json / .capa.jpg quando não sobra mais nenhuma
-    mídia do mesmo post — senão os metadados ficariam órfãos no disco.
+    """Ao deletar uma mídia, remove os sidecars .legenda.txt / .meta.json /
+    .capa.jpg quando não sobra mais nenhuma mídia do mesmo post — senão os metadados ficariam órfãos no disco.
 
     A capa é `<base>.capa.jpg`, cujo stem (`<base>.capa`) não casa com o padrão
     de mídia `<base>(_N)?` testado abaixo — então ela nunca é confundida com um
     item de carrossel que ainda restaria."""
     stem = os.path.splitext(filename)[0]
-    if not stem.startswith("ig_"):
-        return
     base = re.sub(r"_\d+$", "", stem)  # tira sufixo _1/_2 de carrossel
+    # O sidecar do arquivo em si morre com ele; o do post só quando o post
+    # inteiro sai (ver a checagem de `remaining` abaixo).
+    if base != stem:
+        for ext in _SIDECAR_EXTS:
+            _safe_remove(os.path.join(UPLOAD_DIR, stem + ext))
     try:
         remaining = any(
             f.startswith(base) and os.path.splitext(f)[1].lower() in (_VIDEO_EXTS | _AUDIO_EXTS | {".jpg", ".jpeg", ".png"})
@@ -2187,13 +2300,8 @@ def _cleanup_social_sidecars(filename: str) -> None:
     except OSError:
         remaining = True
     if not remaining:
-        for ext in (".legenda.txt", ".meta.json", ".capa.jpg"):
-            p = os.path.join(UPLOAD_DIR, base + ext)
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+        for ext in _SIDECAR_EXTS:
+            _safe_remove(os.path.join(UPLOAD_DIR, base + ext))
 
 @app.delete("/api/delete-media/{filename}")
 async def api_delete_media(filename: str, request: Request):
@@ -3042,7 +3150,10 @@ def _is_social_dl_url(url: str) -> bool:
         return False
     return any(host == s or host.endswith("." + s) for s in _SOCIAL_DL_SUFFIXES)
 
-def _run_social_download_only(task_id, url, media_type, existing_filename=None, visibility=VIS_PRIVATE):
+def _run_social_download_only(task_id, url, media_type, existing_filename=None,
+                              visibility=VIS_PRIVATE, subtitles=False,
+                              sub_langs="pt,en", auto_subs=False, thumbnail=False,
+                              metadata=False, folder=""):
     # "auto" num link de rede social significa vídeo: é o que essas páginas
     # entregam. Deixar o valor cru aqui daria o mesmo resultado por acaso —
     # explícito é melhor que depender de uma comparação que falha em silêncio.
@@ -3063,8 +3174,12 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None, 
         with _download_sem:
             # download_all, não download: um post pode ser um carrossel com
             # várias fotos/vídeos, e antes só o primeiro item vinha.
-            res = social_medialink.download_all(url, dest=tmpdir, audio_only=audio_only,
-                                                on_progress=_prog)
+            res = social_medialink.download_all(
+                url, dest=tmpdir, audio_only=audio_only, on_progress=_prog,
+                extras={"thumbnail": thumbnail, "metadata": metadata,
+                        "subtitles": subtitles, "sub_langs": sub_langs,
+                        "auto_subs": auto_subs}
+                       if (thumbnail or metadata or subtitles) else None)
         origens = [f for f in (res.get("files") or [res.get("file")]) if f and os.path.isfile(f)]
         if not origens:
             raise RuntimeError("o link não devolveu nenhuma mídia")
@@ -3075,6 +3190,9 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None, 
         base = re.sub(r"_\d+$", "", os.path.splitext(existing_filename)[0]) if existing_filename \
                else f"{task_id[:8]}_social"
         titulo_post = res.get("title") or base
+        # Capa/legendas/metadados são do POST, então ficam sob a base — num
+        # carrossel os 8 arquivos compartilham os mesmos extras.
+        _guardar_extras(base, res.get("extras"))
         finais = []
         for i, src in enumerate(origens, 1):
             ext = os.path.splitext(src)[1].lower() or (".mp3" if audio_only else ".mp4")
@@ -3096,6 +3214,13 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None, 
         # sem deixar rastro do erro.
         if prov not in finais:
             _remove_media_entry(prov)
+        if folder:
+            with _media_lock:
+                media = _load_media()
+                for m in media:
+                    if m.get("file") in finais:
+                        m["folder"] = folder
+                _atomic_write_json(MEDIA_FILE, media)
         state["filename"] = finais[0]
         nome_tarefa = titulo_post if len(finais) == 1 else f"{titulo_post} — {len(finais)} itens"
         _set_task(task_id, status="done", progress=100, phase="done", phase_progress=100,
@@ -3974,16 +4099,22 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
         # Legendas só fazem sentido em vídeo — um container de áudio não tem
         # como embutir uma trilha de legenda, e escrevê-la à parte deixaria um
         # .srt órfão no disco que nenhuma entrada do catálogo aponta para.
+        # `already_have_*` mantém o .srt e a capa NO DISCO depois de embutir.
+        # Sem isso o yt-dlp apagava os dois, e quem marcou a opção ficava com
+        # a informação escondida dentro do container, sem nada na tela.
         if subtitles and is_video:
             ydl_opts['writesubtitles'] = True
             ydl_opts['writeautomaticsub'] = auto_subs
             ydl_opts['subtitleslangs'] = [l.strip() for l in (sub_langs or '').split(',') if l.strip()] or ['pt']
             ydl_opts.setdefault('postprocessors', []).append({'key': 'FFmpegSubtitlesConvertor', 'format': 'srt'})
-            ydl_opts['postprocessors'].append({'key': 'FFmpegEmbedSubtitle'})
+            ydl_opts['postprocessors'].append({'key': 'FFmpegEmbedSubtitle',
+                                               'already_have_subtitle': True})
         if thumbnail:
             ydl_opts['writethumbnail'] = True
-            ydl_opts.setdefault('postprocessors', []).append({'key': 'EmbedThumbnail'})
+            ydl_opts.setdefault('postprocessors', []).append({'key': 'EmbedThumbnail',
+                                                              'already_have_thumbnail': True})
         if metadata:
+            ydl_opts['writeinfojson'] = True
             ydl_opts.setdefault('postprocessors', []).append(
                 {'key': 'FFmpegMetadata', 'add_metadata': True, 'add_chapters': True})
 
@@ -4010,6 +4141,9 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
         # mentindo sobre o conteúdo — e é esse nome que o navegador recebe ao
         # baixar o arquivo depois.
         real_ext = os.path.splitext(filename)[1].lstrip(".") or ext
+        if subtitles or thumbnail or metadata:
+            _guardar_extras(os.path.splitext(filename)[0],
+                            _extras_ao_lado(os.path.splitext(filename)[0], filename))
         _save_media(filename, f"{title}.{real_ext}", url=url, is_transcribed=False, status="done")
         # Pasta de destino (usada pelas assinaturas em modo "só baixar"):
         # _save_media não recebe folder, então gravamos logo depois — ele
@@ -4082,10 +4216,20 @@ def _kickoff_download_only(url: str, media_type: str, quality: str, **advanced) 
         return {"task_id": task_id}
     # Redes sociais (IG/TikTok/FB/X): medialink (yt-dlp + plano B no navegador).
     if _is_social_dl_url(url):
+        # Capa/legenda/metadados vêm daqui também. Antes só existing_filename e
+        # visibility eram repassados, então marcar essas opções no Download
+        # Avançado não fazia nada num link de Instagram/TikTok — sem erro e sem
+        # arquivo, que é a pior combinação possível.
         t = threading.Thread(target=_run_social_download_only,
                              args=(task_id, url, media_type),
                              kwargs={"existing_filename": advanced.get("existing_filename"),
-                                     "visibility": advanced.get("visibility", VIS_PRIVATE)},
+                                     "visibility": advanced.get("visibility", VIS_PRIVATE),
+                                     "subtitles": advanced.get("subtitles", False),
+                                     "sub_langs": advanced.get("sub_langs", "pt,en"),
+                                     "auto_subs": advanced.get("auto_subs", False),
+                                     "thumbnail": advanced.get("thumbnail", False),
+                                     "metadata": advanced.get("metadata", False),
+                                     "folder": advanced.get("folder", "")},
                              daemon=True)
         t.start()
         return {"task_id": task_id}

@@ -4828,6 +4828,30 @@ enhanceSelects();
       } catch { /* ignore */ }
     }
 
+    // Ícone de cada extra que veio no mesmo download. São chips na linha do
+    // item — clicar baixa o arquivo — em vez de linhas próprias na tabela:
+    // capa e legenda são PARTE do item, não itens irmãos dele.
+    const _EXTRA_ICONES = {
+      'Capa': '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',
+      'Legendas': '<rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="11" x2="11" y2="11"/><line x1="14" y1="11" x2="18" y2="11"/><line x1="6" y1="15" x2="15" y2="15"/>',
+      'Texto do post': '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/>',
+      'Metadados': '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
+    };
+
+    function _chipsDeExtras(f) {
+      if (!f.extras?.length) return '';
+      return f.extras.map(x => `
+        <button type="button" class="ftag ftag-extra" title="Baixar ${esc(x.label.toLowerCase())} (${formatBytes(x.size_bytes)})"
+                onclick="baixarExtra('${jsAttr(f.file)}', '${jsAttr(x.kind)}', event)">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${_EXTRA_ICONES[x.label] || _EXTRA_ICONES['Metadados']}</svg>${esc(x.label)}
+        </button>`).join('');
+    }
+
+    function baixarExtra(file, kind, ev) {
+      ev?.stopPropagation();
+      window.location.href = `/api/media-extra/${encodeURIComponent(file)}/${encodeURIComponent(kind.replace(/^\./, ''))}`;
+    }
+
     // Grupos abertos na Biblioteca. Vive fora do render porque um loadMedia()
     // não pode fechar o que o usuário acabou de abrir.
     let _mediaGruposAbertos = new Set();
@@ -4982,8 +5006,8 @@ enhanceSelects();
               ${f.on_disk ? _fileTypeIconHtml(f.file) : ''}
               <div class="file-name">${esc(f.name)}</div>
             </div>
-            ${(f.visibility === 'public' && _me.is_admin) ? `
-            <div class="file-tags"><span class="ftag ftag-public" title="Visível para os funcionários na Área Pública"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>Pública</span></div>` : ''}
+            ${((f.visibility === 'public' && _me.is_admin) || f.extras?.length) ? `
+            <div class="file-tags">${(f.visibility === 'public' && _me.is_admin) ? `<span class="ftag ftag-public" title="Visível para os funcionários na Área Pública"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>Pública</span>` : ''}${_chipsDeExtras(f)}</div>` : ''}
           </td>
           <td class="col-date" data-label="Enviado"><div class="file-date">${esc(f.date)}</div></td>
           <td class="col-dur" data-label="Duração"><div class="file-dur">${formatBytes(f.size_bytes)}</div></td>
@@ -5031,7 +5055,7 @@ enhanceSelects();
             <div class="file-name">${esc(g.nome)}</div>
             <span class="folder-count" title="${esc(resumo)}">${g.itens.length}</span>
           </div>
-          <div class="file-tags"><span class="ftag">${esc(resumo)}</span></div>
+          <div class="file-tags"><span class="ftag">${esc(resumo)}</span>${_chipsDeExtras(g.itens[0])}</div>
         </td>
         <td class="col-date" data-label="Enviado"><div class="file-date">${esc(g.itens[0].date || '')}</div></td>
         <td class="col-dur" data-label="Duração"><div class="file-dur">${formatBytes(bytes)}</div></td>

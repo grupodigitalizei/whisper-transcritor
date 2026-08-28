@@ -2616,3 +2616,15 @@ body[data-role="public"] .nav-group-label.group-empty-for-public { display: none
   .media-child-row > td:nth-child(2) { padding-left:26px; }
   .media-child-row > td:nth-child(2)::before { left:12px; }
 }
+
+/* Extras do download (capa, legendas, metadados) mostrados na linha do item.
+   São chips clicáveis, não linhas próprias na tabela: capa e legenda são
+   PARTE do vídeo, não itens irmãos dele. */
+.ftag-extra { border:1px solid var(--slate-200); background:var(--surface);
+              color:var(--slate-600); font-family:inherit; cursor:pointer;
+              transition:background var(--t) var(--ease), border-color var(--t) var(--ease),
+                         color var(--t) var(--ease); }
+.ftag-extra:hover { background:var(--slate-100); border-color:var(--slate-300);
+                    color:var(--slate-900); }
+.ftag-extra svg { color:var(--slate-400); }
+.ftag-extra:hover svg { color:var(--blue); }
