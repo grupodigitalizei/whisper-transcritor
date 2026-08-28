@@ -6,7 +6,7 @@ let selected = new Set();
 let pendingFiles = []; // File objects queued from input
 let _mediaFiles    = [];         // raw list from /api/media-history (last fetch)
 let _mediaSelected = new Set();
-const _mediaView = { type: 'all' }; // 'all' | 'audio' | 'video'
+const _mediaView = { type: 'all' }; // 'all' | 'audio' | 'video' | 'image'
 let _viewerFile  = null;
 let _viewerData  = {};
 let _autoSyncInterval = null;
@@ -3031,7 +3031,7 @@ const _TABLIST_GROUPS = {
   main:  ['main-tab-transcriptions', 'main-tab-public', 'main-tab-media',
           'main-tab-social', 'main-tab-compress', 'main-tab-storage', 'main-tab-subs', 'main-tab-advanced'],
   modal: ['tab-file', 'tab-url', 'tab-batch'],
-  'adv-type':    ['adv-type-video', 'adv-type-audio'],
+  'adv-type':    ['adv-type-auto', 'adv-type-video', 'adv-type-audio', 'adv-type-image'],
   'adv-urlmode': ['adv-urlmode-single', 'adv-urlmode-batch'],
 };
 function onTablistKey(e, group) {
@@ -3156,15 +3156,20 @@ function formatBytes(bytes, decimals = 1) {
 // ═══════════════════════════════════════════════════════════════
 const _VIDEO_EXTS_JS = ['mp4','mov','mkv','avi','webm','wmv','mpeg','mpg','m4v'];
 const _AUDIO_EXTS_JS = ['mp3','m4a','aac','wav','ogg','opus','wma','flac'];
+const _IMAGE_EXTS_JS = ['jpg','jpeg','png','webp','gif','bmp','heic','avif','tiff'];
 
 function _fileTypeFor(filename) {
   const ext = (filename || '').split('.').pop().toLowerCase();
   if (_VIDEO_EXTS_JS.includes(ext)) return 'video';
   if (_AUDIO_EXTS_JS.includes(ext)) return 'audio';
+  if (_IMAGE_EXTS_JS.includes(ext)) return 'image';
   return 'other';
 }
 
 function _mediaTypeIconSvg(type) {
+  if (type === 'image') {
+    return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
+  }
   return type === 'video'
     ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>'
     : '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
@@ -3600,14 +3605,25 @@ function toggleAdvanced() {
 //  legendas, metadados e thumbnail embutidos, faixa de áudio por idioma.
 // ═══════════════════════════════════════════════════════════════
 function setAdvType(type) {
-  ['video', 'audio'].forEach(t => {
+  ['auto', 'video', 'audio', 'image'].forEach(t => {
     const btn = document.getElementById('adv-type-' + t);
+    if (!btn) return;
     btn.setAttribute('aria-selected', t === type);
     btn.tabIndex = t === type ? 0 : -1;
   });
-  // Qualidade não se aplica do mesmo jeito a áudio — troca as opções do select
+  const ehImagem = type === 'image';
+  const ehAuto   = type === 'auto';
+  // No modo automático o tipo de cada link só é conhecido na hora do download,
+  // então escolher qualidade de vídeo ou formato de áudio aqui não faria
+  // sentido — some com o que depende do tipo e mantém o essencial.
+  const semOpcoesDeTipo = ehImagem || ehAuto;
+
+  // Qualidade não se aplica do mesmo jeito a áudio — troca as opções do select.
+  // Para imagem não existe escolha de qualidade: o arquivo é o que está lá.
   const q = document.getElementById('adv-quality-select');
-  if (q) {
+  const qWrap = q?.closest('div');
+  if (qWrap) qWrap.style.display = semOpcoesDeTipo ? 'none' : '';
+  if (q && !semOpcoesDeTipo) {
     q.innerHTML = type === 'video'
       ? `<option value="best">Melhor (Máxima)</option>
          <option value="1080p">1080p</option>
@@ -3616,30 +3632,70 @@ function setAdvType(type) {
       : `<option value="best">Melhor Original</option>
          <option value="worst">Menor Espaço</option>`;
   }
+
+  // Faixa de áudio (dublagem) só existe em vídeo/áudio.
+  const langWrap = document.getElementById('adv-audio-lang')?.closest('div');
+  if (langWrap) langWrap.style.display = semOpcoesDeTipo ? 'none' : '';
+
   // Formato de saída: cada tipo mostra só o seu seletor (container de vídeo
-  // não significa nada para áudio, e vice-versa).
+  // não significa nada para áudio, e vice-versa; imagem não tem nenhum).
   const contWrap  = document.getElementById('adv-container-wrap');
   const audioWrap = document.getElementById('adv-audioformat-wrap');
   if (contWrap)  contWrap.style.display  = type === 'video' ? '' : 'none';
   if (audioWrap) audioWrap.style.display = type === 'audio' ? '' : 'none';
+
+  // Os interruptores abaixo dependem de mídia com faixas/metadados. Numa
+  // imagem não há legenda, capítulo, capa nem playlist para buscar — some com
+  // eles em vez de deixar controles que não fazem nada.
+  const opcoes = document.querySelector('.adv-options');
+  if (opcoes) opcoes.style.display = ehImagem ? 'none' : '';   // no auto os toggles seguem valendo
 
   // Legendas só existem embutidas em vídeo — em áudio não há onde colocá-las,
   // então desliga e trava o toggle pra não gerar um .srt órfão no disco.
   const subsToggle = document.getElementById('adv-subs-toggle');
   const subsRow    = subsToggle?.closest('.toggle-row');
   if (subsToggle) {
-    subsToggle.disabled = type === 'audio';
-    if (type === 'audio' && subsToggle.checked) {
+    subsToggle.disabled = type !== 'video';
+    if (type !== 'video' && subsToggle.checked) {
       subsToggle.checked = false;
       _toggleAdvSubOptions();
     }
-    subsRow?.classList.toggle('toggle-row-disabled', type === 'audio');
+    subsRow?.classList.toggle('toggle-row-disabled', type !== 'video');
     const sub = subsRow?.querySelector('.toggle-sub');
     if (sub) {
-      sub.textContent = type === 'audio'
-        ? 'Só disponível para vídeo — áudio não tem onde embutir a legenda'
-        : 'Embutidas no arquivo (.srt) — quando o vídeo tiver legendas disponíveis';
+      sub.textContent = type === 'video'
+        ? 'Embutidas no arquivo (.srt) — quando o vídeo tiver legendas disponíveis'
+        : 'Só disponível para vídeo';
     }
+  }
+
+  // Rótulo e exemplo acompanham o tipo: pedir "URL do vídeo" enquanto o modo
+  // é imagem confunde quem só olha o campo.
+  const rotulo = document.getElementById('adv-url-label');
+  if (rotulo) {
+    rotulo.textContent = ehAuto ? 'Endereço (vídeo, áudio, imagem ou playlist)'
+      : ehImagem ? 'Endereço da imagem'
+      : (type === 'audio' ? 'URL do áudio ou playlist' : 'URL do vídeo, áudio ou playlist');
+  }
+  const campo = document.getElementById('adv-url-input');
+  if (campo) {
+    campo.placeholder = ehImagem
+      ? 'https://site.com/foto.jpg'
+      : 'https://youtube.com/watch?v=... ou link de playlist';
+  }
+
+  // O texto de ajuda muda: para imagem o link precisa apontar para o ARQUIVO,
+  // não para a página que o exibe — é o erro mais provável aqui.
+  const dica = document.getElementById('adv-url-hint');
+  if (dica) {
+    dica.textContent = ehAuto
+      ? 'Descobre sozinho se cada link é vídeo, áudio ou imagem — pode misturar '
+      + 'tipos diferentes na mesma lista.'
+      : ehImagem
+      ? 'Cole o endereço direto da imagem (terminado em .jpg, .png, .webp…). '
+      + 'Clique com o botão direito na imagem e escolha "Copiar endereço da imagem".'
+      : '';
+    dica.style.display = (ehAuto || ehImagem) ? '' : 'none';
   }
 }
 
@@ -3686,7 +3742,8 @@ async function submitAdvancedDownload() {
     if (!/^https?:\/\//i.test(singleUrl)) { showToast('URL inválida — use http:// ou https://', 'error'); return; }
   }
 
-  const mediaType   = document.getElementById('adv-type-video').getAttribute('aria-selected') === 'true' ? 'video' : 'audio';
+  const mediaType   = ['auto', 'video', 'audio', 'image'].find(t =>
+    document.getElementById('adv-type-' + t)?.getAttribute('aria-selected') === 'true') || 'auto';
   const quality     = document.getElementById('adv-quality-select').value;
   const audioLang   = document.getElementById('adv-audio-lang').value.trim();
   const isPlaylist  = document.getElementById('adv-playlist-toggle').checked;
@@ -4703,10 +4760,11 @@ enhanceSelects();
 
     function _renderMediaTypeCounts() {
       const onMachine = _mediaFiles.filter(_isMediaOnMachine);
-      const counts = { all: onMachine.length, audio: 0, video: 0,
+      const counts = { all: onMachine.length, audio: 0, video: 0, image: 0,
                         failed: _mediaFiles.filter(_isMediaFailed).length };
-      for (const m of onMachine) if (m.type === 'audio' || m.type === 'video') counts[m.type]++;
-      const mtypeLabels = { all: 'Todos', audio: 'Áudio', video: 'Vídeo', failed: 'Falharam' };
+      for (const m of onMachine) if (counts[m.type] !== undefined) counts[m.type]++;
+      const mtypeLabels = { all: 'Todos', audio: 'Áudio', video: 'Vídeo',
+                            image: 'Imagem', failed: 'Falharam' };
       for (const k of Object.keys(counts)) {
         const el = document.getElementById('mchip-count-' + k);
         if (el) el.textContent = counts[k];
