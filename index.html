@@ -966,7 +966,7 @@
       <div class="toggle-row">
         <div class="toggle-info">
           <div class="toggle-label">Baixar legendas</div>
-          <div class="toggle-sub">Embutidas no arquivo (.srt) — quando o vídeo tiver legendas disponíveis</div>
+          <div class="toggle-sub">Embutidas no vídeo e salvas como .srt ao lado dele — dá para ler e baixar pela Biblioteca</div>
         </div>
         <label class="switch" aria-label="Baixar legendas">
           <input type="checkbox" id="adv-subs-toggle" onchange="_toggleAdvSubOptions()" />
@@ -991,7 +991,7 @@
       <div class="toggle-row">
         <div class="toggle-info">
           <div class="toggle-label">Incluir metadados</div>
-          <div class="toggle-sub">Descrição, capítulos e tags embutidos no arquivo</div>
+          <div class="toggle-sub">Descrição, capítulos e tags — embutidos no arquivo e salvos em .json para consulta</div>
         </div>
         <label class="switch" aria-label="Incluir metadados">
           <input type="checkbox" id="adv-metadata-toggle" />
@@ -1003,7 +1003,7 @@
       <div class="toggle-row" style="margin-bottom:22px">
         <div class="toggle-info">
           <div class="toggle-label">Baixar capa/thumbnail</div>
-          <div class="toggle-sub">Embutida como capa (thumbnail/cover art) do arquivo</div>
+          <div class="toggle-sub">Vira a capa do arquivo e fica salva como imagem, visível na Biblioteca</div>
         </div>
         <label class="switch" aria-label="Baixar thumbnail">
           <input type="checkbox" id="adv-thumb-toggle" />
@@ -1430,6 +1430,21 @@
           </button>
         </div>
         <div class="modal-body" id="storage-preview-body"></div>
+      </div>
+    </div>
+
+    <div class="overlay" id="extra-preview-overlay" role="dialog" aria-modal="true"
+         aria-labelledby="extra-preview-title"
+         onclick="if (event.target === this) fecharPreviewExtra()">
+      <div class="modal storage-preview-modal">
+        <div class="modal-head">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          <h2 class="modal-title" id="extra-preview-title">Conteúdo do item</h2>
+          <button type="button" class="modal-close" onclick="fecharPreviewExtra()" aria-label="Fechar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body" id="extra-preview-body"></div>
       </div>
     </div>
 

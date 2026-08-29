@@ -3672,16 +3672,22 @@ function setAdvType(type) {
   const subsToggle = document.getElementById('adv-subs-toggle');
   const subsRow    = subsToggle?.closest('.toggle-row');
   if (subsToggle) {
-    subsToggle.disabled = type !== 'video';
-    if (type !== 'video' && subsToggle.checked) {
+    // Legenda não existe em áudio nem em imagem, mas no modo AUTOMÁTICO o tipo
+    // só é conhecido na hora do download — travar aqui impedia marcar legendas
+    // no modo padrão da tela. O backend já ignora a opção no que não for vídeo.
+    const podeLegenda = (type === 'video' || ehAuto);
+    subsToggle.disabled = !podeLegenda;
+    if (!podeLegenda && subsToggle.checked) {
       subsToggle.checked = false;
       _toggleAdvSubOptions();
     }
-    subsRow?.classList.toggle('toggle-row-disabled', type !== 'video');
+    subsRow?.classList.toggle('toggle-row-disabled', !podeLegenda);
     const sub = subsRow?.querySelector('.toggle-sub');
     if (sub) {
       sub.textContent = type === 'video'
-        ? 'Embutidas no arquivo (.srt) — quando o vídeo tiver legendas disponíveis'
+        ? 'Embutidas no vídeo e salvas como .srt ao lado dele — dá para ler e baixar pela Biblioteca'
+        : ehAuto
+        ? 'Embutidas e salvas como .srt — aplicadas nos links que forem vídeo'
         : 'Só disponível para vídeo';
     }
   }
@@ -4914,15 +4920,78 @@ enhanceSelects();
     function _chipsDeExtras(f) {
       if (!f.extras?.length) return '';
       return f.extras.map(x => `
-        <button type="button" class="ftag ftag-extra" title="Baixar ${esc(x.label.toLowerCase())} (${formatBytes(x.size_bytes)})"
-                onclick="baixarExtra('${jsAttr(f.file)}', '${jsAttr(x.kind)}', event)">
+        <button type="button" class="ftag ftag-extra" title="Ver ${esc(x.label.toLowerCase())} (${formatBytes(x.size_bytes)}) — o download fica dentro"
+                onclick="verExtra('${jsAttr(f.file)}', '${jsAttr(x.kind)}', '${jsAttr(x.label)}', event)">
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${_EXTRA_ICONES[x.label] || _EXTRA_ICONES['Metadados']}</svg>${esc(x.label)}
         </button>`).join('');
     }
 
+    function _urlDoExtra(file, kind, inline) {
+      return `/api/media-extra/${encodeURIComponent(file)}/`
+           + `${encodeURIComponent(kind.replace(/^\./, ''))}${inline ? '?inline=1' : ''}`;
+    }
+
     function baixarExtra(file, kind, ev) {
       ev?.stopPropagation();
-      window.location.href = `/api/media-extra/${encodeURIComponent(file)}/${encodeURIComponent(kind.replace(/^\./, ''))}`;
+      window.location.href = _urlDoExtra(file, kind, false);
+    }
+
+    // Ver antes de baixar. Um .srt de 40 minutos ou um .json de metadados não
+    // dizem nada pelo nome do arquivo — e baixar para descobrir o que tem
+    // dentro é o caminho longo para uma pergunta simples.
+    async function verExtra(file, kind, label, ev) {
+      ev?.stopPropagation();
+      const corpo = document.getElementById('extra-preview-body');
+      const titulo = document.getElementById('extra-preview-title');
+      if (!corpo) { baixarExtra(file, kind); return; }
+      const ov = document.getElementById('extra-preview-overlay');
+      if (!ov) {
+        // Página em cache com o HTML antigo: o modal não existe. Baixar é o
+        // que o usuário queria de qualquer forma — melhor que não fazer nada.
+        baixarExtra(file, kind);
+        return;
+      }
+      titulo.textContent = `${label} — ${_nomeCurto(file)}`;
+      corpo.innerHTML = '<p class="preview-aviso">Carregando…</p>';
+      ov.classList.add('open');
+      attachFocusTrap('extra-preview-overlay');
+
+      const baixar = `<div class="preview-acoes">
+        <button type="button" class="btn btn-secondary" onclick="baixarExtra('${jsAttr(file)}', '${jsAttr(kind)}')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Baixar para o PC
+        </button>
+      </div>`;
+
+      if (kind.endsWith('capa.jpg')) {
+        corpo.innerHTML = `<img class="preview-capa" alt="Capa de ${esc(_nomeCurto(file))}"
+                                src="${_urlDoExtra(file, kind, true)}">` + baixar;
+        return;
+      }
+      try {
+        const r = await fetch(_urlDoExtra(file, kind, false));
+        if (!r.ok) throw new Error();
+        let texto = await r.text();
+        // JSON cru numa linha só é ilegível; identado dá para ler de olho.
+        if (kind.endsWith('.json')) {
+          try { texto = JSON.stringify(JSON.parse(texto), null, 2); } catch {}
+        }
+        corpo.innerHTML = `<pre class="preview-texto">${esc(texto)}</pre>` + baixar;
+      } catch {
+        corpo.innerHTML = '<p class="preview-aviso">Não foi possível abrir este arquivo.</p>' + baixar;
+      }
+    }
+
+    function _nomeCurto(file) {
+      const m = _mediaFiles.find(x => x.file === file);
+      return (m?.name || file).replace(/\.[^.]+$/, '');
+    }
+
+    function fecharPreviewExtra() {
+      const ov = document.getElementById('extra-preview-overlay');
+      if (!ov) return;
+      ov.classList.remove('open');
+      detachFocusTrap('extra-preview-overlay');
     }
 
     // Grupos abertos na Biblioteca. Vive fora do render porque um loadMedia()

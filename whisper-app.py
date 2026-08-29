@@ -3203,7 +3203,8 @@ def _is_social_dl_url(url: str) -> bool:
 def _run_social_download_only(task_id, url, media_type, existing_filename=None,
                               visibility=VIS_PRIVATE, subtitles=False,
                               sub_langs="pt,en", auto_subs=False, thumbnail=False,
-                              metadata=False, folder=""):
+                              metadata=False, folder="", group=None,
+                              group_name=None, group_index=None):
     # "auto" num link de rede social significa vídeo: é o que essas páginas
     # entregam. Deixar o valor cru aqui daria o mesmo resultado por acaso —
     # explícito é melhor que depender de uma comparação que falha em silêncio.
@@ -3254,9 +3255,9 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None,
             # é o que faz as 8 fotos de um carrossel aparecerem como um item só.
             _save_media(fn, f"{rotulo}{ext}", url=url, is_transcribed=False,
                         status="done", force_name=True,
-                        group=(base if len(origens) > 1 else None),
-                        group_name=(titulo_post if len(origens) > 1 else None),
-                        group_index=(i if len(origens) > 1 else None))
+                        group=(base if len(origens) > 1 else group),
+                        group_name=(titulo_post if len(origens) > 1 else group_name),
+                        group_index=(i if len(origens) > 1 else group_index))
             finais.append(fn)
 
         # A entrada provisória só sai depois de os arquivos reais estarem no
@@ -4026,7 +4027,9 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
                        existing_filename: str | None = None,
                        visibility: str = VIS_PRIVATE,
                        container: str = "auto", audio_format: str = "mp3",
-                       resuming: bool = False, folder: str = ""):
+                       resuming: bool = False, folder: str = "",
+                       group: str | None = None, group_name: str | None = None,
+                       group_index: int | None = None):
     # "auto": o tipo é resolvido AQUI, dentro da thread, e não no endpoint —
     # assim cada URL de um lote misto descobre o seu próprio tipo, e a consulta
     # de rede não segura a resposta do request.
@@ -4083,9 +4086,9 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
                 _mark_pending_visibility(fn, visibility)
                 rotulo = titulo_base if len(baixadas) == 1 else f"{titulo_base} ({i}/{len(baixadas)})"
                 _save_media(fn, rotulo, url=url, is_transcribed=False, status="done",
-                            group=(task_id if len(baixadas) > 1 else None),
-                            group_name=(titulo_base if len(baixadas) > 1 else None),
-                            group_index=(i if len(baixadas) > 1 else None))
+                            group=(task_id if len(baixadas) > 1 else group),
+                            group_name=(titulo_base if len(baixadas) > 1 else group_name),
+                            group_index=(i if len(baixadas) > 1 else group_index))
                 nomes.append(fn)
             if folder:
                 with _media_lock:
@@ -4194,7 +4197,8 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
         if subtitles or thumbnail or metadata:
             _guardar_extras(os.path.splitext(filename)[0],
                             _extras_ao_lado(os.path.splitext(filename)[0], filename))
-        _save_media(filename, f"{title}.{real_ext}", url=url, is_transcribed=False, status="done")
+        _save_media(filename, f"{title}.{real_ext}", url=url, is_transcribed=False, status="done",
+                    group=group, group_name=group_name, group_index=group_index)
         # Pasta de destino (usada pelas assinaturas em modo "só baixar"):
         # _save_media não recebe folder, então gravamos logo depois — ele
         # preserva o campo nas gravações seguintes.
@@ -4239,7 +4243,8 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
                 auto_subs=auto_subs, thumbnail=thumbnail, metadata=metadata,
                 audio_lang=audio_lang, existing_filename=None, visibility=visibility,
                 container=container, audio_format=audio_format, resuming=False,
-                folder=folder)
+                folder=folder, group=group, group_name=group_name,
+                group_index=group_index)
         _save_media(filename, "Erro no Download", url=url, is_transcribed=False, status="error")
         _set_task(task_id, status="error", progress=0, phase="error",
                   name="Erro no Download", error=str(e), filename=filename)
@@ -4279,7 +4284,10 @@ def _kickoff_download_only(url: str, media_type: str, quality: str, **advanced) 
                                      "auto_subs": advanced.get("auto_subs", False),
                                      "thumbnail": advanced.get("thumbnail", False),
                                      "metadata": advanced.get("metadata", False),
-                                     "folder": advanced.get("folder", "")},
+                                     "folder": advanced.get("folder", ""),
+                                     "group": advanced.get("group"),
+                                     "group_name": advanced.get("group_name"),
+                                     "group_index": advanced.get("group_index")},
                              daemon=True)
         t.start()
         return {"task_id": task_id}
@@ -4411,17 +4419,27 @@ async def api_download_advanced(
     if not validated_seeds:
         raise HTTPException(400, "Nenhuma URL válida informada")
 
-    # "Playlist inteira" expande CADA seed (link único ou cada linha do lote)
-    final_urls: list[str] = []
+    # "Playlist inteira" expande CADA seed (link único ou cada linha do lote).
+    # Cada expansão vira um GRUPO: 30 vídeos de uma playlist são um download só
+    # do ponto de vista de quem pediu, e listá-los soltos na Biblioteca é a
+    # mesma bagunça do carrossel. Vínculo = (url, grupo do post a que pertence).
+    final_urls: list[tuple[str, dict]] = []
     if playlist == "true":
         for seed in validated_seeds:
             try:
-                expanded, _ = _resolve_playlist_urls(seed)
+                expanded, titulo = _resolve_playlist_urls(seed)
             except Exception:
-                expanded = [seed]  # falhou ao expandir — tenta como item único mesmo assim
-            final_urls.extend(expanded)
+                expanded, titulo = [seed], None  # falhou ao expandir — item único
+            if len(expanded) > 1:
+                gid = uuid.uuid4().hex[:12]
+                nome = titulo or "Playlist"
+                final_urls.extend((u, {"group": gid, "group_name": nome,
+                                       "group_index": i})
+                                  for i, u in enumerate(expanded, 1))
+            else:
+                final_urls.extend((u, {}) for u in expanded)
     else:
-        final_urls = validated_seeds
+        final_urls = [(u, {}) for u in validated_seeds]
 
     truncated = len(final_urls) > _ADVANCED_MAX_TOTAL_ITEMS
     final_urls = final_urls[:_ADVANCED_MAX_TOTAL_ITEMS]
@@ -4434,10 +4452,10 @@ async def api_download_advanced(
         container=container, audio_format=audio_format,
     )
     task_ids: list[str | None] = []
-    for u in final_urls:
+    for u, vinculo in final_urls:
         try:
             u = _validate_media_url(u)   # SSRF + scheme guard per URL (finding #10)
-            res = _kickoff_download_only(u, media_type, quality, **advanced)
+            res = _kickoff_download_only(u, media_type, quality, **advanced, **vinculo)
             task_ids.append(res["task_id"])
         except Exception:
             # Não derruba o lote inteiro por causa de um item; pula.
