@@ -1998,7 +1998,7 @@ function _buildRowInner(f) {
             ? `<span class="ftag ftag-public" title="Visível para os funcionários na Área Pública"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>Pública</span>`
             : ''}
           ${f.has_original
-            ? `<span class="ftag ftag-orig-ok" title="O arquivo de áudio/vídeo original ainda está em uploads/"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>Original disponível</span>`
+            ? `<button type="button" class="ftag ftag-orig-ok ftag-clicavel" title="O arquivo de áudio/vídeo original está na Biblioteca de Mídia — clique para abri-lo lá" onclick="irParaBiblioteca('${jsAttr(f.file)}')"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>Original na Biblioteca</button>`
             : `<span class="ftag ftag-orig-gone" title="Arquivo original foi apagado — a transcrição continua disponível"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>Original apagado</span>`}
         </div>
       </td>
@@ -2061,7 +2061,12 @@ function _buildRowInner(f) {
             </div>
             <div class="dd-item" role="menuitem" tabindex="-1" onclick="dlWithOriginal('${jsAttr(f.file)}')">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
-              Baixar transcrição + original (ZIP)
+              Baixar tudo em ZIP (transcrição + original + extras)
+            </div>
+            <div class="dd-sep"></div>
+            <div class="dd-item" role="menuitem" tabindex="-1" onclick="irParaBiblioteca('${jsAttr(f.file)}')">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="14" height="14" rx="2"/><path d="M3 7v12a2 2 0 0 0 2 2h12"/></svg>
+              Ver na Biblioteca de Mídia
             </div>` : ''}
             <div class="dd-sep"></div>` : ''}
             ${f.url ? `
@@ -4838,6 +4843,74 @@ enhanceSelects();
       'Metadados': '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
     };
 
+    // Biblioteca e Transcrições são o MESMO item visto de dois lados. O chip é
+    // o caminho de ida: mostra o estado da transcrição e leva até ela.
+    function _chipDeTranscricao(f) {
+      const t = f.transcript;
+      if (!t) return '';
+      if (t.status === 'done') {
+        return `<button type="button" class="ftag ftag-transcrito" title="Abrir a transcrição deste item${t.model ? ` (modelo ${esc(t.model)})` : ''}"
+                  onclick="irParaTranscricao('${jsAttr(f.file)}', event)">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>Transcrição
+        </button>`;
+      }
+      if (t.status === 'error') {
+        return `<button type="button" class="ftag ftag-transcrito-erro" title="A transcrição deste item falhou — clique para ver o motivo"
+                  onclick="irParaTranscricao('${jsAttr(f.file)}', event)">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>Transcrição falhou
+        </button>`;
+      }
+      return `<span class="ftag ftag-transcrevendo" title="Transcrição em andamento — acompanhe na aba Transcrições">
+        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Transcrevendo…
+      </span>`;
+    }
+
+    // O que entra no ZIP "tudo": extras + transcrição, quando houver.
+    function _temPacote(f) {
+      return !!(f.extras?.length || f.transcript?.status === 'done');
+    }
+
+    function _conteudoDoPacote(f) {
+      const partes = [];
+      if (f.transcript?.status === 'done') partes.push('transcrição');
+      (f.extras || []).forEach(x => partes.push(x.label.toLowerCase()));
+      return partes.join(' + ');
+    }
+
+    function dlMediaCompleto(filename) {
+      closeAllDDs();
+      window.location = `/api/download-media-full/${encodeURIComponent(filename)}`;
+    }
+
+    async function irParaTranscricao(file, ev) {
+      ev?.stopPropagation();
+      closeAllDDs();
+      switchMainTab('transcriptions');
+      // A aba pode nunca ter sido aberta nesta sessão — sem isso, `files` está
+      // vazio e o item "não existe".
+      if (!files.length) await loadHistory();
+      const alvo = files.find(x => x.file === file);
+      if (!alvo) { showToast('Transcrição não encontrada.', 'error'); return; }
+      viewFile(alvo.id);
+    }
+
+    async function irParaBiblioteca(file) {
+      closeAllDDs();
+      switchMainTab('media');
+      if (!_mediaFiles.length) await loadMedia();
+      const item = _mediaFiles.find(m => m.file === file);
+      if (!item) { showToast('Este item não está mais na Biblioteca.', 'error'); return; }
+      // Se pertence a um post, abre o grupo — senão a linha existe nos dados
+      // mas não na tela, e o destaque não teria onde acontecer.
+      if (item.group) _mediaGruposAbertos.add(item.group);
+      renderMedia(_getVisibleMedia());
+      const tr = document.querySelector(`#media-tbody tr[data-id="${CSS.escape(file)}"]`);
+      if (!tr) return;
+      tr.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      tr.classList.add('row-destacada');
+      setTimeout(() => tr.classList.remove('row-destacada'), 2200);
+    }
+
     function _chipsDeExtras(f) {
       if (!f.extras?.length) return '';
       return f.extras.map(x => `
@@ -4977,8 +5050,13 @@ enhanceSelects();
                 ${f.on_disk ? `
                 <div class="dd-item" role="menuitem" tabindex="-1" onclick="dlMediaFile('${jsAttr(f.file)}')">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                  Baixar Original para o PC
+                  Baixar só ${f.type === 'image' ? 'a imagem' : f.type === 'audio' ? 'o áudio' : 'o vídeo'}
                 </div>
+                ${_temPacote(f) ? `
+                <div class="dd-item" role="menuitem" tabindex="-1" onclick="dlMediaCompleto('${jsAttr(f.file)}')">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
+                  Baixar tudo em ZIP (${_conteudoDoPacote(f)})
+                </div>` : ''}
                 ${_me.is_admin ? `
                 <div class="dd-item" role="menuitem" tabindex="-1" onclick="compressOneMedia('${jsAttr(f.file)}')">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
@@ -5006,8 +5084,8 @@ enhanceSelects();
               ${f.on_disk ? _fileTypeIconHtml(f.file) : ''}
               <div class="file-name">${esc(f.name)}</div>
             </div>
-            ${((f.visibility === 'public' && _me.is_admin) || f.extras?.length) ? `
-            <div class="file-tags">${(f.visibility === 'public' && _me.is_admin) ? `<span class="ftag ftag-public" title="Visível para os funcionários na Área Pública"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>Pública</span>` : ''}${_chipsDeExtras(f)}</div>` : ''}
+            ${((f.visibility === 'public' && _me.is_admin) || f.extras?.length || f.transcript) ? `
+            <div class="file-tags">${(f.visibility === 'public' && _me.is_admin) ? `<span class="ftag ftag-public" title="Visível para os funcionários na Área Pública"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>Pública</span>` : ''}${_chipDeTranscricao(f)}${_chipsDeExtras(f)}</div>` : ''}
           </td>
           <td class="col-date" data-label="Enviado"><div class="file-date">${esc(f.date)}</div></td>
           <td class="col-dur" data-label="Duração"><div class="file-dur">${formatBytes(f.size_bytes)}</div></td>

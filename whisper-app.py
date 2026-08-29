@@ -2042,6 +2042,10 @@ async def api_media_history(request: Request):
         on_disk_set = set(os.listdir(UPLOAD_DIR))
     except OSError:
         on_disk_set = set()
+    # Biblioteca e Transcrições são a MESMA mídia vista de dois ângulos, ligadas
+    # pelo nome do arquivo. Sem este cruzamento, a Biblioteca não sabia dizer se
+    # o item já tem transcrição — e o usuário tinha que procurar na outra aba.
+    historico = {h.get("file"): h for h in _load_history() if h.get("file")}
     out = []
     for m in media:
         entry = dict(m)
@@ -2064,6 +2068,13 @@ async def api_media_history(request: Request):
              "size_bytes": os.path.getsize(caminho) if os.path.exists(caminho) else 0}
             for caminho, sufixo in _sidecars_for(filename)
         ] if on_disk else []
+        h = historico.get(filename)
+        entry["transcript"] = {
+            "status": h.get("status"),
+            "model": h.get("mode") or h.get("model"),
+            "date": h.get("date"),
+            "task_id": h.get("task_id"),
+        } if h else None
         out.append(entry)
     return out
 
@@ -2076,6 +2087,41 @@ _SIDECAR_MIME = {
     ".legenda.txt":  ("text/plain; charset=utf-8", False),
     ".meta.json":    ("application/json", False),
 }
+
+
+@app.get("/api/download-media-full/{filename}")
+async def api_download_media_full(filename: str, request: Request):
+    """A mídia + tudo que veio com ela, num ZIP só.
+
+    O download de um item entregava apenas o arquivo de mídia: capa, legendas,
+    metadados e a transcrição ficavam de fora, cada um atrás de um caminho
+    diferente. Aqui sai o pacote completo do item.
+    """
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    caminho = os.path.join(UPLOAD_DIR, filename)
+    if not os.path.isfile(caminho):
+        raise HTTPException(404, "Mídia não encontrada no servidor")
+
+    exibicao = _original_media_name_for(filename) or filename
+    base_exibicao = os.path.splitext(exibicao)[0]
+    zip_path = os.path.join(DATA_DIR, f"midia_{uuid.uuid4().hex[:8]}.zip")
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.write(caminho, exibicao)
+        for sc_path, sc_ext in _sidecars_for(filename):
+            zf.write(sc_path, base_exibicao + sc_ext)
+        # A transcrição é do MESMO item — se existe, vai junto. Quem baixa "tudo"
+        # não quer descobrir depois que o texto ficou noutra aba.
+        dir_result = os.path.join(RESULTS_DIR, _result_base(filename))
+        if os.path.isdir(dir_result):
+            _ensure_markdown(filename)
+            base = _result_base(filename)
+            for nome in sorted(os.listdir(dir_result)):
+                if nome.startswith(base):
+                    zf.write(os.path.join(dir_result, nome),
+                             os.path.join("transcricao", base_exibicao + nome[len(base):]))
+    return FileResponse(zip_path, filename=f"{base_exibicao}_completo.zip",
+                        background=BackgroundTask(_safe_remove, zip_path))
 
 
 @app.get("/api/media-extra/{filename}/{kind}")
@@ -2778,6 +2824,10 @@ async def api_download_with_original(filename: str, request: Request):
         if (os.path.commonpath([os.path.realpath(upload_path), os.path.realpath(UPLOAD_DIR)])
                 == os.path.realpath(UPLOAD_DIR) and os.path.exists(upload_path)):
             zf.write(upload_path, media_name)
+        # Capa, legendas e metadados que vieram no mesmo download. Levam o
+        # nome-base de exibição, para no ZIP ficar óbvio de qual mídia são.
+        for sc_path, sc_ext in _sidecars_for(filename):
+            zf.write(sc_path, display + sc_ext)
 
     # Delete the temp ZIP once it's been streamed to the client (finding #4)
     return FileResponse(zip_path, filename=f"{display}_completo.zip",

@@ -2628,3 +2628,27 @@ body[data-role="public"] .nav-group-label.group-empty-for-public { display: none
                     color:var(--slate-900); }
 .ftag-extra svg { color:var(--slate-400); }
 .ftag-extra:hover svg { color:var(--blue); }
+
+/* Ponte entre Biblioteca e Transcrições: são o mesmo item visto de dois
+   lados, então cada lado mostra o estado do outro e leva até ele. */
+.ftag-transcrito { border:1px solid var(--blue); background:var(--blue-50);
+                   color:var(--blue-dk); font-family:inherit; cursor:pointer;
+                   transition:background var(--t) var(--ease), color var(--t) var(--ease); }
+.ftag-transcrito:hover { background:var(--blue); color:var(--on-accent); }
+.ftag-transcrito:hover svg { color:var(--on-accent); }
+.ftag-transcrevendo { border:1px solid var(--slate-200); background:var(--slate-50);
+                      color:var(--slate-500); }
+.ftag-transcrito-erro { border:1px solid var(--red); background:transparent;
+                        color:var(--red); font-family:inherit; cursor:pointer; }
+.ftag-clicavel { font-family:inherit; cursor:pointer; }
+
+/* Destaque ao chegar num item vindo da outra aba — sem ele o usuário aterrissa
+   numa tabela longa sem saber qual linha foi a que ele pediu. */
+@keyframes row-destacada-pulso {
+  0%, 100% { background:transparent; }
+  20%, 60% { background:var(--blue-50); }
+}
+.row-destacada { animation:row-destacada-pulso 2.2s var(--ease); }
+@media (prefers-reduced-motion:reduce) {
+  .row-destacada { animation:none; box-shadow:inset 3px 0 0 var(--blue); }
+}
