@@ -1339,6 +1339,15 @@ async def api_history(request: Request):
         # Normaliza para o frontend saber desenhar o selo "Pública" sem ter que
         # tratar o caso legado (campo ausente = privado).
         entry["visibility"] = _vis_of(entry)
+        # Capa, legendas e metadados que vieram no download desta mídia. É a
+        # mesma lista que a Biblioteca mostra — as duas abas são o mesmo item,
+        # então o que dá para baixar de um lado tem de dar do outro.
+        entry["extras"] = [
+            {"kind": sufixo, "label": _SIDECAR_ROTULOS.get(sufixo, sufixo),
+             "file": os.path.basename(caminho),
+             "size_bytes": os.path.getsize(caminho) if os.path.exists(caminho) else 0}
+            for caminho, sufixo in _sidecars_for(entry.get("file") or "")
+        ] if entry["has_original"] else []
         out.append(entry)
     return out
 

@@ -144,6 +144,10 @@ function _historyToFiles(data) {
       // 'public' = está na Área Pública. O backend sempre manda o campo
       // normalizado; o fallback cobre uma resposta antiga em cache.
       visibility:     h.visibility === 'public' ? 'public' : 'private',
+      // Capa/legendas/metadados que vieram no download desta mídia — os mesmos
+      // que a Biblioteca mostra. Sem carregar aqui, a aba não teria como
+      // oferecer o que o outro lado oferece.
+      extras:         Array.isArray(h.extras) ? h.extras : [],
       _progress:      carried._progress,
       _phase:         carried._phase,
       _phaseProgress: carried._phaseProgress,
@@ -2000,6 +2004,7 @@ function _buildRowInner(f) {
           ${f.has_original
             ? `<button type="button" class="ftag ftag-orig-ok ftag-clicavel" title="O arquivo de áudio/vídeo original está na Biblioteca de Mídia — clique para abri-lo lá" onclick="irParaBiblioteca('${jsAttr(f.file)}')"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>Original na Biblioteca</button>`
             : `<span class="ftag ftag-orig-gone" title="Arquivo original foi apagado — a transcrição continua disponível"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>Original apagado</span>`}
+          ${_chipsDeExtras(f)}
         </div>
       </td>
       <td class="col-date" data-label="Enviado"><div class="file-date">${esc(f.date)}</div></td>
@@ -2068,6 +2073,11 @@ function _buildRowInner(f) {
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="14" height="14" rx="2"/><path d="M3 7v12a2 2 0 0 0 2 2h12"/></svg>
               Ver na Biblioteca de Mídia
             </div>` : ''}
+            ${(f.extras || []).length ? `<div class="dd-sep"></div>` + f.extras.map(x => `
+            <div class="dd-item" role="menuitem" tabindex="-1" onclick="verExtra('${jsAttr(f.file)}', '${jsAttr(x.kind)}', '${jsAttr(x.label)}', event)">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${_EXTRA_ICONES[x.label] || _EXTRA_ICONES['Metadados']}</svg>
+              Ver ${esc(x.label.toLowerCase())} (baixar dentro)
+            </div>`).join('') : ''}
             <div class="dd-sep"></div>` : ''}
             ${f.url ? `
             <div class="dd-item" role="menuitem" tabindex="-1" onclick="openOriginalLink('${jsAttr(f.url)}')">
@@ -4926,6 +4936,36 @@ enhanceSelects();
         </button>`).join('');
     }
 
+    // Formatos em que uma transcrição sai. Uma lista só, usada pelas duas abas
+    // — se um formato novo aparecer, ele aparece nos dois lugares.
+    const _FORMATOS_DE_TRANSCRICAO = [
+      { value: 'txt',        label: 'TXT',        description: 'O texto corrido, sem marcações',
+        icon: `<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>` },
+      { value: 'srt',        label: 'SRT',        description: 'Legendas com tempo, para vídeo',
+        icon: `<rect x="3" y="3" width="18" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>` },
+      { value: 'timestamps', label: 'Timestamps', description: 'O texto com a marca de tempo de cada trecho',
+        icon: `<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>` },
+      { value: 'md',         label: 'Markdown',   description: 'Formatado, para colar em documento',
+        icon: `<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/>` },
+      { value: 'json',       label: 'JSON',       description: 'Os dados crus, para programar em cima',
+        icon: `<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>` },
+    ];
+
+    // Baixar a transcrição a partir da BIBLIOTECA. A rota é por nome de
+    // arquivo, o mesmo dos dois lados — não depende da aba de Transcrições
+    // ter sido aberta nesta sessão.
+    async function baixarTranscricaoDaMidia(file) {
+      closeAllDDs();
+      const fmt = await showChoice({
+        title: 'Baixar a transcrição',
+        message: `De "${_nomeCurto(file)}". Em que formato?`,
+        iconKind: 'info',
+        choices: _FORMATOS_DE_TRANSCRICAO,
+      });
+      if (!fmt) return;
+      window.location = `/api/download/${encodeURIComponent(file)}/${fmt}`;
+    }
+
     function _urlDoExtra(file, kind, inline) {
       return `/api/media-extra/${encodeURIComponent(file)}/`
            + `${encodeURIComponent(kind.replace(/^\./, ''))}${inline ? '?inline=1' : ''}`;
@@ -4983,7 +5023,10 @@ enhanceSelects();
     }
 
     function _nomeCurto(file) {
-      const m = _mediaFiles.find(x => x.file === file);
+      // A visualização é chamada das duas abas: procura na Biblioteca e, se o
+      // item não estiver carregado lá, no histórico de transcrições.
+      const m = _mediaFiles.find(x => x.file === file)
+             || files.find(x => x.file === file);
       return (m?.name || file).replace(/\.[^.]+$/, '');
     }
 
@@ -5121,6 +5164,11 @@ enhanceSelects();
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                   Baixar só ${f.type === 'image' ? 'a imagem' : f.type === 'audio' ? 'o áudio' : 'o vídeo'}
                 </div>
+                ${f.transcript?.status === 'done' ? `
+                <div class="dd-item" role="menuitem" tabindex="-1" onclick="baixarTranscricaoDaMidia('${jsAttr(f.file)}')">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                  Baixar a transcrição…
+                </div>` : ''}
                 ${_temPacote(f) ? `
                 <div class="dd-item" role="menuitem" tabindex="-1" onclick="dlMediaCompleto('${jsAttr(f.file)}')">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
