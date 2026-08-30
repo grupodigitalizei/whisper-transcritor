@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Whisper Transcritor — FastAPI + HTML frontend"""
 from __future__ import annotations
-import os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess
+import os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket
 from urllib.parse import urlparse, quote, urljoin
 from html.parser import HTMLParser
 from html import unescape as html_unescape
@@ -241,12 +241,39 @@ def _validate_media_url(url: str) -> str:
     low = host.lower()
     if low == "localhost" or low.endswith(".local") or low.endswith(".internal"):
         raise HTTPException(400, "URL não permitida (host interno)")
+
+    def _interno(ip_txt: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(ip_txt)
+        except ValueError:
+            return False
+        # is_global cobre o que os testes soltos abaixo cobriam e mais: CGNAT,
+        # 0.0.0.0/8, 6to4/Teredo mapeando para privado, etc. Nega tudo que não
+        # é roteável na internet pública.
+        return (not ip.is_global) or ip.is_loopback or ip.is_private \
+            or ip.is_link_local or ip.is_reserved or ip.is_multicast
+
+    # 1. IP escrito na própria URL (http://169.254.169.254/...): decide na hora.
     try:
-        ip = ipaddress.ip_address(low)
-        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved:
+        if _interno(low):
             raise HTTPException(400, "URL não permitida (endereço interno)")
+        return url  # era um IP literal público — nada a resolver
     except ValueError:
-        pass  # not a literal IP — a regular hostname, which is fine
+        pass  # não é IP literal; é um hostname → resolve abaixo
+
+    # 2. Hostname: RESOLVE e nega se QUALQUER registro apontar para dentro.
+    # Sem isto, `evil.com` com um A record para 169.254.169.254 (metadados da
+    # nuvem) ou 127.0.0.1 passava direto — o funcionário logado mandava o
+    # servidor bater em serviços internos (SSRF cego). Resolver aqui fecha o
+    # caso de DNS estático; o de rebinding rápido exige um atacante bem mais
+    # sofisticado e é o teto do que dá para barrar sem um proxy dedicado.
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        raise HTTPException(400, "URL não permitida (host não resolve)")
+    for fam, _t, _p, _c, sockaddr in infos:
+        if _interno(sockaddr[0]):
+            raise HTTPException(400, "URL não permitida (host resolve para endereço interno)")
     return url
 
 def _host_allows_cookies(url: str) -> bool:
