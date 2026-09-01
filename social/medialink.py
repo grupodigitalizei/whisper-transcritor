@@ -81,7 +81,15 @@ def _row(info, platform=None):
 def _ydl(extra=None, cookies_browser=None):
     import yt_dlp
     opts = {"quiet": True, "no_warnings": True, "noprogress": True,
-            "ignoreerrors": True, "extract_flat": False}
+            "ignoreerrors": True, "extract_flat": False,
+            # Não procurar plugins. O construtor do YoutubeDL varre TODO o
+            # sys.path atrás de `yt_dlp_plugins` — o site-packages inteiro,
+            # torch e whisper incluídos. Num diretório sincronizado pelo iCloud
+            # isso vira milhares de leituras de arquivo que o sistema precisa
+            # trazer de volta da nuvem, e o download fica pendurado ANTES de
+            # tocar na rede: 90s sem sair do lugar, contra 2s com isto ligado.
+            # Nada é perdido — este projeto não usa plugin de yt-dlp.
+            "plugin_dirs": []}
     if cookies_browser:
         opts["cookiesfrombrowser"] = (cookies_browser,)
     opts.update(extra or {})
@@ -184,6 +192,24 @@ def save_dataset(probe_result):
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic"}
 
 
+# O Instagram hoje monta o link do post com o autor no meio
+# (/<usuario>/reel/<code>/), mas o extractor do yt-dlp foi escrito para o
+# formato canônico (/reel/<code>/). Reduzir ao canônico antes de entregar tira
+# uma variável do caminho e não muda o destino: o código do post é o mesmo.
+_IG_COM_AUTOR = re.compile(
+    r"^(https?://(?:www\.)?instagram\.com)/[^/]+/(p|tv|reel|reels)/([^/?#&]+)", re.I)
+
+
+def normalizar_url(url):
+    """Reduz o link ao formato que o extractor espera. Fora do Instagram, devolve como veio."""
+    m = _IG_COM_AUTOR.match((url or "").strip())
+    if not m:
+        return url
+    dominio, tipo, code = m.groups()
+    tipo = "reel" if tipo.lower() in ("reel", "reels") else tipo.lower()
+    return f"{dominio}/{tipo}/{code}/"
+
+
 def _melhor_imagem(entry):
     """URL da maior imagem de um item.
 
@@ -248,6 +274,7 @@ def download_all(url, dest=None, audio_only=False, cookies_browser=None,
     que sobrou como imagem é baixado do CDN pelo caminho já validado do
     downloader (allowlist de host, tamanho mínimo, magic bytes).
     """
+    url = normalizar_url(url)
     dest = dest or os.path.join(MEDIA_DIR, "links")
     os.makedirs(dest, exist_ok=True)
     from . import downloader
@@ -396,6 +423,7 @@ def _download_via_browser(url, dest, on_progress=None):
 def download(url, dest=None, audio_only=False, cookies_browser=None,
              on_progress=None):
     """Baixa o vídeo (ou só o áudio) na melhor qualidade disponível."""
+    url = normalizar_url(url)
     dest = dest or os.path.join(MEDIA_DIR, "links")
     os.makedirs(dest, exist_ok=True)
     saved = []

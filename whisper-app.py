@@ -297,6 +297,13 @@ def _build_ydl_opts(url: str, progress_hook, base: dict | None = None) -> dict:
         # Três sockets mortos bastavam para parar a fila inteira em silêncio,
         # sem erro e sem log — só reiniciar resolvia.
         'socket_timeout': 60,
+        # Não procurar plugins: o construtor do YoutubeDL varre TODO o sys.path
+        # atrás de `yt_dlp_plugins`, ou seja, o site-packages inteiro. Com o
+        # venv dentro de uma pasta sincronizada pelo iCloud, cada arquivo que o
+        # sistema despejou precisa voltar da nuvem antes da varredura seguir —
+        # o download travava por minutos SEM CHEGAR NA REDE. Este projeto não
+        # usa plugin de yt-dlp, então não se perde nada.
+        'plugin_dirs': [],
     }
     if _host_allows_cookies(url):
         # YouTube/Google need login cookies for progressive URLs. Only sent to
