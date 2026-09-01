@@ -606,6 +606,10 @@ def _original_media_name_for(filename: str) -> str:
     """Return the media's original full filename (with extension) for download."""
     ext = os.path.splitext(filename)[1]
     def _com_ext(name: str) -> str:
+        # O nome de exibição carrega o link de origem, e barra num nome de
+        # arquivo é separador de caminho — no Content-Disposition isso vira
+        # download com nome truncado ou recusado. Os separadores viram hífen.
+        name = re.sub(r"[/\\:*?\"<>|]+", "-", name)
         # Espaço/ponto no fim quebra a criação do arquivo no Windows e deixa o
         # nome ambíguo em qualquer sistema — some antes de anexar a extensão.
         name = name.rstrip(" .")
@@ -3243,6 +3247,53 @@ def _is_social_dl_url(url: str) -> bool:
         return False
     return any(host == s or host.endswith("." + s) for s in _SOCIAL_DL_SUFFIXES)
 
+# Ruído que o Facebook prega na frente do título: "95K views · 1.6K reactions |".
+# Não é o título do post — é o painel de métricas, e ele empurra o texto de
+# verdade para fora da coluna na tabela.
+_METRICAS_NO_TITULO = re.compile(
+    r"^[^|]*?\b(?:views?|reactions?|comments?|likes?|shares?|"
+    r"visualiza\w+|rea\w+es|coment\w+|curtidas|compartilha\w+)\b[^|]*\|\s*", re.I)
+
+_TITULO_MAX = 90
+
+
+def _titulo_de_post(titulo: str) -> str:
+    """Título legível a partir do que o extractor devolveu.
+
+    Em post de rede social o "título" costuma ser a legenda inteira — no
+    Facebook, precedida do painel de métricas. Sem podar, a Biblioteca fica com
+    uma linha de 600 caracteres onde deveria haver um nome.
+    """
+    t = " ".join((titulo or "").split())          # quebra de linha vira espaço
+    t = _METRICAS_NO_TITULO.sub("", t)
+    if len(t) > _TITULO_MAX:
+        # Corta na última palavra inteira que couber, para não terminar no meio.
+        corte = t[:_TITULO_MAX].rsplit(" ", 1)[0] or t[:_TITULO_MAX]
+        t = corte.rstrip(" .,;:—-") + "…"
+    return t.strip()
+
+
+def _link_curto(url: str) -> str:
+    """O endereço sem o esquema e sem a barra final — cabe no nome e continua
+    identificando o post de onde a mídia veio."""
+    if not url:
+        return ""
+    return re.sub(r"^https?://(?:www\.|web\.|m\.)?", "", url.strip()).rstrip("/")
+
+
+def _nome_com_origem(titulo: str, url: str) -> str:
+    """`Título do post — facebook.com/reel/123`.
+
+    Guardar o link junto do nome é o que responde "de onde veio isto?" sem
+    abrir o item — a pergunta que se faz olhando uma lista de 40 vídeos.
+    """
+    t = _titulo_de_post(titulo)
+    link = _link_curto(url)
+    if t and link:
+        return f"{t} — {link}"
+    return t or link or "mídia"
+
+
 def _run_social_download_only(task_id, url, media_type, existing_filename=None,
                               visibility=VIS_PRIVATE, subtitles=False,
                               sub_langs="pt,en", auto_subs=False, thumbnail=False,
@@ -3283,7 +3334,7 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None,
         # limpeza de sidecars em _cleanup_social_sidecars sabe desmontar).
         base = re.sub(r"_\d+$", "", os.path.splitext(existing_filename)[0]) if existing_filename \
                else f"{task_id[:8]}_social"
-        titulo_post = res.get("title") or base
+        titulo_post = _nome_com_origem(res.get("title") or "", url) or base
         # Capa/legendas/metadados são do POST, então ficam sob a base — num
         # carrossel os 8 arquivos compartilham os mesmos extras.
         _guardar_extras(base, res.get("extras"))
@@ -4122,7 +4173,8 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
             # O nome final carrega a extensão real descoberta no conteúdo, então
             # a entrada provisória (…​.img) precisa sair do catálogo.
             _remove_media_entry(filename)
-            titulo_base = os.path.basename(urlparse(url).path) or "imagem"
+            titulo_base = _nome_com_origem(
+                os.path.basename(urlparse(url).path) or "imagem", url)
             nomes = []
             for i, (caminho, _tam) in enumerate(baixadas, 1):
                 fn = os.path.basename(caminho)
@@ -4240,7 +4292,8 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
         if subtitles or thumbnail or metadata:
             _guardar_extras(os.path.splitext(filename)[0],
                             _extras_ao_lado(os.path.splitext(filename)[0], filename))
-        _save_media(filename, f"{title}.{real_ext}", url=url, is_transcribed=False, status="done",
+        _save_media(filename, f"{_nome_com_origem(title, url)}.{real_ext}", url=url,
+                    is_transcribed=False, status="done",
                     group=group, group_name=group_name, group_index=group_index)
         # Pasta de destino (usada pelas assinaturas em modo "só baixar"):
         # _save_media não recebe folder, então gravamos logo depois — ele
