@@ -200,6 +200,36 @@ _IG_COM_AUTOR = re.compile(
     r"^(https?://(?:www\.)?instagram\.com)/[^/]+/(p|tv|reel|reels)/([^/?#&]+)", re.I)
 
 
+# Atalhos do Facebook. O botão "Compartilhar" do app gera /share/v/<id>/ ou
+# /share/r/<id>/, e o link curto é fb.watch/<id>/ — nenhum dos três tem
+# extractor no yt-dlp: caem no genérico, que não sabe tirar vídeo do Facebook.
+# O endereço real está do outro lado do redirecionamento.
+_FB_ATALHO = re.compile(
+    r"^https?://(?:[\w-]+\.)?(?:facebook\.com/share/|fb\.watch/)", re.I)
+_FB_HOSTS = ("facebook.com", "fb.watch", "fb.com")
+
+
+def expandir_atalho(url, timeout=15):
+    """Segue o redirecionamento de um atalho do Facebook. Devolve como veio
+    se não for atalho, se a rede falhar, ou se o destino sair do Facebook —
+    seguir para fora seria buscar outra coisa, não o vídeo pedido."""
+    if not _FB_ATALHO.match((url or "").strip()):
+        return url
+    try:
+        import requests
+        from urllib.parse import urlparse
+        from .downloader import UA        # mesma identificação do resto do projeto
+        r = requests.head(url, allow_redirects=True, timeout=timeout,
+                          headers={"User-Agent": UA})
+        destino = r.url or url
+        host = (urlparse(destino).hostname or "").lower()
+        if not any(host == h or host.endswith("." + h) for h in _FB_HOSTS):
+            return url
+        return destino
+    except Exception:      # noqa: BLE001 — atalho que não expande segue como veio
+        return url
+
+
 def normalizar_url(url):
     """Reduz o link ao formato que o extractor espera. Fora do Instagram, devolve como veio."""
     m = _IG_COM_AUTOR.match((url or "").strip())
@@ -274,7 +304,7 @@ def download_all(url, dest=None, audio_only=False, cookies_browser=None,
     que sobrou como imagem é baixado do CDN pelo caminho já validado do
     downloader (allowlist de host, tamanho mínimo, magic bytes).
     """
-    url = normalizar_url(url)
+    url = normalizar_url(expandir_atalho(url))
     dest = dest or os.path.join(MEDIA_DIR, "links")
     os.makedirs(dest, exist_ok=True)
     from . import downloader
@@ -423,7 +453,7 @@ def _download_via_browser(url, dest, on_progress=None):
 def download(url, dest=None, audio_only=False, cookies_browser=None,
              on_progress=None):
     """Baixa o vídeo (ou só o áudio) na melhor qualidade disponível."""
-    url = normalizar_url(url)
+    url = normalizar_url(expandir_atalho(url))
     dest = dest or os.path.join(MEDIA_DIR, "links")
     os.makedirs(dest, exist_ok=True)
     saved = []

@@ -238,14 +238,22 @@ RESOLVE_TEMPLATE = r"""
 const TARGET_URL = __TARGET_URL__
 const OUT_FILE   = '__OUT_FILE__'
 
-const task = await useOrCreateTaskSpace('igsorter resolve')
+const task = await useOrCreateTaskSpace('resolver midia')
 await openOrReuseTab(TARGET_URL, { wait: true, timeout: 30 })
 
 // mesmo hook da coleta: guarda as respostas de API que contêm as URLs de mídia
 const HOOK = `
 (() => {
   if (window.__igsR) return; window.__igsR = true; window.__igsB = [];
-  const keep = (t) => { try { if (t && t.length < 8000000 && t.indexOf('video_versions') !== -1) window.__igsB.push(t) } catch (e) {} };
+  // Cada rede nomeia o campo da URL do vídeo do seu jeito. Guardar só as
+  // respostas com 'video_versions' (Instagram) fazia o Facebook nunca ser
+  // capturado — e como o yt-dlp perdeu o login do Facebook em 2025, este é o
+  // único caminho que resta lá.
+  const MARCAS = ['video_versions', 'playable_url', 'browser_native_hd_url',
+                  'browser_native_sd_url', 'representations'];
+  const keep = (t) => { try {
+    if (t && t.length < 8000000 && MARCAS.some(m => t.indexOf(m) !== -1)) window.__igsB.push(t);
+  } catch (e) {} };
   const _f = window.fetch;
   window.fetch = function () {
     const p = _f.apply(this, arguments);
@@ -275,10 +283,25 @@ const found = await js(String.raw`(() => {
   const og = (p) => document.querySelector('meta[property="' + p + '"]')?.content || null;
   out.video = out.video || og('og:video') || og('og:video:secure_url');
   out.image = og('og:image');
-  // 3) respostas de API capturadas (melhor qualidade, URL assinada do CDN)
-  for (const body of (window.__igsB || [])) {
-    const m = body.match(/"video_versions":\s*\[\s*\{[^}]*?"url":\s*"([^"]+)"/);
-    if (m) { out.video = m[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/'); break }
+  // 3) respostas de API capturadas (melhor qualidade, URL assinada do CDN).
+  //    A ordem dos padrões é a ordem de preferência: HD antes de SD.
+  const limpar = (u) => u.replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+  const PADROES = [
+    /"video_versions":\s*\[\s*\{[^}]*?"url":\s*"([^"]+)"/,      // Instagram
+    /"playable_url_quality_hd":\s*"([^"]+)"/,                     // Facebook HD
+    /"browser_native_hd_url":\s*"([^"]+)"/,                       // Facebook HD
+    /"playable_url":\s*"([^"]+)"/,                                // Facebook SD
+    /"browser_native_sd_url":\s*"([^"]+)"/,                       // Facebook SD
+  ];
+  //    O Facebook injeta o mesmo JSON em <script> da própria página, então o
+  //    HTML entra na busca junto com o que foi interceptado — vídeo aberto
+  //    direto pela URL não dispara nenhuma chamada de API.
+  const fontes = (window.__igsB || []).concat([document.documentElement.innerHTML]);
+  busca: for (const padrao of PADROES) {
+    for (const corpo of fontes) {
+      const m = corpo && corpo.match(padrao);
+      if (m && m[1]) { out.video = limpar(m[1]); break busca }
+    }
   }
   return out;
 })()`)

@@ -88,7 +88,11 @@ def test_espaco_em_volta_e_aparado():
 
 
 def test_os_dois_caminhos_de_download_normalizam():
-    """Normalizar só em download_all deixaria o outro caminho com o bug."""
+    """Normalizar só em download_all deixaria o outro caminho com o bug.
+
+    A limpeza do endereço acontece junto com a expansão de atalho do Facebook,
+    numa linha só — as duas tratam a mesma coisa: pôr o link no formato que o
+    extractor entende antes de entregar."""
     with open(os.path.join(_ROOT, "social", "medialink.py"), encoding="utf-8") as fh:
         fonte = fh.read()
-    assert fonte.count("url = normalizar_url(url)") == 2
+    assert fonte.count("url = normalizar_url(expandir_atalho(url))") == 2
