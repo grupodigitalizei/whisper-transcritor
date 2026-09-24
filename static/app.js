@@ -3647,17 +3647,29 @@ function setAdvType(type) {
 
   // Qualidade não se aplica do mesmo jeito a áudio — troca as opções do select.
   // Para imagem não existe escolha de qualidade: o arquivo é o que está lá.
+  //
+  // O select é reescrito SEMPRE, inclusive quando fica escondido. Antes ele só
+  // era reescrito no ramo visível, então o valor da escolha anterior continuava
+  // lá dentro e ia no formulário: escolher "Menor Espaço" em Áudio e trocar
+  // para Automático enviava `worst` — e se o auto detectasse vídeo, o pedido
+  // virava justamente o contrário, a maior qualidade disponível.
   const q = document.getElementById('adv-quality-select');
   const qWrap = q?.closest('div');
   if (qWrap) qWrap.style.display = semOpcoesDeTipo ? 'none' : '';
-  if (q && !semOpcoesDeTipo) {
-    q.innerHTML = type === 'video'
-      ? `<option value="best">Melhor (Máxima)</option>
+  if (q) {
+    const anterior = q.value;
+    // No modo automático o tipo só é conhecido no servidor; as opções de vídeo
+    // (as alturas) são as que valem lá, então é esta lista que fica.
+    q.innerHTML = type === 'audio'
+      ? `<option value="best">Melhor Original</option>
+         <option value="worst">Menor Espaço</option>`
+      : `<option value="best">Melhor (Máxima)</option>
          <option value="1080p">1080p</option>
          <option value="720p">720p</option>
-         <option value="480p">480p</option>`
-      : `<option value="best">Melhor Original</option>
-         <option value="worst">Menor Espaço</option>`;
+         <option value="480p">480p</option>`;
+    // Mantém a escolha se ela ainda existir na lista nova; senão, volta ao
+    // padrão em vez de deixar um valor órfão selecionado.
+    q.value = [...q.options].some(o => o.value === anterior) ? anterior : 'best';
   }
 
   // Faixa de áudio (dublagem) só existe em vídeo/áudio.

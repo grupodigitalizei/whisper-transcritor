@@ -291,7 +291,8 @@ def _extras_no_diretorio(dest, midias):
 
 
 def download_all(url, dest=None, audio_only=False, cookies_browser=None,
-                 on_progress=None, extras=None):
+                 on_progress=None, extras=None, fmt=None, merge_to="mp4",
+                 audio_codec="mp3", audio_quality=None):
     """Baixa TODAS as mídias do link, em ordem. Devolve `files` (lista).
 
     Um post de rede social não é sempre um arquivo: pode ser um carrossel com
@@ -325,12 +326,18 @@ def download_all(url, dest=None, audio_only=False, cookies_browser=None,
         "progress_hooks": [hook],
         "noplaylist": False,          # o carrossel É a playlist que queremos
         "ignore_no_formats_error": True,   # post de foto não é falha
-        "format": "bestaudio/best" if audio_only else "bestvideo*+bestaudio/best",
-        "merge_output_format": "mp4",
+        # `fmt` vem de quem chamou (a qualidade escolhida na tela). Sem ele,
+        # o padrão histórico: a melhor qualidade disponível.
+        "format": fmt or ("bestaudio/best" if audio_only
+                          else "bestvideo*+bestaudio/best"),
     }
+    if merge_to:
+        opts["merge_output_format"] = merge_to
     if audio_only:
-        opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
-                                   "preferredcodec": "mp3"}]
+        pp = {"key": "FFmpegExtractAudio", "preferredcodec": audio_codec}
+        if audio_quality is not None:
+            pp["preferredquality"] = audio_quality
+        opts["postprocessors"] = [pp]
 
     # Capa, legendas e metadados: gravados COMO ARQUIVO ao lado da mídia, não
     # só embutidos. Embutido é invisível — quem marcou a opção quer poder abrir
@@ -451,8 +458,9 @@ def _download_via_browser(url, dest, on_progress=None):
 
 
 def download(url, dest=None, audio_only=False, cookies_browser=None,
-             on_progress=None):
-    """Baixa o vídeo (ou só o áudio) na melhor qualidade disponível."""
+             on_progress=None, fmt=None, merge_to="mp4", audio_codec="mp3",
+             audio_quality=None):
+    """Baixa o vídeo (ou só o áudio). Sem `fmt`, na melhor qualidade disponível."""
     url = normalizar_url(expandir_atalho(url))
     dest = dest or os.path.join(MEDIA_DIR, "links")
     os.makedirs(dest, exist_ok=True)
@@ -470,13 +478,16 @@ def download(url, dest=None, audio_only=False, cookies_browser=None,
         "outtmpl": os.path.join(dest, "%(extractor_key)s_%(uploader_id)s_%(id)s.%(ext)s"),
         "progress_hooks": [hook],
         "noplaylist": True,
-        "format": "bestaudio/best" if audio_only else
-                  "bestvideo*+bestaudio/best",
-        "merge_output_format": "mp4",
+        "format": fmt or ("bestaudio/best" if audio_only else
+                          "bestvideo*+bestaudio/best"),
     }
+    if merge_to:
+        opts["merge_output_format"] = merge_to
     if audio_only:
-        opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
-                                   "preferredcodec": "mp3"}]
+        pp = {"key": "FFmpegExtractAudio", "preferredcodec": audio_codec}
+        if audio_quality is not None:
+            pp["preferredquality"] = audio_quality
+        opts["postprocessors"] = [pp]
     opts["ignoreerrors"] = False        # queremos ver a falha p/ cair no plano B
     # TikTok em particular quebra de forma intermitente ("Unable to extract
     # universal data for rehydration" — yt-dlp/yt-dlp#17332, em aberto): a
