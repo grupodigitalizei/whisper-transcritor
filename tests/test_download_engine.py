@@ -50,10 +50,12 @@ def _factory(script, seen):
     return lambda opts: _FakeYDL(opts, script, seen)
 
 
+# Espelha o que _build_ydl_opts monta hoje: SEM player_client fixado. A lista
+# fixa que existia aqui (["web", "tv_simply", "ios", "mweb"]) era justamente o
+# que prendia o YouTube em 360p — todos os quatro exigem GVS PO Token.
 BASE = {
     "quiet": True,
     "format": "bestvideo*+bestaudio/best",
-    "extractor_args": {"youtube": {"player_client": ["web", "tv_simply", "ios", "mweb"]}},
     "cookiesfrombrowser": ("chrome",),
 }
 YT = "https://www.youtube.com/watch?v=abc123"
@@ -72,7 +74,7 @@ def test_first_engine_is_untouched_base():
 
 def test_youtube_chain_order():
     names = [e.name for e in de.engines_for(YT)]
-    assert names == ["padrao", "android", "ios_tv", "formato_simples"]
+    assert names == ["padrao", "web_embedded", "tv_vr", "formato_simples"]
 
 
 def test_non_youtube_chain_order():
@@ -92,10 +94,10 @@ def test_falls_through_to_second_engine():
     seen = []
     script = [RuntimeError("SABR: unable to extract"), "salvo no plano B"]
     info, engine = de.run_with_fallback(YT, BASE, _factory(script, seen))
-    assert engine == "android"
+    assert engine == "web_embedded"
     assert info["title"] == "salvo no plano B"
     # 2ª tentativa: cliente trocado e cookies retirados
-    assert seen[1]["extractor_args"]["youtube"]["player_client"] == ["android"]
+    assert seen[1]["extractor_args"]["youtube"]["player_client"] == ["web_embedded"]
     assert "cookiesfrombrowser" not in seen[1]
 
 
@@ -137,7 +139,7 @@ def test_on_engine_reports_alternatives_only():
     de.run_with_fallback(YT, BASE, _factory(script, seen),
                          on_engine=lambda eng, i, total: notes.append((eng.name, i, total)))
     assert notes[0] == ("padrao", 1, 4)     # reportado, mas o caller filtra i==1
-    assert notes[1] == ("android", 2, 4)
+    assert notes[1] == ("web_embedded", 2, 4)
 
 
 def test_base_opts_never_mutated():
@@ -147,8 +149,8 @@ def test_base_opts_never_mutated():
     script = [RuntimeError("x"), RuntimeError("y"), RuntimeError("z"), "ok"]
     de.run_with_fallback(YT, BASE, _factory(script, seen))
     assert BASE["cookiesfrombrowser"] == original["cookiesfrombrowser"]
-    assert BASE["extractor_args"]["youtube"]["player_client"] == \
-           ["web", "tv_simply", "ios", "mweb"]
+    # O mutador cria extractor_args na CÓPIA; o dict do chamador não ganha nada.
+    assert "extractor_args" not in BASE
 
 
 # ── degradação de formato preserva a intenção áudio/vídeo ─────────────────────

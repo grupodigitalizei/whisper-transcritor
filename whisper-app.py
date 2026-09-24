@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Whisper Transcritor — FastAPI + HTML frontend"""
 from __future__ import annotations
-import os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket
+import os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools
 from urllib.parse import urlparse, quote, urljoin
 from html.parser import HTMLParser
 from html import unescape as html_unescape
@@ -280,6 +280,40 @@ def _host_allows_cookies(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
     return any(host == s or host.endswith("." + s) for s in COOKIE_ALLOWED_SUFFIXES)
 
+# O _find_files do yt-dlp desenha uma barra de progresso no logger que recebe;
+# aqui a busca é nossa e não tem por que aparecer.
+class _LogMudo:
+    def debug(self, *a, **k): pass
+    info = warning = error = debug
+
+
+_LOG_MUDO = _LogMudo()
+
+
+@functools.lru_cache(maxsize=1)
+def _chrome_tem_cookies() -> bool:
+    """Este computador tem uma base de cookies do Chrome para ler?
+
+    `cookiesfrombrowser` era anexado sempre que o host permitia. Num computador
+    sem Chrome instalado — ou com a pasta de perfil vazia, que é o caso aqui — o
+    yt-dlp levanta FileNotFoundError ANTES de tocar na rede. Com isso o motor
+    padrão falhava em TODO download do YouTube: o arquivo só vinha pelo plano B,
+    depois do backoff e com um aviso de "Plano B" na tela que não descrevia
+    nenhum problema real.
+
+    Em caso de dúvida devolvemos True: deixar de mandar cookies que existem
+    seria pior do que a tentativa perdida que isto evita.
+    """
+    try:
+        from yt_dlp.cookies import _find_files, _get_chromium_based_browser_settings
+        raiz = _get_chromium_based_browser_settings("chrome")["browser_dir"]
+        if not os.path.isdir(raiz):
+            return False
+        return any(True for _ in _find_files(raiz, "Cookies", _LOG_MUDO))
+    except Exception:       # noqa: BLE001 — API interna do yt-dlp pode mudar
+        return True
+
+
 def _build_ydl_opts(url: str, progress_hook, base: dict | None = None) -> dict:
     """Shared yt-dlp options for every download path (dedups the block that was
     copied across the transcribe + download-only flows — finding #11). Attaches
@@ -288,9 +322,18 @@ def _build_ydl_opts(url: str, progress_hook, base: dict | None = None) -> dict:
         'quiet': True,
         'nocolor': True,
         'progress_hooks': [progress_hook],
-        # Bypass YouTube's SABR streaming (yt-dlp#12482) by preferring clients
-        # that still expose progressive URLs; 'web' stays last as fallback.
-        'extractor_args': {'youtube': {'player_client': ['web', 'tv_simply', 'ios', 'mweb']}},
+        # NÃO fixe player_client do YouTube aqui.
+        #
+        # Esta linha já existiu como ['web', 'tv_simply', 'ios', 'mweb'], para
+        # contornar o SABR (yt-dlp#12482). Virou o contrário: hoje os QUATRO
+        # exigem GVS PO Token, e sem token o yt-dlp descarta todo formato HD —
+        # sobra o itag 18, progressivo 360p. Medido em três vídeos: com a lista
+        # fixa, 5 formatos e teto de 360p; sem ela, 42-53 formatos e 1080p/2160p.
+        # Ou seja: o seletor de qualidade da tela não tinha o que escolher.
+        # Quais clientes exigem token muda com o tempo, e o padrão do yt-dlp é
+        # atualizado a cada release — fixar aqui é assinar para ficar para trás.
+        # Se um vídeo específico falhar, quem cobre é a cascata do
+        # download_engine, que tenta clientes alternativos.
         'retries': 3,
         # Sem isto, uma conexão que abre e depois estagna (CDN mudo, túnel
         # caindo) trava o yt-dlp para sempre SEGURANDO um slot do _download_sem.
@@ -305,13 +348,96 @@ def _build_ydl_opts(url: str, progress_hook, base: dict | None = None) -> dict:
         # usa plugin de yt-dlp, então não se perde nada.
         'plugin_dirs': [],
     }
-    if _host_allows_cookies(url):
+    if _host_allows_cookies(url) and _chrome_tem_cookies():
         # YouTube/Google need login cookies for progressive URLs. Only sent to
         # allowlisted hosts so cookies never leak to arbitrary domains.
         opts['cookiesfrombrowser'] = ('chrome',)
     if base:
         opts.update(base)
     return opts
+
+# ── Seletor de formato do yt-dlp ───────────────────────────────
+# Alturas oferecidas na tela. O valor é o TETO: "720p" quer dizer "até 720p".
+_TETOS_DE_ALTURA = {"1080p": 1080, "720p": 720, "480p": 480}
+
+# Qualidades aceitas nos formulários. `container` e `audio_format` já tinham
+# allowlist; `quality` não tinha, e um valor desconhecido caía calado no
+# "melhor disponível" — o oposto exato de quem mandou "worst".
+_VALID_QUALITIES = {"best", "worst", *_TETOS_DE_ALTURA}
+
+
+def _validate_quality(quality: str) -> str:
+    if quality not in _VALID_QUALITIES:
+        raise HTTPException(400, f"Qualidade inválida: {quality!r}")
+    return quality
+
+
+def _quality_or_best(quality) -> str:
+    """Versão que não levanta, para valores vindos do disco (resume_args) —
+    ali um 400 não teria a quem ser mostrado."""
+    return quality if quality in _VALID_QUALITIES else "best"
+
+
+def _seletor_de_formato(is_video: bool, quality: str, audio_lang: str | None = None,
+                        arquivo_unico: bool = False) -> str:
+    """Monta a string `format` do yt-dlp para a qualidade pedida.
+
+    Quatro armadilhas moram aqui, e as quatro já morderam:
+
+    1. **Precedência.** No yt-dlp o `/` liga MAIS FRACO que o `+`. Então
+       `bestvideo+bestaudio[language^=pt]/bestaudio` não é "vídeo mais (áudio pt
+       ou qualquer áudio)": é "(vídeo+áudio pt) OU um áudio sozinho". Quando a
+       faixa pedida não existia, o usuário pedia vídeo e recebia um arquivo só
+       de áudio com extensão .mp4. Por isso a alternativa de idioma vai entre
+       parênteses.
+    2. **O fallback tem que repetir o teto.** `bestvideo[height<=480]+bestaudio/best`
+       termina num `best` sem limite: num site que só publica formatos
+       progressivos, pedir 480p entregava 1080p.
+    3. **Áudio precisa de `/best`.** `bestaudio` sozinho não seleciona NADA onde
+       não há faixa separada; o download só se salvava depois de percorrer a
+       cascata inteira de motores, com o backoff todo.
+    4. **"720p" num vídeo em pé não é `height<=720`.** Um Reel 720x1280 tem 1280
+       de altura, então o filtro não casa com nada e o pedido cai no melhor
+       disponível — justo no conteúdo que mais passa por aqui (Reels, TikTok,
+       Shorts). "720p" quer dizer "o lado menor tem 720", então depois da
+       tentativa por altura vem a mesma tentativa por largura. Em vídeo
+       deitado a segunda nunca é alcançada: se a altura não coube, a largura,
+       que é maior, também não cabe.
+
+    `arquivo_unico` é o modo "manter o container original": ali não há mesclagem,
+    então o seletor precisa pedir um formato já completo — mas ainda dentro do
+    teto, que antes era jogado fora junto.
+    """
+    teto = _TETOS_DE_ALTURA.get(quality)
+    # Deitado primeiro, em pé depois — ver a armadilha 4 no docstring.
+    limites = [f"[height<={teto}]", f"[width<={teto}]"] if teto else [""]
+    pior = quality == "worst"
+
+    if not is_video:
+        faixa = "worstaudio" if pior else "bestaudio"
+        escolha = f"({faixa}[language^={audio_lang}]/{faixa})" if audio_lang else faixa
+        # Um progressivo do qual o ffmpeg extrai o áudio é melhor do que falhar
+        # porque o site não publica faixa de áudio separada.
+        alternativas = [escolha, "worst" if pior else "best"]
+    elif pior:
+        alternativas = ([] if arquivo_unico else ["worstvideo+worstaudio"]) + ["worst", "best"]
+    else:
+        audio = "bestaudio"
+        if audio_lang:
+            audio = f"({audio}[language^={audio_lang}]/{audio})"
+        mesclados = [] if arquivo_unico else [f"bestvideo{lim}+{audio}" for lim in limites]
+        unicos = [f"best{lim}" for lim in limites]
+        alternativas = mesclados + unicos + ["best"]
+
+    # Dedup preservando a ordem: sem teto, `unico` já é "best" e repeti-lo só
+    # deixaria o seletor mais feio no log.
+    vistas, saida = set(), []
+    for alt in alternativas:
+        if alt not in vistas:
+            vistas.add(alt)
+            saida.append(alt)
+    return "/".join(saida)
+
 
 def _cleanup_task_files(prefix: str) -> None:
     """Best-effort removal of any (partial/.part) files matching `prefix` in
@@ -2719,7 +2845,10 @@ async def api_resume_download(task_id: str, request: Request):
     kwargs["resuming"] = True
     threading.Thread(target=_run_download_only,
                      args=(task_id, args["url"], args.get("media_type", "video"),
-                           args.get("quality", "best")),
+                           # resume_args foi lido do disco: revalida, senão um
+                           # arquivo de estado antigo (ou editado) injetaria uma
+                           # qualidade que o seletor não sabe montar.
+                           _quality_or_best(args.get("quality"))),
                      kwargs=kwargs, daemon=True).start()
     return {"ok": True, "message": "Retomando de onde parou."}
 
@@ -3298,12 +3427,23 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None,
                               visibility=VIS_PRIVATE, subtitles=False,
                               sub_langs="pt,en", auto_subs=False, thumbnail=False,
                               metadata=False, folder="", group=None,
-                              group_name=None, group_index=None):
+                              group_name=None, group_index=None,
+                              quality="best", container="auto",
+                              audio_format="mp3", audio_lang=None):
     # "auto" num link de rede social significa vídeo: é o que essas páginas
     # entregam. Deixar o valor cru aqui daria o mesmo resultado por acaso —
     # explícito é melhor que depender de uma comparação que falha em silêncio.
     audio_only = (media_type == "audio")
-    prov = existing_filename or f"{task_id[:8]}_social.{'mp3' if audio_only else 'mp4'}"
+    # Qualidade e formato de saída antes não chegavam até aqui: o kickoff
+    # descartava os três, e todo link de Instagram/TikTok/Facebook/X baixava
+    # sempre na máxima, em mp4. Os selects existiam na tela sem fazer nada.
+    sem_remux = (audio_format if audio_only else container) == "original"
+    fmt = _seletor_de_formato(not audio_only, quality, audio_lang,
+                              arquivo_unico=(not audio_only and sem_remux))
+    codec_audio = "mp3" if audio_format in ("auto", "original") else audio_format
+    ext_prov = codec_audio if audio_only else \
+               ("mp4" if container in ("auto", "original") else container)
+    prov = existing_filename or f"{task_id[:8]}_social.{ext_prov}"
     state = {"filename": prov}
     _mark_pending_visibility(prov, visibility)
     _save_media(prov, "Obtendo mídia…", url=url, is_transcribed=False, status="processing")
@@ -3321,6 +3461,12 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None,
             # várias fotos/vídeos, e antes só o primeiro item vinha.
             res = social_medialink.download_all(
                 url, dest=tmpdir, audio_only=audio_only, on_progress=_prog,
+                fmt=fmt,
+                merge_to=(None if (not audio_only and sem_remux)
+                          else ("mp4" if container in ("auto", "original") else container)),
+                audio_codec=codec_audio,
+                audio_quality=(None if sem_remux else
+                               ("0" if quality != "worst" else "5")),
                 extras={"thumbnail": thumbnail, "metadata": metadata,
                         "subtitles": subtitles, "sub_langs": sub_langs,
                         "auto_subs": auto_subs}
@@ -3566,6 +3712,7 @@ async def api_transcribe_batch(
     quality:        str  = Form("best"),   # NEW: used when transcribe=false
 ):
     media_type = _validate_media_type(media_type)
+    quality = _validate_quality(quality)
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado. Execute: pip install yt-dlp")
 
@@ -4218,28 +4365,30 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
 
         ydl_opts = _build_ydl_opts(url, _hook)
 
-        # Faixa de áudio (dublagem): filtra o componente de áudio por idioma —
-        # cai de volta pro melhor disponível se o idioma pedido não existir.
-        audio_sel = f'bestaudio[language^={audio_lang}]/bestaudio' if audio_lang else 'bestaudio'
+        # O seletor inteiro (teto de altura, faixa de áudio por idioma, plano B
+        # que respeita o teto, vídeo em pé) mora em _seletor_de_formato — ver o
+        # docstring de lá para as quatro armadilhas que esta linha já escondeu.
+        ydl_opts['outtmpl'] = upload_path.replace(f'.{ext}', '.%(ext)s')
 
         if is_video:
-            height_caps = {'1080p': 1080, '720p': 720, '480p': 480}
-            video_sel = f'bestvideo[height<={height_caps[quality]}]' if quality in height_caps else 'bestvideo'
-            ydl_opts['format'] = f'{video_sel}+{audio_sel}/best'
-            ydl_opts['outtmpl'] = upload_path.replace(f'.{ext}', '.%(ext)s')
-            if container == 'original':
-                # Sem remux: fica no container que o site entregou. Evita uma
-                # recodificação/remux desnecessária quando não faz diferença.
-                ydl_opts['format'] = 'best'
-            else:
+            # "original" = sem remux, fica no container que o site entregou.
+            # Isso pede um formato JÁ completo (não dá para mesclar sem
+            # reempacotar), mas continua respeitando a qualidade escolhida.
+            sem_remux = container == 'original'
+            ydl_opts['format'] = _seletor_de_formato(
+                True, quality, audio_lang, arquivo_unico=sem_remux)
+            if not sem_remux:
                 ydl_opts['merge_output_format'] = ext
         else:
-            worst_sel = f'worstaudio[language^={audio_lang}]/worstaudio' if audio_lang else 'worstaudio'
-            ydl_opts['format'] = worst_sel if quality == 'worst' else audio_sel
-            ydl_opts['outtmpl'] = upload_path.replace(f'.{ext}', '.%(ext)s')
+            ydl_opts['format'] = _seletor_de_formato(False, quality, audio_lang)
             if audio_format != 'original':
                 ydl_opts['postprocessors'] = [
-                    {'key': 'FFmpegExtractAudio', 'preferredcodec': ext}]
+                    {'key': 'FFmpegExtractAudio', 'preferredcodec': ext,
+                     # Sem isto o ffmpeg usa o bitrate padrão do encoder, e
+                     # "Melhor Original" saía idêntico a "Menor Espaço".
+                     # 0 = melhor VBR; em "worst" deixamos o padrão, que é o
+                     # arquivo pequeno que a opção promete.
+                     'preferredquality': '0' if quality != 'worst' else '5'}]
 
         # Extras opcionais (Download Avançado): legendas, thumbnail e metadados
         # embutidos no próprio arquivo — mantém o modelo de "1 arquivo por item"
@@ -4292,8 +4441,13 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
         if subtitles or thumbnail or metadata:
             _guardar_extras(os.path.splitext(filename)[0],
                             _extras_ao_lado(os.path.splitext(filename)[0], filename))
+        # force_name: a entrada já existe desde o início do download, com o nome
+        # provisório "Obtendo vídeo...". Sem forçar, _save_media preserva o nome
+        # da primeira gravação e o provisório virava o nome DEFINITIVO na
+        # Biblioteca — é o que estava gravado em media.json. O caminho social já
+        # forçava; o genérico, não.
         _save_media(filename, f"{_nome_com_origem(title, url)}.{real_ext}", url=url,
-                    is_transcribed=False, status="done",
+                    is_transcribed=False, status="done", force_name=True,
                     group=group, group_name=group_name, group_index=group_index)
         # Pasta de destino (usada pelas assinaturas em modo "só baixar"):
         # _save_media não recebe folder, então gravamos logo depois — ele
@@ -4371,6 +4525,10 @@ def _kickoff_download_only(url: str, media_type: str, quality: str, **advanced) 
         # visibility eram repassados, então marcar essas opções no Download
         # Avançado não fazia nada num link de Instagram/TikTok — sem erro e sem
         # arquivo, que é a pior combinação possível.
+        #
+        # `quality`, `container` e `audio_format` entraram na mesma lista pelo
+        # mesmo motivo: ficavam para trás aqui, e a escolha de qualidade num
+        # link de rede social era puro enfeite de tela.
         t = threading.Thread(target=_run_social_download_only,
                              args=(task_id, url, media_type),
                              kwargs={"existing_filename": advanced.get("existing_filename"),
@@ -4383,7 +4541,11 @@ def _kickoff_download_only(url: str, media_type: str, quality: str, **advanced) 
                                      "folder": advanced.get("folder", ""),
                                      "group": advanced.get("group"),
                                      "group_name": advanced.get("group_name"),
-                                     "group_index": advanced.get("group_index")},
+                                     "group_index": advanced.get("group_index"),
+                                     "quality": quality,
+                                     "container": advanced.get("container", "auto"),
+                                     "audio_format": advanced.get("audio_format", "mp3"),
+                                     "audio_lang": advanced.get("audio_lang")},
                              daemon=True)
         t.start()
         return {"task_id": task_id}
@@ -4401,6 +4563,7 @@ async def api_yt_download_only(
     quality: str = Form("best")
 ):
     media_type = _validate_media_type(media_type)
+    quality = _validate_quality(quality)
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado.")
     url = _validate_media_url(url)   # SSRF + scheme guard (finding #10)
@@ -4488,6 +4651,7 @@ async def api_download_advanced(
     audio_format: str = Form("auto"),   # mp3/m4a/wav/opus/original — só áudio
 ):
     media_type = _validate_media_type(media_type)
+    quality = _validate_quality(quality)
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado.")
     container, audio_format = _validate_output_format(container, audio_format)

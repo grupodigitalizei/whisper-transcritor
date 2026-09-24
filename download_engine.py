@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import time
 from urllib.parse import urlparse
 
@@ -80,12 +81,32 @@ def _yt_client(clients: list[str]):
     return _mut
 
 
+# Teto de altura embutido no seletor ("bestvideo[height<=720]"). O motor
+# degradado precisa lê-lo de volta para não jogar fora a qualidade que o
+# usuário escolheu na tela.
+_RE_TETO_ALTURA = re.compile(r"height<=(\d+)")
+
+
 def _degraded_format(opts: dict, url: str) -> dict:
     """Último recurso: pede o formato mais simples que existir. Resolve o caso
     de a combinação pedida (ex.: bestvideo+bestaudio numa altura específica) não
-    estar disponível — melhor uma qualidade menor do que nenhum arquivo."""
+    estar disponível — melhor uma qualidade menor do que nenhum arquivo.
+
+    O teto de altura, se houver, é preservado: quem pediu 480p não deve receber
+    1080p só porque o download precisou cair para o plano B. O `/best` solto no
+    fim continua garantindo que existe uma última saída."""
     out = copy.deepcopy(opts)
-    out["format"] = "bestaudio/best" if _wants_audio(opts) else "best"
+    if _wants_audio(opts):
+        out["format"] = "bestaudio/best"
+        return out
+    teto = _RE_TETO_ALTURA.search(str(opts.get("format") or ""))
+    if teto:
+        n = teto.group(1)
+        # Largura também: num vídeo em pé (Reel, Short) o lado de 720 é a
+        # largura, e só o filtro de altura deixaria o teto sem efeito.
+        out["format"] = f"best[height<={n}]/best[width<={n}]/best"
+    else:
+        out["format"] = "best"
     return out
 
 
@@ -102,11 +123,16 @@ def engines_for(url: str) -> list[_Engine]:
     """Cadeia de motores para esta URL. O primeiro é sempre o atual, intacto."""
     chain = [_Engine("padrao", "padrão", _as_is)]
     if _is_youtube(url):
-        # Ordem escolhida por taxa de acerto observada nos relatos do yt-dlp
-        # quando o cliente 'web' falha por SABR/PO-token.
+        # Só clientes que NÃO exigem GVS PO Token (ver a PO-Token-Guide do
+        # yt-dlp). Os antigos 'android' e 'ios'/'tv_embedded' saíram daqui:
+        # medidos em três vídeos, 'android' entregava 5 formatos com teto de
+        # 360p e 'ios'+'tv_embedded' só devolvia "Requested format is not
+        # available" — um plano B que degradava a qualidade ou não baixava.
+        # 'web_embedded' devolveu 1080p/2160p nos mesmos três; 'android_vr'
+        # fica por último porque só entrega 360p, mas entrega.
         chain += [
-            _Engine("android", "cliente Android", _yt_client(["android"])),
-            _Engine("ios_tv", "cliente iOS/TV", _yt_client(["ios", "tv_embedded"])),
+            _Engine("web_embedded", "player incorporado", _yt_client(["web_embedded"])),
+            _Engine("tv_vr", "clientes TV/VR", _yt_client(["tv", "android_vr"])),
         ]
     else:
         chain.append(_Engine("sem_cookies", "sem cookies", _no_cookies))
