@@ -32,7 +32,9 @@ await wait(3)
 
 const info = await pageInfo()
 if (info && info.dialog) { await cdp('Page.handleJavaScriptDialog', { accept: true }) }
-const loggedIn = await js(String.raw`(() => !!document.cookie.match(/sessionid=/) || !document.querySelector('input[name="username"]'))()`)
+// `sessionid` é HttpOnly (invisível ao JS) e o formulário de login não aparece
+// num perfil visto deslogado — `ds_user_id` é o sinal que o JS enxerga.
+const loggedIn = await js(String.raw`(() => /(^|;\s*)ds_user_id=/.test(document.cookie))()`)
 if (!loggedIn) {
   cliLog('NOT_LOGGED_IN')
 } else {
@@ -93,9 +95,18 @@ while (items.length < MAX_POSTS && pages < Math.ceil(MAX_POSTS / 33) + 2) {
   let body
   try {
     body = await browserFetch(url, { headers: { 'x-ig-app-id': '936619743392459', 'x-requested-with': 'XMLHttpRequest' } })
-  } catch (e) { cliLog('PAGE_FAIL ' + pages + ': ' + e.message); break }
+  } catch (e) {
+    // Deslogado, o Instagram responde 401 {"require_login":true} — o
+    // browserFetch levanta erro em vez de devolver o corpo.
+    if (/HTTP 40[13]/.test(e.message)) { cliLog('LOGIN_REQUIRED'); break }
+    cliLog('PAGE_FAIL ' + pages + ': ' + e.message); break
+  }
+  // Logado, o Instagram passou a redirecionar esta rota para a home (HTML):
+  // a API do feed não serve mais o web. Sinaliza para o Python cair na
+  // interceptação, que lê o que a própria página carrega.
+  if (typeof body === 'string' && body.trimStart().startsWith('<')) { cliLog('FEED_API_BLOCKED'); break }
   const j = typeof body === 'string' ? JSON.parse(body) : body
-  if (j && j.message === 'login_required') { cliLog('LOGIN_REQUIRED'); break }
+  if (j && (j.message === 'login_required' || j.require_login)) { cliLog('LOGIN_REQUIRED'); break }
   if (!j || !Array.isArray(j.items) || j.items.length === 0) { cliLog('NO_ITEMS page ' + pages); break }
   items.push(...j.items)
   cliLog('PROGRESS ' + items.length)
@@ -123,7 +134,7 @@ const payload = { collected_at: new Date().toISOString(), source: 'feed_api',
   profile, count: finalItems.length, items: finalItems }
 
 try {
-  const fs = require('fs')
+  const fs = await import('fs')
   fs.writeFileSync(OUT_FILE, JSON.stringify(payload))
   cliLog('SAVED:' + OUT_FILE)
 } catch (e) {
@@ -149,7 +160,9 @@ cliLog('task space id: ' + task.id)
 await openOrReuseTab('https://www.instagram.com/', { wait: true, timeout: 30 })
 await wait(2)
 
-const loggedIn = await js(String.raw`(() => !!document.cookie.match(/sessionid=/) || !document.querySelector('input[name="username"]'))()`)
+// `sessionid` é HttpOnly (invisível ao JS) e o formulário de login não aparece
+// num perfil visto deslogado — `ds_user_id` é o sinal que o JS enxerga.
+const loggedIn = await js(String.raw`(() => /(^|;\s*)ds_user_id=/.test(document.cookie))()`)
 if (!loggedIn) {
   cliLog('NOT_LOGGED_IN')
 } else {
@@ -160,9 +173,13 @@ if (!loggedIn) {
     let body
     try {
       body = await browserFetch(url, { headers: { 'x-ig-app-id': '936619743392459', 'x-requested-with': 'XMLHttpRequest' } })
-    } catch (e) { cliLog('URL_FAIL ' + code + ': ' + e.message); continue }
+    } catch (e) {
+      if (/HTTP 40[13]/.test(e.message)) { cliLog('LOGIN_REQUIRED'); break }
+      cliLog('URL_FAIL ' + code + ': ' + e.message); continue
+    }
+    if (typeof body === 'string' && body.trimStart().startsWith('<')) { cliLog('MEDIA_API_BLOCKED'); break }
     const j = typeof body === 'string' ? JSON.parse(body) : body
-    if (j && j.message === 'login_required') { cliLog('LOGIN_REQUIRED'); break }
+    if (j && (j.message === 'login_required' || j.require_login)) { cliLog('LOGIN_REQUIRED'); break }
     if (j && Array.isArray(j.items) && j.items[0]) {
       items.push(j.items[0])
       cliLog('PROGRESS ' + items.length)
@@ -177,7 +194,7 @@ if (!loggedIn) {
   const payload = { collected_at: new Date().toISOString(), source: 'urls',
     profile, count: items.length, items }
   try {
-    const fs = require('fs')
+    const fs = await import('fs')
     fs.writeFileSync(OUT_FILE, JSON.stringify(payload))
     cliLog('SAVED:' + OUT_FILE)
   } catch (e) {
@@ -275,10 +292,29 @@ def _run_ego(script, on_progress, timeout):
     return "\n".join(lines), lines
 
 
+def _read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 def _finish(out_file, output, lines):
     if "NOT_LOGGED_IN" in output or "LOGIN_REQUIRED" in output:
+        if os.path.isfile(out_file):
+            os.remove(out_file)  # dataset vazio não pode virar "coleta anterior"
         raise RuntimeError("Instagram não está logado no ego lite. Abra o ego lite, "
                            "faça login no instagram.com e tente novamente.")
+    if "MEDIA_API_BLOCKED" in output:
+        if os.path.isfile(out_file):
+            os.remove(out_file)
+        raise RuntimeError("o Instagram recusou a consulta do post (respondeu com uma "
+                           "página em vez de dados). Tente de novo em alguns minutos.")
+    m = re.search(r"PAGE_FAIL \d+: (.*)", output)
+    if m and '"count":0,' in _read(out_file):
+        os.remove(out_file)
+        raise RuntimeError("o Instagram recusou a listagem do feed: " + m.group(1)[:200])
     if os.path.isfile(out_file) and os.path.getsize(out_file) > 2:
         return out_file
     m = re.search(r"BEGIN_IGSORTER_JSON\s*(\{.*\})\s*END_IGSORTER_JSON", output, re.S)
@@ -309,7 +345,86 @@ def collect_profile(username, max_posts=100, since_days=None, on_progress=None,
     script = NODE_PROFILE % {"username": username, "max_posts": int(max_posts),
                              "since_ts": since_ts, "out_file": out_file}
     output, lines = _run_ego(script, on_progress, timeout)
+    if "FEED_API_BLOCKED" in output and "LOGIN_REQUIRED" not in output \
+            and "NOT_LOGGED_IN" not in output:
+        if on_progress:
+            on_progress(None, "API do feed recusada — lendo os posts pela página do perfil")
+        profile = (_payload(out_file, output) or {}).get("profile") or {}
+        return _collect_profile_intercept(username, max_posts, since_ts, profile,
+                                          ds_id, out_file, on_progress)
     _finish(out_file, output, lines)
+    return ds_id, out_file
+
+
+def _payload(out_file, output):
+    """Lê o payload que o script gravou (arquivo, ou o JSON impresso no log)."""
+    import json as _json
+    raw = _read(out_file)
+    if not raw:
+        m = re.search(r"BEGIN_IGSORTER_JSON\s*(\{.*\})\s*END_IGSORTER_JSON", output, re.S)
+        raw = m.group(1) if m else ""
+    try:
+        return _json.loads(raw) if raw else None
+    except ValueError:
+        return None
+
+
+_MAX_SCROLLS = 600   # ~2,5s cada: cabe no timeout de 30 min do ego
+
+
+def _collect_profile_intercept(username, max_posts, since_ts, profile, ds_id,
+                               out_file, on_progress):
+    """Plano B do modo perfil: rola a página e lê as respostas que o próprio
+    Instagram carrega (social/intercept). Grava no formato `rows`."""
+    import json as _json
+    from . import intercept  # import tardio: intercept importa este módulo
+
+    # ~12 posts por rolagem; margem para respostas sem post novo. O teto de
+    # rolagens só segura a coleta "sem limite" — a captura já para sozinha
+    # quando a página não carrega mais nada.
+    scrolls = min(_MAX_SCROLLS, int(max_posts) // 8 + 10)
+    # a contagem da captura inclui sugestões de outras contas — pede com folga
+    alvo = int(max_posts * 1.3) + 12
+    data, _url = intercept.capture("instagram", username, alvo, scrolls, on_progress)
+    rows = intercept._parse_instagram(data.get("captured") or [])
+    # A página também carrega sugestões de outras contas — fica só o perfil.
+    rows = [r for r in rows if (r.get("username") or "").lower() == username]
+    if since_ts:
+        rows = [r for r in rows if not r.get("ts") or r["ts"] >= since_ts]
+    rows = sorted(rows, key=lambda r: r.get("ts") or 0, reverse=True)[:int(max_posts)]
+    if not rows:
+        raise RuntimeError("nenhum post do perfil foi capturado na página. Confira se o "
+                           "perfil existe e se você está logado no Instagram no ego lite.")
+    # A grade do perfil não traz views (view_count nulo); a aba Reels traz
+    # play_count, mas sem o dono do post. Junta as duas pelo código.
+    videos = [r for r in rows if r.get("type") == "Reel/Vídeo" and r.get("views") is None]
+    if videos:
+        if on_progress:
+            on_progress(None, "lendo as views na aba Reels")
+        try:
+            reels, _ = intercept.capture(
+                "instagram", f"https://www.instagram.com/{username}/reels/",
+                len(videos), min(_MAX_SCROLLS, len(videos) // 8 + 10), None)
+            views = {r["code"]: r["views"]
+                     for r in intercept._parse_instagram(reels.get("captured") or [])
+                     if r.get("views") is not None}
+            for r in videos:
+                r["views"] = views.get(r["code"])
+        except RuntimeError as e:
+            if on_progress:
+                on_progress(None, f"views indisponíveis: {str(e)[:150]}")
+
+    profile = dict(profile, username=profile.get("username") or username,
+                   platform="Instagram")
+    # sem views na grade do perfil, o ER cai para likes+comentários/seguidores
+    for r in rows:
+        if r.get("followers") is None:
+            r["followers"] = profile.get("followers")
+    with open(out_file, "w", encoding="utf-8") as f:
+        _json.dump({"collected_at": dt.datetime.now().isoformat(), "source": "intercept",
+                    "platform": "Instagram", "since_ts": since_ts or None,
+                    "profile": profile, "count": len(rows), "rows": rows},
+                   f, ensure_ascii=False)
     return ds_id, out_file
 
 

@@ -148,7 +148,7 @@ for (let i = 0; i < MAX_SCROLLS && total < MAX_ITEMS; i++) {
   else idle = 0
 }
 
-const loggedIn = await js(String.raw`(() => !!document.cookie.match(/sessionid=|c_user=|SID=|sessionid_ss=/))()`)
+const loggedIn = await js(String.raw`(() => !!document.cookie.match(/sessionid=|ds_user_id=|c_user=|SID=|sessionid_ss=/))()`)
 const payload = { collected_at: new Date().toISOString(), url: TARGET_URL,
                   logged_in: loggedIn, captured: captured }
 const fs = await import('fs')
