@@ -97,6 +97,19 @@ function socialFmtDur(s) {
   return m ? `${m}:${String(sec).padStart(2, '0')}` : `0:${String(sec).padStart(2, '0')}`;
 }
 
+// Coleta em andamento sobrevive a F5/navegação: o job continua no servidor e a
+// tela o retoma no init. Só a coleta guarda (as ações de card não retomam).
+const _SOCIAL_JOB_KEY = 'wt:social-job';
+function _socialJobSave(id) {
+  try { sessionStorage.setItem(_SOCIAL_JOB_KEY, id); } catch { /* sem storage */ }
+}
+function _socialJobClear() {
+  try { sessionStorage.removeItem(_SOCIAL_JOB_KEY); } catch { /* sem storage */ }
+}
+function _socialJobSaved() {
+  try { return sessionStorage.getItem(_SOCIAL_JOB_KEY) || ''; } catch { return ''; }
+}
+
 async function initSocialTab() {
   if (_socialInited) return;
   _socialInited = true;
@@ -116,6 +129,15 @@ async function initSocialTab() {
     }
   } catch (e) { /* ignore */ }
   await refreshSocialDatasets();
+  const jobId = _socialJobSaved();
+  if (jobId) {
+    document.getElementById('social-collect-btn').disabled = true;
+    document.getElementById('social-empty').style.display = 'none';
+    const prog = document.getElementById('social-progress');
+    prog.style.display = '';
+    prog.textContent = 'Retomando a coleta em andamento…';
+    pollSocialJob(jobId);
+  }
 }
 
 async function refreshSocialDatasets() {
@@ -167,6 +189,7 @@ async function startSocialCollect() {
     const r = await fetch(url, { method: 'POST', body: fd });
     const j = await r.json();
     if (!r.ok) throw new Error(j.detail || 'falha ao coletar');
+    _socialJobSave(j.job_id);
     pollSocialJob(j.job_id);
   } catch (e) {
     btn.disabled = false;
@@ -190,6 +213,7 @@ function pollSocialJob(jobId, onDone) {
       // existir — uma vez por ação social feita antes do restart.
       if (!res.ok) {
         clearInterval(timer);
+        if (isCollect) _socialJobClear();
         if (prog) prog.textContent = '';
         const btn = document.getElementById('social-collect-btn');
         if (btn) btn.disabled = false;
@@ -207,6 +231,7 @@ function pollSocialJob(jobId, onDone) {
       }
       if (j.status === 'done') {
         clearInterval(timer);
+        if (isCollect) _socialJobClear();
         if (onDone) { onDone(j.result); }
         else {
           document.getElementById('social-collect-btn').disabled = false;
@@ -217,6 +242,7 @@ function pollSocialJob(jobId, onDone) {
         }
       } else if (j.status === 'error') {
         clearInterval(timer);
+        if (isCollect) _socialJobClear();
         showToast((isCollect ? 'Coleta falhou: ' : 'Ação falhou: ') + (j.error || ''), 'error');
         prog.style.display = 'none';   // erro vai pro toast; barra some (evita spinner + texto de erro)
         if (isCollect) {

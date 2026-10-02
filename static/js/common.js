@@ -746,7 +746,18 @@ function showChoice({ title = 'Selecionar', message = '', choices = [], cancelTe
 // _folders: flat list of {path, count} returned by backend.
 // _expandedFolders: Set of paths currently expanded in the tree UI.
 let _folders = [];
-const _expandedFolders = new Set();
+// Guardado em sessionStorage ('wt:folders-open'): navegar entre páginas não
+// fecha a árvore.
+const _FOLDERS_OPEN_KEY = 'wt:folders-open';
+const _expandedFolders = (() => {
+  try {
+    const salvo = JSON.parse(sessionStorage.getItem(_FOLDERS_OPEN_KEY) || '[]');
+    return new Set(Array.isArray(salvo) ? salvo.filter(x => typeof x === 'string') : []);
+  } catch { return new Set(); }
+})();
+function _saveExpandedFolders() {
+  try { sessionStorage.setItem(_FOLDERS_OPEN_KEY, JSON.stringify([..._expandedFolders])); } catch { /* sem storage */ }
+}
 
 async function loadFolders() {
   try {
@@ -877,6 +888,7 @@ function selectFolder(pathOrKey) {
     for (let i = 0; i < segments.length - 1; i++) {
       _expandedFolders.add(segments.slice(0, i + 1).join('/'));
     }
+    _saveExpandedFolders();
   }
   closeSidebar();
   renderFolderTree();
@@ -886,6 +898,7 @@ function selectFolder(pathOrKey) {
 function toggleFolderExpand(path) {
   if (_expandedFolders.has(path)) _expandedFolders.delete(path);
   else _expandedFolders.add(path);
+  _saveExpandedFolders();
   renderFolderTree();
 }
 
@@ -954,6 +967,7 @@ async function promptCreateFolder(parentPath) {
     if (parentPath) {
       const segs = parentPath.split('/');
       for (let i = 0; i < segs.length; i++) _expandedFolders.add(segs.slice(0, i + 1).join('/'));
+      _saveExpandedFolders();
     }
     await loadFolders();
     showToast(`Pasta "${fullPath}" criada.`, 'success');
