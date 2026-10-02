@@ -185,7 +185,7 @@ def _ler(nome):
 
 
 def test_botoes_estao_na_barra_de_selecao():
-    html = _ler("index.html")
+    html = __import__("_front").ler_html()
     barra = html.split('id="media-bulk-bar"')[1].split("</div>\n    </div>")[0]
     assert "transcribeSelectedMedia()" in barra
     assert "moveSelectedMediaToFolder()" in barra
@@ -195,4 +195,4 @@ def test_botoes_estao_na_barra_de_selecao():
     "function transcribeSelectedMedia", "function moveSelectedMediaToFolder",
     "function transcribeOneMedia", "function moveOneMediaToFolder"])
 def test_funcoes_do_front_existem(fn):
-    assert fn in _ler("static/app.js").replace("async function", "function")
+    assert fn in __import__("_front").ler_js().replace("async function", "function")

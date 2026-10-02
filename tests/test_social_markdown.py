@@ -146,8 +146,8 @@ def test_numero_acima_da_trava_e_limitado(coleta):
 
 
 def test_front_nao_tem_mais_max_200():
-    html = open(os.path.join(_HERE, "..", "index.html"), encoding="utf-8").read()
+    html = __import__("_front").ler_html()
     tag = next(l for l in html.splitlines() if 'id="social-max"' in l)
     assert 'max="200"' not in tag and 'placeholder="Todos"' in tag
-    js = open(os.path.join(_HERE, "..", "static", "app.js"), encoding="utf-8").read()
+    js = __import__("_front").ler_js()
     assert "getElementById('social-max').value || '60'" not in js

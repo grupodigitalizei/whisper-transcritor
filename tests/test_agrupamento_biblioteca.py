@@ -3,7 +3,7 @@
 Um carrossel é UM download que rende N arquivos. Antes do agrupamento, um post
 de 8 fotos virava 8 linhas sem nada dizendo que pertencem juntas.
 
-A lógica de agrupar vive no app.js, então os testes rodam as funções de lá no
+A lógica de agrupar vive no JS do front, então os testes rodam as funções de lá no
 node — não uma cópia em Python, que sairia de sincronia sem ninguém notar.
 """
 import json
@@ -15,7 +15,7 @@ import sys
 import pytest
 
 _ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-_APP_JS = os.path.join(_ROOT, "static", "app.js")
+from _front import ler_js
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None,
                                 reason="node não instalado")
@@ -23,8 +23,7 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None,
 
 def _extrair(nome):
     """Recorta uma função do app.js contando chaves a partir da declaração."""
-    with open(_APP_JS, encoding="utf-8") as fh:
-        fonte = fh.read()
+    fonte = ler_js()
     ini = fonte.index(f"function {nome}(")
     nivel, i = 0, fonte.index("{", ini)
     for i in range(i, len(fonte)):

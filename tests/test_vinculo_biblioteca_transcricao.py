@@ -149,8 +149,8 @@ def test_zip_da_transcricao_inclui_os_extras():
 
 # ── front: as duas pontes existem e apontam para o lugar certo ──────────────
 def _app_js():
-    with open(os.path.join(_ROOT, "static", "app.js"), encoding="utf-8") as fh:
-        return fh.read()
+    from _front import ler_js
+    return ler_js()
 
 
 @pytest.mark.parametrize("fn", ["irParaTranscricao", "irParaBiblioteca",

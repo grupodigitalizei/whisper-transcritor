@@ -371,8 +371,8 @@ def test_sem_nada_cai_no_navegador_logado(monkeypatch, tmp_path):
 
 # ── front: o texto tem que contar o que o sistema passou a fazer ─────────────
 def _app_js():
-    with open(os.path.join(_ROOT, "static", "app.js"), encoding="utf-8") as fh:
-        return fh.read()
+    from _front import ler_js
+    return ler_js()
 
 
 def test_dica_de_imagem_menciona_carrossel():

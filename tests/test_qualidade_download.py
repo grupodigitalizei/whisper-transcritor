@@ -352,7 +352,7 @@ def test_medialink_sem_formato_mantem_o_padrao(monkeypatch):
 def test_modo_automatico_nao_vaza_a_escolha_anterior():
     """O select era reescrito só no ramo visível: escolher "Menor Espaço" em
     Áudio e trocar para Automático continuava enviando `worst`."""
-    js = open(os.path.join(_ROOT, "static", "app.js"), encoding="utf-8").read()
+    js = __import__("_front").ler_js()
     trecho = js[js.index("const q = document.getElementById('adv-quality-select')"):][:1600]
     assert "if (q) {" in trecho, "o select precisa ser reescrito mesmo quando escondido"
     assert re.search(r"q\.value\s*=.*'best'", trecho), \

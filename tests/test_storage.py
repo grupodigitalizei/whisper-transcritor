@@ -175,13 +175,8 @@ def test_html_servido_com_no_cache():
     """O CSS e o JS têm cache-busting por ?v=, mas o HTML não tinha nenhum
     header: o navegador servia a página antiga com o JS novo, e qualquer
     elemento adicionado depois (um modal) simplesmente não existia no DOM."""
-    import asyncio, importlib.util, sys, types, os
-    sys.modules.setdefault("whisper", types.ModuleType("whisper"))
-    raiz = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-    spec = importlib.util.spec_from_file_location("wa_cache", os.path.join(raiz, "whisper-app.py"))
-    app = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(app)
-    resp = asyncio.run(app.serve_html())
+    from _front import resposta_pagina
+    resp = resposta_pagina("transcricoes")
     assert "no-cache" in (resp.headers.get("cache-control") or "")
 
 
@@ -233,12 +228,15 @@ def test_modais_ficam_fora_do_app_shell():
     """O focus-trap marca .app-shell como inert para bloquear o fundo. Um modal
     colocado DENTRO dessa árvore fica inerte junto e nenhum clique passa — foi
     o que aconteceu com a prévia do Armazenamento."""
-    import os
-    raiz = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-    html = open(os.path.join(raiz, "index.html"), encoding="utf-8").read()
-    fim_shell = html.rindex("</div><!-- /.app-shell -->")
-    for mid in ("storage-preview-overlay", "settings-overlay",
-                "viewer-overlay", "dialog-overlay"):
+    from _front import render
+    # cada modal é conferido na página onde ele existe
+    pagina_do_modal = {"storage-preview-overlay": "armazenamento",
+                       "settings-overlay": "transcricoes",
+                       "viewer-overlay": "transcricoes",
+                       "dialog-overlay": "transcricoes"}
+    for mid, pagina in pagina_do_modal.items():
+        html = render(pagina)
+        fim_shell = html.rindex("</div><!-- /.app-shell -->")
         pos = html.find(f'id="{mid}"')
         assert pos > 0, f"{mid} não existe no HTML"
         assert pos > fim_shell, (

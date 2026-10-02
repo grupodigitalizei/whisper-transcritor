@@ -37,7 +37,7 @@ def _ler(nome):
 
 # ── 1. a opção precisa ser marcável ─────────────────────────────────────────
 def test_legendas_podem_ser_marcadas_no_modo_automatico():
-    js = _ler("static/app.js")
+    js = __import__("_front").ler_js()
     assert "const podeLegenda = (type === 'video' || ehAuto);" in js
     assert "subsToggle.disabled = type !== 'video';" not in js, \
         "o modo Automático é o padrão da tela — travar ali é travar sempre"
@@ -138,7 +138,7 @@ def test_kickoff_social_repassa_o_vinculo():
 
 # ── 3. os textos precisam descrever o que acontece ──────────────────────────
 def test_textos_nao_prometem_apenas_embutido():
-    html = _ler("index.html")
+    html = __import__("_front").ler_html()
     assert "Embutidas no arquivo (.srt) — quando o vídeo tiver" not in html
     assert "Embutida como capa (thumbnail/cover art) do arquivo" not in html
     assert "Descrição, capítulos e tags embutidos no arquivo" not in html
@@ -150,24 +150,24 @@ def test_textos_nao_prometem_apenas_embutido():
     "fica salva como imagem, visível na Biblioteca",
 ])
 def test_texto_novo_conta_onde_o_arquivo_fica(trecho):
-    assert trecho in _ler("index.html")
+    assert trecho in __import__("_front").ler_html()
 
 
 # ── ver dentro do sistema, não só baixar ────────────────────────────────────
 def test_modal_de_visualizacao_existe():
-    assert 'id="extra-preview-overlay"' in _ler("index.html")
+    assert 'id="extra-preview-overlay"' in __import__("_front").ler_html()
 
 
 def test_modal_fica_fora_da_area_que_o_focus_trap_inertiza():
     """Já aconteceu: modal dentro do .app-shell tem todos os botões mortos."""
-    html = _ler("index.html")
+    html = __import__("_front").render("biblioteca")
     assert html.index("</div><!-- /.app-shell -->") < html.index('id="extra-preview-overlay"')
 
 
 def _corpo(nome):
     """Recorta só o corpo da função, contando chaves — janelas de N caracteres
     invadem a função seguinte e o teste passa a medir a vizinha."""
-    js = _ler("static/app.js")
+    js = __import__("_front").ler_js()
     ini = js.index(f"function {nome}(")
     nivel, i = 0, js.index("{", ini)
     for i in range(i, len(js)):

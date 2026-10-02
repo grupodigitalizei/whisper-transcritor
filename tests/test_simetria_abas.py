@@ -28,9 +28,10 @@ def _ler(nome):
         return fh.read()
 
 
-def _corpo(nome, arquivo="static/app.js"):
+def _corpo(nome, arquivo=None):
     """Recorta o corpo de uma função contando chaves."""
-    fonte = _ler(arquivo)
+    from _front import ler_js
+    fonte = _ler(arquivo) if arquivo else ler_js()
     ini = fonte.index(f"function {nome}(")
     nivel, i = 0, fonte.index("{", ini)
     for i in range(i, len(fonte)):
@@ -92,11 +93,11 @@ def test_original_apagado_nao_lista_extras(ambiente, monkeypatch):
 
 # ── Biblioteca → transcrição ────────────────────────────────────────────────
 def test_biblioteca_oferece_baixar_a_transcricao():
-    assert "baixarTranscricaoDaMidia('${jsAttr(f.file)}')" in _ler("static/app.js")
+    assert "baixarTranscricaoDaMidia('${jsAttr(f.file)}')" in __import__("_front").ler_js()
 
 
 def test_so_oferece_quando_a_transcricao_esta_pronta():
-    js = _ler("static/app.js")
+    js = __import__("_front").ler_js()
     assert "${f.transcript?.status === 'done' ? `" in js
 
 
@@ -110,7 +111,7 @@ def test_usa_a_rota_por_nome_de_arquivo():
 @pytest.mark.parametrize("fmt", ["txt", "srt", "timestamps", "md", "json"])
 def test_todos_os_formatos_da_rota_sao_oferecidos(fmt):
     """A tela não pode oferecer menos do que o backend sabe entregar."""
-    js = _ler("static/app.js")
+    js = __import__("_front").ler_js()
     lista = js[js.index("_FORMATOS_DE_TRANSCRICAO = ["):]
     lista = lista[:lista.index("];")]
     assert f"value: '{fmt}'" in lista
@@ -118,22 +119,22 @@ def test_todos_os_formatos_da_rota_sao_oferecidos(fmt):
 
 def test_a_lista_de_formatos_e_uma_so():
     """Duas listas viram duas verdades: uma aba ganha um formato, a outra não."""
-    assert _ler("static/app.js").count("_FORMATOS_DE_TRANSCRICAO = [") == 1
+    assert __import__("_front").ler_js().count("_FORMATOS_DE_TRANSCRICAO = [") == 1
 
 
 # ── Transcrições → extras ───────────────────────────────────────────────────
 def test_menu_da_transcricao_lista_os_extras():
-    js = _ler("static/app.js")
+    js = __import__("_front").ler_js()
     assert "Ver ${esc(x.label.toLowerCase())} (baixar dentro)" in js
 
 
 def test_linha_da_transcricao_mostra_os_chips():
-    js = _ler("static/app.js")
+    js = __import__("_front").ler_js()
     assert js.count("_chipsDeExtras(f)") >= 2, "Biblioteca e Transcrições"
 
 
 def test_historico_carrega_extras_para_a_tela():
-    assert "extras:         Array.isArray(h.extras) ? h.extras : []" in _ler("static/app.js")
+    assert "extras:         Array.isArray(h.extras) ? h.extras : []" in __import__("_front").ler_js()
 
 
 def test_nome_do_item_e_achado_nas_duas_listas():
