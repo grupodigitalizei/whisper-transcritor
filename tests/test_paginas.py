@@ -139,12 +139,15 @@ def test_equipe_nao_recebe_marcador_de_admin_no_body():
 
 # ── páginas extraídas do SPA (uma por etapa) ─────────────────────────────────
 # id: (rota, id do card, arquivo js, modais próprios, aba antiga do SPA)
+# _ABERTAS: páginas que a equipe também acessa (as outras são admin-only).
+_ABERTAS = {"download", "biblioteca"}
 _EXTRAIDAS = {
     "armazenamento": ("/armazenamento", "card-storage", "js/pages/armazenamento.js",
                       ["storage-preview-overlay"], "storage"),
     "comprimir": ("/comprimir", "card-compress", "js/pages/comprimir.js", [], "compress"),
     "assinaturas": ("/assinaturas", "card-subs", "js/pages/assinaturas.js", [], "subs"),
     "redes-sociais": ("/redes-sociais", "card-social", "js/pages/redes-sociais.js", [], "social"),
+    "download": ("/download", "card-advanced", "js/pages/download.js", [], "advanced"),
 }
 _IDS_EXTRAIDAS = sorted(_EXTRAIDAS)
 
@@ -153,7 +156,7 @@ _IDS_EXTRAIDAS = sorted(_EXTRAIDAS)
 def test_pagina_extraida_renderiza_com_card_e_scripts(pid):
     rota, card, js, modais, aba = _EXTRAIDAS[pid]
     app = _app()
-    assert app._PAGES[pid][0] == rota and app._PAGES[pid][2] is True  # admin-only
+    assert app._PAGES[pid][0] == rota and app._PAGES[pid][2] is (pid not in _ABERTAS)
     html = app._render_page(pid, app.auth.ROLE_ADMIN).body.decode("utf-8")
     assert f'id="{card}"' in html
     assert "js/common.js" in html and js in html and "app.js" not in html
@@ -183,9 +186,11 @@ def test_pagina_extraida_menu_marca_aria_current(pid):
 
 @pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
 def test_pagina_extraida_equipe_vai_para_transcricoes(pid):
+    """Admin-only: a equipe cai em /transcricoes. Abertas: a equipe entra."""
     rota = _EXTRAIDAS[pid][0]
     app = _app()
-    assert app._page_redirect_for(rota, app.auth.ROLE_PUBLIC) == "/transcricoes"
+    esperado = None if pid in _ABERTAS else "/transcricoes"
+    assert app._page_redirect_for(rota, app.auth.ROLE_PUBLIC) == esperado
     assert app._page_redirect_for(rota, app.auth.ROLE_ADMIN) is None
 
 

@@ -1977,8 +1977,7 @@ function switchTab(tab) {
 // Roving-tabindex keyboard handler for tablists (ArrowLeft/Right/Home/End).
 // Group = 'main' for the page tabs, 'modal' for the upload modal tabs.
 const _TABLIST_GROUPS = {
-  main:  ['main-tab-transcriptions', 'main-tab-public', 'main-tab-media',
-          'main-tab-advanced'],
+  main:  ['main-tab-transcriptions', 'main-tab-public', 'main-tab-media'],
   modal: ['tab-file', 'tab-url', 'tab-batch'],
   'adv-type':    ['adv-type-auto', 'adv-type-video', 'adv-type-audio', 'adv-type-image'],
   'adv-urlmode': ['adv-urlmode-single', 'adv-urlmode-batch'],
