@@ -135,3 +135,76 @@ def test_equipe_nao_recebe_marcador_de_admin_no_body():
     app = _app()
     html = app._render_page("spa", app.auth.ROLE_PUBLIC).body.decode("utf-8")
     assert 'data-role="public"' in html and 'data-page="spa"' in html
+
+
+# ── páginas extraídas do SPA (uma por etapa) ─────────────────────────────────
+# id: (rota, id do card, arquivo js, modais próprios, aba antiga do SPA)
+_EXTRAIDAS = {
+    "armazenamento": ("/armazenamento", "card-storage", "js/pages/armazenamento.js",
+                      ["storage-preview-overlay"], "storage"),
+}
+_IDS_EXTRAIDAS = sorted(_EXTRAIDAS)
+
+
+@pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
+def test_pagina_extraida_renderiza_com_card_e_scripts(pid):
+    rota, card, js, modais, aba = _EXTRAIDAS[pid]
+    app = _app()
+    assert app._PAGES[pid][0] == rota and app._PAGES[pid][2] is True  # admin-only
+    html = app._render_page(pid, app.auth.ROLE_ADMIN).body.decode("utf-8")
+    assert f'id="{card}"' in html
+    assert "js/common.js" in html and js in html and "app.js" not in html
+    assert f'data-page="{pid}"' in html
+    # o card não nasce escondido
+    trecho = html[html.index(f'id="{card}"'):][:200]
+    assert "display:none" not in trecho
+    fim_shell = html.rindex("</div><!-- /.app-shell -->")
+    for m in modais:
+        assert html.index(f'id="{m}"') > fim_shell
+
+
+@pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
+def test_pagina_extraida_menu_marca_aria_current(pid):
+    rota, _c, _j, _m, aba = _EXTRAIDAS[pid]
+    app = _app()
+    html = app._render_page(pid, app.auth.ROLE_ADMIN).body.decode("utf-8")
+    tag = re.search(r'<a [^>]*id="main-tab-%s"[^>]*>' % aba, html).group(0)
+    assert f'href="{rota}"' in tag and 'aria-current="page"' in tag
+    assert "onclick" not in tag and 'role="tab"' not in tag
+    # no SPA o mesmo item é link real, sem aria-current
+    spa = app._render_page("spa", app.auth.ROLE_ADMIN).body.decode("utf-8")
+    tag_spa = re.search(r'<a [^>]*id="main-tab-%s"[^>]*>' % aba, spa).group(0)
+    assert f'href="{rota}"' in tag_spa and "aria-current" not in tag_spa
+    assert "onclick" not in tag_spa
+
+
+@pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
+def test_pagina_extraida_equipe_vai_para_transcricoes(pid):
+    rota = _EXTRAIDAS[pid][0]
+    app = _app()
+    assert app._page_redirect_for(rota, app.auth.ROLE_PUBLIC) == "/transcricoes"
+    assert app._page_redirect_for(rota, app.auth.ROLE_ADMIN) is None
+
+
+@pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
+def test_card_extraido_saiu_do_spa(pid):
+    _r, card, _j, modais, aba = _EXTRAIDAS[pid]
+    app = _app()
+    spa = app._render_page("spa", app.auth.ROLE_ADMIN).body.decode("utf-8")
+    assert f'id="{card}"' not in spa
+    for m in modais:
+        assert f'id="{m}"' not in spa
+    js = _ler("static/app.js")
+    assert f"'{aba}'" not in js.split("function switchMainTab")[1].split("\n}\n")[0]
+
+
+@pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
+def test_link_antigo_com_aba_redireciona_para_a_pagina(pid):
+    import asyncio
+    rota, _c, _j, _m, aba = _EXTRAIDAS[pid]
+    app = _app()
+
+    class _Req:
+        query_params = {"aba": aba}
+    resp = asyncio.run(app.serve_html(_Req()))
+    assert resp.status_code == 303 and resp.headers["location"] == rota

@@ -1376,7 +1376,11 @@ app = FastAPI(title="Whisper Transcritor", lifespan=_lifespan)
 # própria aqui. id: (rota, título, admin_only, script da página).
 _PAGES = {
     "spa": ("/", "Transcrições", False, "app.js"),
+    "armazenamento": ("/armazenamento", "Armazenamento", True, "armazenamento"),
 }
+# Aba do SPA -> página que a substituiu. O nav usa a rota limpa e o "/?aba=<tab>"
+# antigo redireciona para ela.
+_TAB_TO_PAGE = {"storage": "armazenamento"}
 # Quem não é admin e abre uma página admin-only é levado para cá (as APIs
 # continuam respondendo 403; o redirect só evita um beco sem saída na tela).
 _PAGE_FALLBACK = "/transcricoes"
@@ -1406,7 +1410,9 @@ _NAV_ICONS = {
 def _nav_item(tab, label, card, admin_only=False):
     return {"tab": tab, "label": label, "card": card, "admin_only": admin_only,
             "icon": _NAV_ICONS[tab],
-            "href": "/" if tab == "transcriptions" else f"/?aba={tab}"}
+            "page": _TAB_TO_PAGE.get(tab),
+            "href": (_PAGES[_TAB_TO_PAGE[tab]][0] if tab in _TAB_TO_PAGE
+                     else "/" if tab == "transcriptions" else f"/?aba={tab}")}
 
 # Itens ainda no SPA apontam para /?aba=<tab>; a medida que cada tela vira uma
 # página, o href passa a ser a rota limpa dela.
@@ -1444,10 +1450,12 @@ def _asset(rel: str) -> str:
 
 _jinja.globals["asset"] = _asset
 
-def _render_page(page_id: str, role: str, active_tab: str = "transcriptions") -> HTMLResponse:
+def _render_page(page_id: str, role: str, active_tab: "str | None" = None) -> HTMLResponse:
     """Monta a página (layout + fragmento da tela). Síncrona e sem Request, para
     poder ser chamada direto nos testes."""
     _rota, titulo, _admin_only, _script = _PAGES[page_id]
+    if active_tab is None:   # só o SPA tem aba ativa; página real marca aria-current
+        active_tab = "transcriptions" if page_id == "spa" else ""
     html = _jinja.get_template(f"pages/{page_id}.html").render(
         page=page_id, title=titulo, role="admin" if role == auth.ROLE_ADMIN else "public",
         nav=_NAV, active_tab=active_tab, show_search=page_id in _PAGES_WITH_SEARCH)
@@ -1665,7 +1673,23 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/", response_class=HTMLResponse)
 async def serve_html(request: Request):
+    # Link antigo /?aba=<tab> de uma tela que virou página própria.
+    destino = _TAB_TO_PAGE.get(request.query_params.get("aba", ""))
+    if destino:
+        return RedirectResponse(_PAGES[destino][0], status_code=303)
     return _render_page("spa", _role_of(request))
+
+def _registrar_pagina(pid: str, rota: str):
+    async def _pagina(request: Request):
+        return _render_page(pid, _role_of(request))
+    _pagina.__name__ = f"pagina_{pid.replace('-', '_')}"
+    app.get(rota, response_class=HTMLResponse)(_pagina)
+
+# Uma rota limpa por página extraída do SPA (o redirect da equipe nas páginas
+# admin-only é feito pelo middleware, via _page_redirect_for).
+for _pid, (_rota, _t, _a, _s) in _PAGES.items():
+    if _pid != "spa":
+        _registrar_pagina(_pid, _rota)
 
 # -- History & stats
 @app.get("/api/history")

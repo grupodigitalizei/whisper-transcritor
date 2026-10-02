@@ -33,11 +33,17 @@
       <span class="app-brand-name">Transcritor</span>
     </div>
 
-    <nav class="app-nav" role="tablist" aria-label="Seções">
+    <nav class="app-nav"{% if page == 'spa' %} role="tablist"{% endif %} aria-label="Seções">
 {% for grp in nav %}
       <div class="nav-group-label{% if grp.empty_for_public %} group-empty-for-public{% endif %}" aria-hidden="true">{{ grp.label }}</div>
 {% for it in grp['items'] %}
+{% if it.page %}
+      <a href="{{ it.href }}" id="main-tab-{{ it.tab }}" class="app-nav-item{% if it.admin_only %} admin-only{% endif %}"{% if it.page == page %} aria-current="page"{% endif %}>
+{% elif page == 'spa' %}
       <a href="{{ it.href }}" id="main-tab-{{ it.tab }}" class="app-nav-item{% if it.admin_only %} admin-only{% endif %}" role="tab" aria-selected="{{ 'true' if it.tab == active_tab else 'false' }}" aria-controls="{{ it.card }}" tabindex="{{ '0' if it.tab == active_tab else '-1' }}" onclick="return _navAba(event, '{{ it.tab }}')" onkeydown="onTablistKey(event, 'main')">
+{% else %}
+      <a href="{{ it.href }}" id="main-tab-{{ it.tab }}" class="app-nav-item{% if it.admin_only %} admin-only{% endif %}">
+{% endif %}
         {{ it.icon }}
         {{ it.label }}
       </a>
