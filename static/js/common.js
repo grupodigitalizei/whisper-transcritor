@@ -1978,7 +1978,7 @@ function switchTab(tab) {
 // Group = 'main' for the page tabs, 'modal' for the upload modal tabs.
 const _TABLIST_GROUPS = {
   main:  ['main-tab-transcriptions', 'main-tab-public', 'main-tab-media',
-          'main-tab-social', 'main-tab-advanced'],
+          'main-tab-advanced'],
   modal: ['tab-file', 'tab-url', 'tab-batch'],
   'adv-type':    ['adv-type-auto', 'adv-type-video', 'adv-type-audio', 'adv-type-image'],
   'adv-urlmode': ['adv-urlmode-single', 'adv-urlmode-batch'],
