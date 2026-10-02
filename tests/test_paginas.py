@@ -97,3 +97,41 @@ def test_node_check(caminho):
     r = subprocess.run(["node", "--check", os.path.join(ROOT, caminho)],
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
+
+
+# ── servidor: páginas, redirect e layout ─────────────────────────────────────
+def _app():
+    import _front
+    return _front.carregar_app("wa_paginas_srv")
+
+
+@pytest.mark.parametrize("pid,html,scripts", _paginas(), ids=lambda v: v if isinstance(v, str) and len(v) < 20 else "")
+def test_pagina_tem_o_basico_e_modais_fora_do_shell(pid, html, scripts):
+    for necessario in ('id="toast-area"', 'id="dialog-overlay"', 'id="settings-overlay"',
+                       'id="overlay"', 'js/common.js'):
+        assert necessario in html, f"{pid}: falta {necessario}"
+    fim_shell = html.rindex("</div><!-- /.app-shell -->")
+    for mid in ("overlay", "dialog-overlay", "settings-overlay", "folder-picker-overlay",
+                "extra-preview-overlay", "toast-area"):
+        assert html.index(f'id="{mid}"') > fim_shell, f"{pid}: {mid} dentro do .app-shell"
+
+
+def test_page_redirect_so_para_equipe_em_pagina_admin():
+    app = _app()
+    original = dict(app._PAGES)
+    try:
+        app._PAGES["segredo"] = ("/segredo", "Segredo", True, "segredo.js")
+        assert app._page_redirect_for("/segredo", app.auth.ROLE_PUBLIC) == "/transcricoes"
+        assert app._page_redirect_for("/segredo", None) == "/transcricoes"
+        assert app._page_redirect_for("/segredo", app.auth.ROLE_ADMIN) is None
+        assert app._page_redirect_for("/", app.auth.ROLE_PUBLIC) is None
+        assert app._page_redirect_for("/api/history", app.auth.ROLE_PUBLIC) is None
+    finally:
+        app._PAGES.clear()
+        app._PAGES.update(original)
+
+
+def test_equipe_nao_recebe_marcador_de_admin_no_body():
+    app = _app()
+    html = app._render_page("spa", app.auth.ROLE_PUBLIC).body.decode("utf-8")
+    assert 'data-role="public"' in html and 'data-page="spa"' in html

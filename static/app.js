@@ -303,6 +303,9 @@ function _syncViewToUrl() {
         params.set(param, String(valor));
       }
     }
+    // ?aba= (aba aberta no SPA) não é filtro, mas precisa sobreviver ao sync.
+    const aba = new URLSearchParams(location.search).get('aba');
+    if (aba) params.set('aba', aba);
     const qs = params.toString();
     const alvo = location.pathname + (qs ? '?' + qs : '') + location.hash;
     // replaceState, não pushState: cada ajuste de filtro não merece uma entrada
@@ -1212,6 +1215,26 @@ const _MAIN_TAB_CARDS = {
 // switchMainTab por outro caminho cai aqui e volta para a aba inicial.
 const _ADMIN_ONLY_TABS = new Set(['public', 'social', 'subs', 'compress', 'storage']);
 
+// Clique no menu: os itens são links reais (/?aba=<tab>), mas dentro do SPA a
+// troca é local. Ctrl/Cmd/Shift+clique deixam o navegador abrir o link.
+function _navAba(ev, tab) {
+  if (ev && (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button)) return true;
+  if (ev) ev.preventDefault();
+  switchMainTab(tab);
+  return false;
+}
+
+// Mantém ?aba= na URL em sincronia com a aba aberta (F5 volta para a mesma tela).
+function _syncAbaToUrl(tab) {
+  try {
+    const u = new URL(location.href);
+    if (tab && tab !== 'transcriptions') u.searchParams.set('aba', tab);
+    else u.searchParams.delete('aba');
+    const alvo = u.pathname + (u.search || '') + u.hash;
+    if (alvo !== location.pathname + location.search + location.hash) history.replaceState(null, '', alvo);
+  } catch { /* URL inválida: ignora */ }
+}
+
 function switchMainTab(tab) {
   if (_ADMIN_ONLY_TABS.has(tab) && !_me.is_admin) tab = 'transcriptions';
   const activeCard = _MAIN_TAB_CARDS[tab] || 'card-transcriptions';
@@ -1266,6 +1289,7 @@ function switchMainTab(tab) {
   // disparar chamadas que o servidor recusaria com 403.
   if (tab === 'subs' && _me.is_admin && typeof loadSubscriptions === 'function') loadSubscriptions();
   if (tab === 'storage' && _me.is_admin && typeof loadStorage === 'function') loadStorage();
+  _syncAbaToUrl(tab);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -4301,5 +4325,11 @@ function moveOneMediaToFolder(id) {
 
 // ═══════════════════════════════════════════════════════════════
 //  BOOT — feito por bootCommon() (common.js) em DOMContentLoaded, depois que
-//  este arquivo já declarou tudo. Nada a chamar aqui.
+//  este arquivo já declarou tudo. O PAGE_INIT abre a aba pedida em ?aba=.
 // ═══════════════════════════════════════════════════════════════
+PAGE_INIT = async () => {
+  const aba = new URLSearchParams(location.search).get('aba');
+  if (aba && Object.prototype.hasOwnProperty.call(_MAIN_TAB_CARDS, aba) && aba !== 'transcriptions') {
+    switchMainTab(aba);
+  }
+};

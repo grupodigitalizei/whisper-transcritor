@@ -197,6 +197,9 @@
     .app-nav-item:hover svg { color:var(--slate-500); }
     .app-nav-item[aria-selected="true"] { background:var(--blue-50); color:var(--blue-dk); font-weight:700; }
     .app-nav-item[aria-selected="true"] svg { color:var(--blue); }
+    .app-nav-item[aria-current="page"] { background:var(--blue-50); color:var(--blue-dk); font-weight:700; }
+    .app-nav-item[aria-current="page"] svg { color:var(--blue); }
+    a.app-nav-item { text-decoration:none; box-sizing:border-box; }
     .app-nav-item:focus-visible { outline:3px solid var(--blue); outline-offset:2px; }
 
     /* Bloco de pastas dentro da sidebar (sobrescreve estilos legados) */

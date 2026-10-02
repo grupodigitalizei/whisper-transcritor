@@ -68,6 +68,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 import uvicorn
 import tqdm
+import jinja2
 
 # ── Paths ──────────────────────────────────────────────────────
 SCRIPT_DIR   = os.path.dirname(os.path.abspath(__file__))
@@ -82,6 +83,7 @@ FOLDERS_FILE = os.path.join(DATA_DIR, "folders.json")
 # já são deduzidas dos próprios itens.
 PUBLIC_FOLDERS_FILE = os.path.join(DATA_DIR, "public_folders.json")
 HTML_FILE    = os.path.join(SCRIPT_DIR, "index.html")
+TEMPLATES_DIR = os.path.join(SCRIPT_DIR, "templates")
 LOGIN_FILE   = os.path.join(SCRIPT_DIR, "login.html")
 STATIC_DIR   = os.path.join(SCRIPT_DIR, "static")
 
@@ -1368,6 +1370,102 @@ async def _lifespan(_app: FastAPI):
 app = FastAPI(title="Whisper Transcritor", lifespan=_lifespan)
 
 # Rotas que funcionam sem sessão — só o necessário para conseguir logar.
+# ── Páginas (templates Jinja2) ─────────────────────────────────
+# O front está sendo dividido em uma página por tela. Enquanto isso, "spa" é a
+# página única que ainda tem todas as telas; cada tela extraída ganha uma entrada
+# própria aqui. id: (rota, título, admin_only, script da página).
+_PAGES = {
+    "spa": ("/", "Transcrições", False, "app.js"),
+}
+# Quem não é admin e abre uma página admin-only é levado para cá (as APIs
+# continuam respondendo 403; o redirect só evita um beco sem saída na tela).
+_PAGE_FALLBACK = "/transcricoes"
+# Telas que mostram a busca do topo e o breadcrumb de pastas.
+_PAGES_WITH_SEARCH = {"spa", "transcricoes", "publicas"}
+
+# Ícones do menu lateral (mesmos SVGs de antes, agora escritos uma vez só).
+_NAV_ICONS = {
+    'transcriptions': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>'),
+    'public': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>'),
+    'media': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>'),
+    'advanced': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/><circle cx="18.5" cy="17.5" r="3.2"/><path d="M18.5 16.3v2.4M17.3 17.5h2.4"/></svg>'),
+    'subs': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1.5"/></svg>'),
+    'social': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1"/></svg>'),
+    'storage': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>'),
+    'compress': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>'),
+}
+
+def _nav_item(tab, label, card, admin_only=False):
+    return {"tab": tab, "label": label, "card": card, "admin_only": admin_only,
+            "icon": _NAV_ICONS[tab],
+            "href": "/" if tab == "transcriptions" else f"/?aba={tab}"}
+
+# Itens ainda no SPA apontam para /?aba=<tab>; a medida que cada tela vira uma
+# página, o href passa a ser a rota limpa dela.
+_NAV = [
+    {"label": "Meu acervo", "empty_for_public": False, "items": [
+        _nav_item("transcriptions", "Transcrições", "card-transcriptions"),
+        _nav_item("public", "Transcrições Públicas", "card-transcriptions", True),
+        _nav_item("media", "Biblioteca de Mídia", "card-media"),
+    ]},
+    {"label": "Trazer conteúdo", "empty_for_public": False, "items": [
+        _nav_item("advanced", "Download Avançado", "card-advanced"),
+        _nav_item("subs", "Assinaturas", "card-subs", True),
+        _nav_item("social", "Redes Sociais", "card-social", True),
+    ]},
+    {"label": "Ferramentas", "empty_for_public": True, "items": [
+        _nav_item("storage", "Armazenamento", "card-storage", True),
+        _nav_item("compress", "Comprimir Vídeo", "card-compress", True),
+    ]},
+]
+
+_jinja = jinja2.Environment(
+    loader=jinja2.FileSystemLoader(TEMPLATES_DIR),
+    autoescape=False,          # fragmentos são HTML confiável; nunca interpole dado de usuário
+    trim_blocks=True, lstrip_blocks=True,
+)
+
+def _asset(rel: str) -> str:
+    """URL de um arquivo de static/ com ?v=<mtime>: o navegador sempre busca a
+    versão nova depois de uma alteração (sem precisar de hard-reload)."""
+    try:
+        v = int(os.path.getmtime(os.path.join(STATIC_DIR, rel)))
+    except OSError:
+        v = 0
+    return f"/static/{rel}?v={v}"
+
+_jinja.globals["asset"] = _asset
+
+def _render_page(page_id: str, role: str, active_tab: str = "transcriptions") -> HTMLResponse:
+    """Monta a página (layout + fragmento da tela). Síncrona e sem Request, para
+    poder ser chamada direto nos testes."""
+    _rota, titulo, _admin_only, _script = _PAGES[page_id]
+    html = _jinja.get_template(f"pages/{page_id}.html").render(
+        page=page_id, title=titulo, role="admin" if role == auth.ROLE_ADMIN else "public",
+        nav=_NAV, active_tab=active_tab, show_search=page_id in _PAGES_WITH_SEARCH)
+    # O próprio HTML ficava cacheável: o navegador servia uma cópia antiga da
+    # página com o JS novo. Como a página é a fonte dos IDs que o JS procura, um
+    # elemento adicionado depois (um modal, um painel) simplesmente não existia
+    # e o código que o buscava saía em silêncio, sem erro visível.
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache, must-revalidate"})
+
+def _page_redirect_for(path: str, role) -> "str | None":
+    """Destino do redirect quando quem não é admin abre uma página admin-only."""
+    if role == auth.ROLE_ADMIN:
+        return None
+    for _rota, _titulo, admin_only, _script in _PAGES.values():
+        if admin_only and path == _rota:
+            return _PAGE_FALLBACK
+    return None
+
 _OPEN_PATHS = {"/login", "/api/auth/login", "/api/auth/state", "/favicon.ico"}
 
 def _is_open_path(path: str) -> bool:
@@ -1413,6 +1511,10 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     if role != auth.ROLE_ADMIN and path.startswith("/api/social/"):
         return JSONResponse({"detail": "Apenas o administrador pode fazer isso."},
                             status_code=403)
+
+    dest = _page_redirect_for(path, role)
+    if dest:
+        return RedirectResponse(dest, status_code=303)
 
     return await call_next(request)
 
@@ -1562,30 +1664,8 @@ async def api_set_visibility(request: Request,
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/", response_class=HTMLResponse)
-async def serve_html():
-    with open(HTML_FILE, encoding="utf-8") as f:
-        html = f.read()
-    # Cache-busting: append ?v=<mtime> to local CSS/JS so the browser always
-    # fetches the latest version after a file change (no manual hard-reload).
-    def _ver(rel_path: str) -> str:
-        try:
-            return str(int(os.path.getmtime(os.path.join(SCRIPT_DIR, rel_path))))
-        except OSError:
-            return "0"
-    html = html.replace('href="/static/style.css"',
-                        f'href="/static/style.css?v={_ver("static/style.css")}"')
-    html = html.replace('src="/static/js/common.js"',
-                        f'src="/static/js/common.js?v={_ver("static/js/common.js")}"')
-    html = html.replace('src="/static/app.js"',
-                        f'src="/static/app.js?v={_ver("static/app.js")}"')
-    # O cache-busting acima cuida do CSS e do JS, mas o próprio HTML ficava
-    # cacheável: o navegador servia uma cópia antiga da página com o JS novo.
-    # Como a página é a fonte dos IDs que o JS procura, um elemento adicionado
-    # depois (um modal, um painel) simplesmente não existia — e o código que o
-    # buscava saía em silêncio, sem erro visível.
-    return HTMLResponse(html, headers={
-        "Cache-Control": "no-cache, must-revalidate",
-    })
+async def serve_html(request: Request):
+    return _render_page("spa", _role_of(request))
 
 # -- History & stats
 @app.get("/api/history")

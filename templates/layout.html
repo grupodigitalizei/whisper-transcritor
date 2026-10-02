@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Whisper Transcritor</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <!-- Tema: CLARO por padrão. Só fica escuro se o usuário tiver escolhido antes.
+       Roda antes do CSS para não haver flash de tema errado no carregamento. -->
+  <script>
+    (function () {
+      try {
+        if (localStorage.getItem('whisper-theme') === 'dark')
+          document.documentElement.setAttribute('data-theme', 'dark');
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="{{ asset('style.css') }}" />
+</head>
+<body data-page="{{ page }}" data-role="{{ role }}">
+
+
+<a class="skip-link" href="#main">Pular para o conteúdo</a>
+
+<div class="app-shell">
+
+  <!-- ═══ SIDEBAR GLOBAL ═══ -->
+  <aside class="app-sidebar" id="app-sidebar" aria-label="Navegação principal">
+    <div class="app-brand">
+      <div class="app-brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="6" x2="16" y2="18"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+      </div>
+      <span class="app-brand-name">Transcritor</span>
+    </div>
+
+    <nav class="app-nav" role="tablist" aria-label="Seções">
+{% for grp in nav %}
+      <div class="nav-group-label{% if grp.empty_for_public %} group-empty-for-public{% endif %}" aria-hidden="true">{{ grp.label }}</div>
+{% for it in grp['items'] %}
+      <a href="{{ it.href }}" id="main-tab-{{ it.tab }}" class="app-nav-item{% if it.admin_only %} admin-only{% endif %}" role="tab" aria-selected="{{ 'true' if it.tab == active_tab else 'false' }}" aria-controls="{{ it.card }}" tabindex="{{ '0' if it.tab == active_tab else '-1' }}" onclick="return _navAba(event, '{{ it.tab }}')" onkeydown="onTablistKey(event, 'main')">
+        {{ it.icon }}
+        {{ it.label }}
+      </a>
+{% endfor %}
+{% endfor %}
+      <button type="button" class="app-nav-item admin-only" onclick="openSettings()">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        Configurações
+      </button>
+    </nav>
+
+
+    <!-- Sidebar de pastas -->
+    <aside class="folder-sidebar" id="folder-sidebar" aria-label="Pastas">
+      <div class="folder-sidebar-header">
+        <span class="folder-sidebar-title">Pastas</span>
+        <button type="button" class="folder-new-btn" onclick="promptCreateFolder('')" aria-label="Nova pasta na raiz" title="Nova pasta">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span class="folder-new-btn-label">Nova pasta</span>
+        </button>
+      </div>
+      <div class="folder-tree" id="folder-tree">
+        <!-- populated by renderFolderTree() -->
+      </div>
+    </aside>
+
+    <!-- Identidade da sessão + sair -->
+    <div class="session-box" id="session-box">
+      <div class="session-avatar" id="session-avatar" aria-hidden="true">—</div>
+      <div class="session-info">
+        <div class="session-role" id="session-role">Carregando...</div>
+        <div class="session-hint" id="session-hint"></div>
+      </div>
+      <button type="button" class="session-logout" id="theme-toggle" onclick="toggleTheme()" aria-label="Alternar tema claro/escuro" title="Tema claro/escuro">
+        <span id="theme-icon" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="session-logout" onclick="doLogout()" aria-label="Sair" title="Sair">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ═══ COLUNA PRINCIPAL ═══ -->
+  <div class="app-main" id="main" role="main">
+
+    <!-- Header -->
+    <header class="topbar">
+      <button type="button" class="topbar-menu" onclick="openSidebar()" aria-label="Abrir menu">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <div class="topbar-head">
+{% if show_search %}
+        <div class="breadcrumb"><span class="bc-home">Início</span> · <span id="breadcrumb-folder">Todas</span></div>
+{% endif %}
+        <h1 class="topbar-title" id="page-title">{{ title }}</h1>
+      </div>
+{% if show_search %}
+      <div class="topbar-search" role="search">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input type="search" id="topbar-search-input" placeholder="Buscar..." aria-label="Buscar arquivos" oninput="filterFiles(this.value)" />
+      </div>
+{% endif %}
+      <button type="button" class="topbar-cta" onclick="openModal('file')">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
+        Transcrever
+      </button>
+    </header>
+
+
+    <!-- Conteúdo -->
+    <div class="app-content">
+
+    <!-- Stats Cards -->
+    <div class="stats-row" role="region" aria-label="Estatísticas de uso">
+      <div class="stat-card">
+        <div class="stat-icon stat-icon-blue" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+        </div>
+        <div class="stat-body">
+          <div class="stat-value" id="stat-count">—</div>
+          <div class="stat-label">Arquivos transcritos</div>
+        </div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon stat-icon-violet" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+        </div>
+        <div class="stat-body">
+          <div class="stat-value" id="stat-hours">—</div>
+          <div class="stat-label">Horas transcritas</div>
+        </div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon stat-icon-green" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+        </div>
+        <div class="stat-body">
+          <div class="stat-value" id="stat-queue">—</div>
+          <div class="stat-label">Tarefas na fila</div>
+          <div class="stat-sub" id="stat-queue-sub">aguardando ou processando</div>
+        </div>
+      </div>
+    </div>
+
+  <!-- Cleanup banner: mídias antigas (>7 dias) — fica oculto por padrão; mostrado por checkOldMediaCleanup() -->
+  <div class="cleanup-banner" id="cleanup-banner" role="status" aria-live="polite" style="display:none">
+    <svg class="cleanup-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+    <div class="cleanup-text">
+      <strong id="cleanup-headline">— vídeos/áudios com mais de 7 dias</strong> · ocupa <span id="cleanup-size">—</span> — as <strong>transcrições continuam salvas</strong>.
+    </div>
+    <div class="cleanup-actions">
+      <button type="button" class="btn btn-ghost" onclick="dismissCleanupBanner()">Lembrar depois</button>
+      <button type="button" class="btn btn-primary" onclick="runOldMediaCleanup()" id="cleanup-confirm-btn">Apagar agora</button>
+    </div>
+  </div>
+
+  <!-- yt-dlp desatualizado — causa mais comum de "todo download do YouTube falhou de uma vez".
+       Fica oculto por padrão; mostrado por checkYtdlpOutdated() quando há versão mais nova. -->
+  <div class="cleanup-banner" id="ytdlp-outdated-banner" role="status" aria-live="polite" style="display:none">
+    <svg class="cleanup-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+    <div class="cleanup-text">
+      <strong>Downloader do YouTube desatualizado</strong> (<span id="ytdlp-installed-ver">—</span> instalado,
+      <span id="ytdlp-latest-ver">—</span> disponível) — o YouTube muda com frequência e uma versão antiga
+      costuma fazer <strong>todos os downloads falharem de uma vez</strong>.
+    </div>
+    <div class="cleanup-actions">
+      <button type="button" class="btn btn-ghost" onclick="dismissYtdlpBanner()">Lembrar depois</button>
+      <button type="button" class="btn btn-primary" onclick="updateYtdlp()" id="ytdlp-update-btn">Atualizar agora</button>
+    </div>
+  </div>
+
+{% block content %}{% endblock %}
+
+    </div><!-- /.app-content -->
+  </div><!-- /.app-main -->
+</div><!-- /.app-shell -->
+
+<!-- Backdrop do drawer (sidebar global no mobile) -->
+<div class="sidebar-backdrop" id="sidebar-backdrop" onclick="closeSidebar()" aria-hidden="true"></div>
+
+<!-- ═══════════════════════════════ UPLOAD MODAL ═══════════════ -->
+<div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-labelledby="modal-title" onclick="handleOverlayClick(event)">
+  <div class="modal" id="modal">
+
+    <div class="modal-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
+      <h2 class="modal-title" id="modal-title">Transcrever Arquivo</h2>
+      <button type="button" class="modal-close" onclick="closeModal()" aria-label="Fechar">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+
+    <div class="modal-body">
+
+      <!-- Tabs -->
+      <div class="seg-tabs" role="tablist" aria-label="Tipo de entrada">
+        <button type="button" id="tab-file" class="seg-tab" role="tab" aria-selected="true" aria-controls="content-file" tabindex="0" onclick="switchTab('file')" onkeydown="onTablistKey(event, 'modal')">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          Arquivo
+        </button>
+        <button type="button" id="tab-url" class="seg-tab" role="tab" aria-selected="false" aria-controls="content-url" tabindex="-1" onclick="switchTab('url')" onkeydown="onTablistKey(event, 'modal')">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          URL / Link
+        </button>
+        <button type="button" id="tab-batch" class="seg-tab" role="tab" aria-selected="false" aria-controls="content-batch" tabindex="-1" onclick="switchTab('batch')" onkeydown="onTablistKey(event, 'modal')">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+          Lote
+        </button>
+      </div>
+
+      <!-- FILE tab -->
+      <div id="content-file" role="tabpanel" aria-labelledby="tab-file">
+        <div class="dropzone" id="dropzone" role="button" tabindex="0"
+          aria-label="Área de upload — Enter ou Espaço para selecionar arquivo"
+          ondragover="handleDragOver(event)" ondragleave="handleDragLeave(event)" ondrop="handleDrop(event)"
+          onkeydown="if((event.key==='Enter'||event.key===' ')&&event.target===this){event.preventDefault();document.getElementById('file-input').click();}">
+          <input type="file" id="file-input" multiple
+            accept="audio/*,video/*,.mp3,.mp4,.m4a,.mov,.aac,.wav,.ogg,.opus,.mpeg,.wma,.wmv"
+            aria-label="Selecionar arquivo" onchange="handleFileSelect(this.files)" />
+          <div class="dz-icon" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
+          </div>
+          <div class="dz-title">Arraste e solte aqui</div>
+          <div class="dz-formats">MP3 · MP4 · M4A · MOV · AAC · WAV · OGG · WMA · WMV</div>
+          <div class="dz-or">ou</div>
+          <button type="button" class="browse-btn" tabindex="-1" aria-hidden="true">SELECIONAR ARQUIVO</button>
+        </div>
+
+        <!-- Lista de arquivos acumulados (cada drag-and-drop/seleção ADICIONA a esta lista,
+             em vez de substituir — o dropzone continua visível para receber mais arquivos). -->
+        <div class="file-list-wrap" id="file-list-wrap" role="status" aria-live="polite">
+          <div class="file-list-head">
+            <span id="file-list-summary">—</span>
+            <button type="button" class="file-list-clear" onclick="clearPendingFiles()">Limpar tudo</button>
+          </div>
+          <div class="file-list" id="file-list"><!-- populated by renderPendingFiles() --></div>
+        </div>
+      </div>
+
+      <!-- URL tab -->
+      <div id="content-url" style="display:none" role="tabpanel" aria-labelledby="tab-url">
+        <label class="field-label" for="url-input">URL de vídeo ou áudio (YouTube, Vimeo, TikTok, Google Drive, etc.)</label>
+        <input id="url-input" type="url" class="select" style="height:40px;padding:0 12px;margin-bottom:14px"
+          placeholder="https://youtube.com/watch?v=…  ou  https://drive.google.com/file/d/…" />
+
+        <!-- Mode switcher: clear visual separation between transcribe and download -->
+        <div class="mode-switch" role="radiogroup" aria-label="O que fazer com a URL">
+          <button type="button" class="mode-opt" aria-checked="true" data-mode="transcribe" onclick="setModalMode('transcribe')">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+            <span style="display:block">
+              <span class="mode-title" style="display:block">Transcrever</span>
+              <span class="mode-sub" style="display:block">Baixa, extrai áudio e gera texto</span>
+            </span>
+          </button>
+          <button type="button" class="mode-opt" aria-checked="false" data-mode="download" onclick="setModalMode('download')">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span style="display:block">
+              <span class="mode-title" style="display:block">Apenas baixar</span>
+              <span class="mode-sub" style="display:block">Salva o arquivo na Biblioteca</span>
+            </span>
+          </button>
+        </div>
+
+        <!-- Format + Quality only when mode=download -->
+        <div id="url-dl-options" style="display:none">
+          <div style="display:flex; gap:12px;">
+            <div style="flex:1">
+              <label class="field-label" for="dl-type-select">Formato</label>
+              <select id="dl-type-select" class="select" onchange="updateQualityOptions()">
+                <option value="video" selected>Vídeo (.mp4)</option>
+                <option value="audio">Áudio (.mp3)</option>
+              </select>
+            </div>
+            <div style="flex:1">
+              <label class="field-label" for="dl-quality-select">Qualidade</label>
+              <select id="dl-quality-select" class="select">
+                <option value="best">Melhor (Máxima)</option>
+                <option value="1080p">1080p</option>
+                <option value="720p">720p</option>
+                <option value="480p">480p</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <p style="font-size:11.5px;color:var(--slate-500);margin-top:12px">
+          Requer <strong>yt-dlp e ffmpeg</strong>.
+        </p>
+      </div>
+
+      <!-- BATCH tab — many URLs from a spreadsheet/CSV or paste -->
+      <div id="content-batch" style="display:none" role="tabpanel" aria-labelledby="tab-batch">
+        <label class="field-label">Importar planilha (CSV ou TXT)</label>
+        <small style="display:block;font-size:11px;color:var(--slate-500);margin:-4px 0 6px">
+          Para XLSX: abra no Excel e use "Salvar como → CSV (separado por vírgula)". Detectamos a coluna com URLs automaticamente.
+        </small>
+        <div class="dropzone" id="batch-dropzone" role="button" tabindex="0"
+          style="padding:18px 16px"
+          aria-label="Área de upload — Enter ou Espaço para selecionar planilha"
+          ondragover="handleBatchDragOver(event)" ondragleave="handleBatchDragLeave(event)" ondrop="handleBatchDrop(event)"
+          onkeydown="if((event.key==='Enter'||event.key===' ')&&event.target===this){event.preventDefault();document.getElementById('batch-file-input').click();}">
+          <input type="file" id="batch-file-input" accept=".csv,.tsv,.txt,text/csv,text/plain"
+            aria-label="Selecionar planilha CSV ou TXT" onchange="handleBatchFile(this.files)" />
+          <div class="dz-title" style="font-size:13px">📄 Selecione ou arraste um CSV/TXT</div>
+          <div class="dz-formats">qualquer arquivo com URLs — uma por linha ou em coluna</div>
+        </div>
+
+        <div class="dz-or">ou cole URLs (uma por linha)</div>
+        <textarea id="batch-urls-input" rows="6" class="select"
+          style="height:auto;padding:10px 12px;resize:vertical;font-family:ui-monospace,monospace;font-size:12.5px;line-height:1.5"
+          placeholder="https://youtube.com/watch?v=...&#10;https://drive.google.com/file/d/...&#10;https://vimeo.com/...&#10;..."
+          aria-label="URLs em lote (uma por linha)"
+          oninput="updateBatchCount()"></textarea>
+
+        <div id="batch-summary" style="margin-top:12px;padding:10px 14px;background:var(--blue-50);border-radius:var(--r-md);font-size:13px;color:var(--slate-700);display:none">
+          <strong id="batch-count">0</strong> URLs detectadas
+          <span id="batch-extra" style="color:var(--slate-500);font-size:12px"></span>
+        </div>
+
+        <!-- Mode switcher: same UX as URL tab — clear visual separation -->
+        <div class="mode-switch" role="radiogroup" aria-label="O que fazer com o lote">
+          <button type="button" class="mode-opt" aria-checked="true" data-mode="transcribe" onclick="setModalMode('transcribe')">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+            <span style="display:block">
+              <span class="mode-title" style="display:block">Transcrever lote</span>
+              <span class="mode-sub" style="display:block">Baixa cada URL e gera transcrição</span>
+            </span>
+          </button>
+          <button type="button" class="mode-opt" aria-checked="false" data-mode="download" onclick="setModalMode('download')">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span style="display:block">
+              <span class="mode-title" style="display:block">Apenas baixar</span>
+              <span class="mode-sub" style="display:block">Salva todos na Biblioteca de Mídia</span>
+            </span>
+          </button>
+        </div>
+
+        <!-- Format/quality: só aparece em modo download -->
+        <div id="batch-dl-options" style="display:none">
+          <div style="display:flex;gap:12px">
+            <div style="flex:1">
+              <label class="field-label" for="batch-media-type">Formato</label>
+              <select id="batch-media-type" class="select" aria-label="Formato do download" onchange="updateBatchQualityOptions()">
+                <option value="video" selected>Vídeo (.mp4)</option>
+                <option value="audio">Áudio (.mp3)</option>
+              </select>
+            </div>
+            <div style="flex:1">
+              <label class="field-label" for="batch-quality">Qualidade</label>
+              <select id="batch-quality" class="select" aria-label="Qualidade do download">
+                <option value="best">Melhor (Máxima)</option>
+                <option value="1080p">1080p</option>
+                <option value="720p">720p</option>
+                <option value="480p">480p</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Transcribe-only fields: hidden when mode=download in URL or Lote tabs -->
+      <div id="transcribe-fields">
+
+      <!-- Model -->
+      <div>
+        <label class="field-label" for="mode-select">Modelo de transcrição</label>
+        <select id="mode-select" class="select">
+          <option value="tiny">tiny — mais rápido, menor precisão</option>
+          <option value="base">base — rápido e leve</option>
+          <option value="small">small — boa precisão</option>
+          <option value="medium">medium — excelente precisão</option>
+          <option value="large-v3">large-v3 — máxima precisão</option>
+          <option value="turbo" selected>turbo ✓ recomendado</option>
+        </select>
+      </div>
+
+      <!-- Language -->
+      <div>
+        <label class="field-label" for="lang-select">Idioma do áudio</label>
+        <select id="lang-select" class="select">
+          <option value="pt">Português 🇧🇷</option>
+          <option value="en">English 🇺🇸</option>
+          <option value="es">Español 🇪🇸</option>
+          <option value="fr">Français 🇫🇷</option>
+          <option value="de">Deutsch 🇩🇪</option>
+          <option value="it">Italiano 🇮🇹</option>
+          <option value="ja">日本語 🇯🇵</option>
+          <option value="zh">中文 🇨🇳</option>
+          <option value="auto">Detectar automaticamente</option>
+        </select>
+      </div>
+
+      <!-- Destination folder -->
+      <div>
+        <label class="field-label" for="folder-select">Salvar na pasta</label>
+        <select id="folder-select" class="select" aria-label="Pasta de destino" onchange="onFolderSelectChange()">
+          <option value="">Sem pasta (raiz)</option>
+          <!-- options populated by _populateFolderSelect() -->
+          <option value="__new__">➕ Criar nova pasta…</option>
+        </select>
+        <!-- Aparece só quando "Criar nova pasta…" está selecionado. A pasta é
+             criada automaticamente ao transcrever (o backend cria a árvore). -->
+        <div id="new-folder-wrap" style="display:none; margin-top:8px">
+          <input type="text" id="new-folder-input" class="select" autocomplete="off"
+                 placeholder="Nome da nova pasta (ex.: Clientes/Adriana)"
+                 aria-label="Nome da nova pasta"
+                 oninput="validateNewFolderInput()"/>
+          <p id="new-folder-hint" style="font-size:12px;color:var(--slate-600);margin-top:6px">
+            Use <code>/</code> para criar subpastas. A pasta será criada ao transcrever.
+          </p>
+        </div>
+      </div>
+
+      <!-- Advanced -->
+      <div>
+        <button type="button" class="adv-toggle" id="adv-toggle" onclick="toggleAdvanced()" aria-expanded="false" aria-controls="adv-panel">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.07 4.93a10 10 0 0 1 1.75 2.3M21.17 10.72A9.93 9.93 0 0 1 21 12M19.07 19.07a10 10 0 0 1-2.3 1.75M13.28 21.17A9.93 9.93 0 0 1 12 21M4.93 19.07a10 10 0 0 1-1.75-2.3M2.83 13.28A9.93 9.93 0 0 1 3 12M4.93 4.93a10 10 0 0 1 2.3-1.75M10.72 2.83A9.93 9.93 0 0 1 12 3"/></svg>
+          Configurações avançadas
+          <svg class="adv-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+
+        <div class="adv-panel" id="adv-panel">
+          <div class="adv-panel-inner">
+            <div class="adv-content">
+
+              <!-- Task type -->
+              <div>
+                <label class="field-label" for="task-select">Modo</label>
+                <select id="task-select" class="select">
+                  <option value="transcribe">Transcrever (manter idioma original)</option>
+                  <option value="translate">Traduzir para inglês</option>
+                </select>
+              </div>
+
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <div class="toggle-label">Filtrar vícios de linguagem</div>
+                  <div class="toggle-sub">Remove "né", "é...", "hmm", "ã..." etc.</div>
+                </div>
+                <label class="switch" aria-label="Filtrar vícios de linguagem">
+                  <input type="checkbox" id="filter-toggle" />
+                  <span class="switch-track"></span>
+                  <span class="switch-thumb"></span>
+                </label>
+              </div>
+
+              <!-- Toggle "Identificar falantes" removido: backend não implementa diarização (pyannote.audio).
+                   Re-adicionar quando integrarmos a lib e enviarmos o flag em /api/transcribe. -->
+
+            </div>
+          </div>
+        </div>
+      </div>
+
+      </div><!-- /#transcribe-fields -->
+
+    </div>
+
+    <div class="modal-foot">
+      <div style="display: flex; gap: 10px; width: 100%;" id="modal-actions-container">
+        <button type="button" class="btn btn-primary-lg" id="transcribe-btn" style="flex: 1;" onclick="startTranscription()">
+          TRANSCREVER
+        </button>
+      </div>
+      <p class="tos">Processamento 100% local · Seus arquivos não saem do seu computador</p>
+    </div>
+
+  </div>
+</div>
+
+
+<!-- Generic in-site dialog (substitui prompt()/confirm() nativos) -->
+<div class="overlay" id="dialog-overlay" role="dialog" aria-modal="true" aria-labelledby="dialog-title" onclick="if (event.target === this) _dialogCancel()">
+  <div class="modal" style="max-width:440px">
+    <div class="modal-head">
+      <svg id="dialog-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+      <h2 class="modal-title" id="dialog-title">—</h2>
+      <button type="button" class="modal-close" onclick="_dialogCancel()" aria-label="Fechar">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="dialog-message" id="dialog-message"></p>
+      <input type="text" class="dialog-input" id="dialog-input" style="display:none" aria-describedby="dialog-error" />
+      <div class="dialog-error" id="dialog-error" style="display:none" role="alert"></div>
+      <div class="dialog-choices" id="dialog-choices" style="display:none"></div>
+    </div>
+    <div class="modal-foot" id="dialog-foot"></div>
+  </div>
+</div>
+
+<!-- Folder picker modal (usado por "Mover para pasta") -->
+<div class="overlay" id="folder-picker-overlay" role="dialog" aria-modal="true" aria-labelledby="folder-picker-title" onclick="if (event.target === this) closeFolderPicker()">
+  <div class="modal" style="max-width:460px">
+    <div class="modal-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+      <h2 class="modal-title" id="folder-picker-title">Mover para pasta</h2>
+      <button type="button" class="modal-close" onclick="closeFolderPicker()" aria-label="Fechar">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p style="font-size:13px;color:var(--slate-600)" id="folder-picker-subtitle">Selecione a pasta de destino:</p>
+      <div class="folder-picker-list" id="folder-picker-list"></div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input type="text" class="search-input" id="folder-picker-new" placeholder="Ou crie uma nova pasta (ex: Projetos/Cliente X)" style="flex:1"/>
+        <button type="button" class="btn btn-ghost" onclick="folderPickerCreateNew()">Criar</button>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-primary-lg" onclick="folderPickerConfirm()" id="folder-picker-confirm-btn">Mover</button>
+      <button type="button" class="btn btn-secondary-lg" onclick="closeFolderPicker()">Cancelar</button>
+    </div>
+  </div>
+</div>
+
+
+    <div class="overlay" id="extra-preview-overlay" role="dialog" aria-modal="true"
+         aria-labelledby="extra-preview-title"
+         onclick="if (event.target === this) fecharPreviewExtra()">
+      <div class="modal storage-preview-modal">
+        <div class="modal-head">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          <h2 class="modal-title" id="extra-preview-title">Conteúdo do item</h2>
+          <button type="button" class="modal-close" onclick="fecharPreviewExtra()" aria-label="Fechar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body" id="extra-preview-body"></div>
+      </div>
+    </div>
+
+
+<!-- ═══════════════════════════════ SETTINGS MODAL ═════════════════ -->
+<div class="overlay" id="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="settings-title" onclick="if (event.target === this) closeSettings()">
+  <div class="modal settings-modal">
+    <div class="modal-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <h2 class="modal-title" id="settings-title">Configurações</h2>
+      <button type="button" class="modal-close" onclick="closeSettings()" aria-label="Fechar">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+
+    <div class="modal-body settings-grid">
+      <div class="settings-col">
+      <p style="font-size:12.5px;color:var(--slate-600);line-height:1.55;margin-bottom:4px">
+        Controle quantos downloads e transcrições rodam ao mesmo tempo. Aumente para acelerar o lote; diminua se a máquina ficar lenta ou o site bloquear muitos downloads simultâneos.
+      </p>
+
+      <div>
+        <label class="field-label" for="set-download-concurrent">Downloads em paralelo</label>
+        <small style="display:block;font-size:11px;color:var(--slate-500);margin:-4px 0 6px">
+          Quantos vídeos/áudios o yt-dlp baixa ao mesmo tempo. Recomendado: 2–4.
+        </small>
+        <select id="set-download-concurrent" class="select" style="height:40px;padding:0 12px">
+          <option value="1">1</option><option value="2">2</option><option value="3" selected>3</option>
+          <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+          <option value="8">8</option><option value="10">10</option><option value="12">12</option><option value="16">16</option>
+        </select>
+      </div>
+
+      <div>
+        <label class="field-label" for="set-transcribe-concurrent">Transcrições em paralelo</label>
+        <small style="display:block;font-size:11px;color:var(--slate-500);margin:-4px 0 6px">
+          Quantas transcrições Whisper rodam ao mesmo tempo. Cada uma usa CPU/GPU pesada — só aumente em máquinas potentes.
+        </small>
+        <select id="set-transcribe-concurrent" class="select" style="height:40px;padding:0 12px">
+          <option value="1" selected>1</option><option value="2">2</option><option value="3">3</option>
+          <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+          <option value="8">8</option><option value="10">10</option><option value="12">12</option><option value="16">16</option>
+        </select>
+      </div>
+
+      <div>
+        <label class="field-label" for="set-compress-concurrent">Compressões em paralelo</label>
+        <small style="display:block;font-size:11px;color:var(--slate-500);margin:-4px 0 6px">
+          Quantos vídeos são comprimidos ao mesmo tempo. Neste Mac a compressão usa o chip de mídia,
+          que tem poucas sessões simultâneas — valores altos não aceleram e ainda tiram CPU da transcrição.
+        </small>
+        <select id="set-compress-concurrent" class="select" style="height:40px;padding:0 12px">
+          <option value="1">1</option><option value="2" selected>2</option><option value="3">3</option>
+          <option value="4">4</option><option value="6">6</option><option value="8">8</option>
+        </select>
+      </div>
+
+      <p id="settings-hint" style="font-size:11.5px;color:var(--slate-500);margin-top:4px;line-height:1.5">
+        ⚙️ Mudanças valem imediatamente — tarefas em andamento terminam normalmente; as novas respeitam o novo limite.
+      </p>
+
+      </div><!-- /settings-col -->
+
+      <div class="settings-col">
+      <!-- ── ÁREA PÚBLICA ── só o admin enxerga este bloco ── -->
+      <div class="pub-section admin-only">
+        <div class="pub-section-title">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          Área Pública (funcionários)
+        </div>
+        <p class="pub-section-sub">
+          Quem entra com a senha de funcionário só vê o que você marcou como
+          <strong>Público</strong>. Todo o resto do seu acervo continua invisível para eles.
+        </p>
+
+        <div class="pub-stat" id="pub-stat">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/></svg>
+          <span id="pub-stat-text">—</span>
+        </div>
+
+        <div class="pub-row">
+          <div class="field">
+            <label for="pub-link">Link para os funcionários</label>
+            <input type="text" id="pub-link" class="pub-input" readonly
+                   onclick="this.select()" aria-describedby="pub-link-hint" />
+          </div>
+          <button type="button" class="btn btn-secondary" onclick="copyPublicLink()">Copiar</button>
+        </div>
+        <p id="pub-link-hint" style="font-size:11.5px;color:var(--slate-500);margin:-4px 0 14px;line-height:1.5">
+          É o endereço por onde você está acessando agora. Enquanto for
+          <code>localhost</code>, só funciona neste Mac — o link de internet aparece aqui
+          depois que o túnel estiver no ar.
+        </p>
+
+        <div class="pub-msg" id="pub-msg"></div>
+
+        <div class="pub-row">
+          <div class="field">
+            <label for="pub-pw-public">Senha dos funcionários</label>
+            <input type="text" id="pub-pw-public" class="pub-input" placeholder="nova senha (mín. 8 caracteres)"
+                   autocomplete="off" spellcheck="false" />
+            <input type="text" id="pub-pw-public-confirm" class="pub-input" placeholder="repita a nova senha"
+                   autocomplete="off" spellcheck="false" style="margin-top:6px" aria-label="Repita a senha dos funcionários" />
+          </div>
+          <button type="button" class="btn btn-secondary" onclick="changePassword('public')">Trocar</button>
+        </div>
+
+        <div class="pub-row">
+          <div class="field">
+            <label for="pub-pw-admin">Sua senha de admin</label>
+            <input type="text" id="pub-pw-admin" class="pub-input" placeholder="nova senha (mín. 8 caracteres)"
+                   autocomplete="off" spellcheck="false" />
+            <input type="text" id="pub-pw-admin-confirm" class="pub-input" placeholder="repita a nova senha"
+                   autocomplete="off" spellcheck="false" style="margin-top:6px" aria-label="Repita sua senha de admin" />
+          </div>
+          <button type="button" class="btn btn-secondary" onclick="changePassword('admin')">Trocar</button>
+        </div>
+
+        <button type="button" class="btn btn-secondary" style="width:100%" onclick="revokePublicSessions()">
+          Desconectar todos os funcionários agora
+        </button>
+        <p style="font-size:11.5px;color:var(--slate-500);margin-top:8px;line-height:1.5">
+          Trocar a senha também derruba todas as sessões abertas daquele acesso —
+          é assim que você revoga o acesso de quem saiu da empresa.
+        </p>
+      </div>
+    </div>
+
+    </div><!-- /settings-col -->
+
+    <div class="modal-foot">
+      <button type="button" class="btn btn-primary-lg" onclick="saveSettings()" id="settings-save-btn">Salvar</button>
+      <button type="button" class="btn btn-secondary-lg" onclick="closeSettings()">Cancelar</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toast container -->
+<div class="toast-area" id="toast-area" aria-live="polite" role="region" aria-label="Notificações"></div>
+
+{% block modals %}{% endblock %}
+
+<script src="{{ asset('js/common.js') }}" defer></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

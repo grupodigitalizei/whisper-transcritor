@@ -73,6 +73,9 @@ def render(page_id="transcricoes", role="admin"):
     if _existe("templates/layout.html"):
         app = carregar_app("wa_front_render")
         if hasattr(app, "_render_page"):
+            # página ainda não extraída do SPA: o conteúdo dela mora em "spa"
+            if page_id not in getattr(app, "_PAGES", {}):
+                page_id = "spa"
             return app._render_page(page_id, role).body.decode("utf-8")
     return _ler("index.html")
 
@@ -81,6 +84,8 @@ def resposta_pagina(page_id="transcricoes", role="admin"):
     """Resposta HTTP de uma página (para conferir headers)."""
     app = carregar_app("wa_front_resp")
     if hasattr(app, "_render_page"):
+        if page_id not in getattr(app, "_PAGES", {}):
+            page_id = "spa"
         return app._render_page(page_id, role)
     import asyncio
     return asyncio.run(app.serve_html())
