@@ -1381,12 +1381,13 @@ _PAGES = {
     "assinaturas": ("/assinaturas", "Assinaturas", True, "assinaturas"),
     "redes-sociais": ("/redes-sociais", "Redes Sociais", True, "redes-sociais"),
     "download": ("/download", "Download Avançado", False, "download"),
+    "biblioteca": ("/biblioteca", "Biblioteca de Mídia", False, "biblioteca"),
 }
 # Aba do SPA -> página que a substituiu. O nav usa a rota limpa e o "/?aba=<tab>"
 # antigo redireciona para ela.
 _TAB_TO_PAGE = {"storage": "armazenamento", "compress": "comprimir",
                 "subs": "assinaturas", "social": "redes-sociais",
-                "advanced": "download"}
+                "advanced": "download", "media": "biblioteca"}
 # Quem não é admin e abre uma página admin-only é levado para cá (as APIs
 # continuam respondendo 403; o redirect só evita um beco sem saída na tela).
 _PAGE_FALLBACK = "/transcricoes"

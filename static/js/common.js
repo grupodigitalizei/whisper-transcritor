@@ -1977,7 +1977,7 @@ function switchTab(tab) {
 // Roving-tabindex keyboard handler for tablists (ArrowLeft/Right/Home/End).
 // Group = 'main' for the page tabs, 'modal' for the upload modal tabs.
 const _TABLIST_GROUPS = {
-  main:  ['main-tab-transcriptions', 'main-tab-public', 'main-tab-media'],
+  main:  ['main-tab-transcriptions', 'main-tab-public'],
   modal: ['tab-file', 'tab-url', 'tab-batch'],
   'adv-type':    ['adv-type-auto', 'adv-type-video', 'adv-type-audio', 'adv-type-image'],
   'adv-urlmode': ['adv-urlmode-single', 'adv-urlmode-batch'],
@@ -2421,6 +2421,7 @@ async function dispatchBatch(urls, model, language, taskType, filterFillers, fol
   const quality      = document.getElementById('batch-quality')?.value    || 'best';
   const verb         = downloadOnly ? 'downloads' : 'transcrições';
   showToast(`Enfileirando ${urls.length} ${verb}…`, '');
+  let irBibliotecaDepois = false;
   _uploadStart();
   try {
     const fd = new FormData();
@@ -2441,9 +2442,16 @@ async function dispatchBatch(urls, model, language, taskType, filterFillers, fol
     const ta = document.getElementById('batch-urls-input');
     if (ta) { ta.value = ''; updateBatchCount(); }
     if (downloadOnly) {
-      // Download-only items live in the Media Library tab, not Transcriptions
-      switchMainTab('media');
-      if (typeof loadMedia === 'function') loadMedia();
+      // Download-only items live in the Media Library page, not Transcriptions.
+      // Já na Biblioteca: só atualiza a lista. Em outra página: o toast sobrevive
+      // à navegação e a tela vai para a Biblioteca (depois do _uploadEnd abaixo,
+      // senão o beforeunload pediria confirmação).
+      if (PAGE_ID === 'biblioteca') {
+        if (typeof loadMedia === 'function') loadMedia();
+      } else {
+        flashToast(`${data.submitted}/${data.total} ${verb} enfileirad${verb.endsWith('s') ? 'as' : 'os'}!`, 'success');
+        irBibliotecaDepois = true;
+      }
     } else {
       await loadHistory();
       // Hook polling for the first handful so the user gets immediate visual feedback
@@ -2457,6 +2465,7 @@ async function dispatchBatch(urls, model, language, taskType, filterFillers, fol
     showToast('Erro de rede ao enfileirar lote.', 'error');
   } finally {
     _uploadEnd();
+    if (irBibliotecaDepois) goToPage('biblioteca');
   }
 }
 
@@ -3281,14 +3290,22 @@ document.addEventListener('scroll', e => {
             if (!r.ok) { showToast(data.detail || 'Erro ao agendar URL.', 'error'); return; }
             showToast('Mídia adicionada na fila de downloads!', 'success');
             document.getElementById('url-input').value = '';
-            switchMainTab('media');
+            if (PAGE_ID !== 'biblioteca') {
+                // Fora da Biblioteca: o toast sobrevive à navegação e a lista de
+                // lá acompanha o progresso (_ensureMediaProgressPolling).
+                flashToast('Mídia adicionada na fila de downloads!', 'success');
+                goToPage('biblioteca');
+                return;
+            }
             // NOTE: this is a download-only task — its row lives in the Media tbody,
             // not in the Transcriptions tbody. We intentionally do NOT call
             // pollProgressForRow here (it would try to update a non-existent row in
             // the transcriptions table). Progress is reflected via media list refresh.
-            setTimeout(loadMedia, 1500);
+            if (typeof loadMedia === 'function') setTimeout(loadMedia, 1500);
 
-            const intervalId = setInterval(loadMedia, 5000);
+            const intervalId = setInterval(() => {
+                if (typeof loadMedia === 'function') loadMedia();
+            }, 5000);
             _mediaRefreshIntervals.add(intervalId);
             // Auto-stop the refresh after 2 minutes (download usually completes by then).
             setTimeout(() => _stopMediaRefresh(intervalId), 120000);

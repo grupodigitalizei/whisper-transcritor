@@ -169,10 +169,27 @@ def test_transcricao_leva_para_a_biblioteca():
 
 
 def test_grupo_fechado_e_aberto_ao_chegar_nele():
-    """Sem abrir o grupo, a linha existe nos dados mas não na tela."""
+    """Sem abrir o grupo, a linha existe nos dados mas não na tela. A Biblioteca
+    é outra página: quem abre o grupo é o init dela, ao ler ?item=."""
     js = _app_js()
-    trecho = js[js.index("async function irParaBiblioteca"):]
-    assert "_mediaGruposAbertos.add(item.group)" in trecho[:1200]
+    # a ponte (em transcrições) só navega, com o arquivo na query
+    ponte = js[js.index("function irParaBiblioteca"):]
+    assert "location.href = '/biblioteca?item=' + encodeURIComponent(file)" in ponte[:600]
+    # o init da biblioteca abre o grupo, rola e destaca
+    from _front import _ler
+    bib = _ler("static/js/pages/biblioteca.js")
+    init = bib[bib.index("PAGE_INIT = async"):]
+    assert "get('item')" in init
+    assert "_mediaGruposAbertos.add(item.group)" in init
+    assert "row-destacada" in init
+    assert "history.replaceState" in init
+
+
+def test_biblioteca_leva_para_transcricoes_abrir():
+    from _front import _ler
+    bib = _ler("static/js/pages/biblioteca.js")
+    trecho = bib[bib.index("function irParaTranscricao"):]
+    assert "goToPage('transcricoes', { abrir: file })" in trecho[:400]
 
 
 def test_menu_oferece_baixar_so_a_midia_e_o_pacote():
@@ -186,3 +203,13 @@ def test_pacote_so_aparece_quando_ha_o_que_empacotar():
     js = _app_js()
     trecho = js[js.index("function _temPacote"):]
     assert "f.extras?.length || f.transcript?.status === 'done'" in trecho[:300]
+
+
+def test_transcricoes_le_o_abrir_antes_do_primeiro_render():
+    """_syncViewToUrl recria a query só com os filtros; o ?abrir= precisa ser
+    capturado na carga do script e tratado no init (viewer ou toast de erro)."""
+    from _front import _ler
+    js = _ler("static/app.js")
+    assert "const _ABRIR_ARQUIVO = new URLSearchParams(location.search).get('abrir')" in js
+    init = js[js.index("PAGE_INIT = async"):]
+    assert "viewFile(alvo.id)" in init and "Transcrição não encontrada." in init
