@@ -1574,6 +1574,8 @@ async def serve_html():
             return "0"
     html = html.replace('href="/static/style.css"',
                         f'href="/static/style.css?v={_ver("static/style.css")}"')
+    html = html.replace('src="/static/js/common.js"',
+                        f'src="/static/js/common.js?v={_ver("static/js/common.js")}"')
     html = html.replace('src="/static/app.js"',
                         f'src="/static/app.js?v={_ver("static/app.js")}"')
     # O cache-busting acima cuida do CSS e do JS, mas o próprio HTML ficava
