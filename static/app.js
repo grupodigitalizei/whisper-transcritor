@@ -5865,7 +5865,8 @@ async function startSocialCollect() {
     const username = document.getElementById('social-username').value.trim();
     if (!username) { showToast('Informe o perfil.', 'error'); return; }
     fd.append('username', username);
-    fd.append('max_posts', document.getElementById('social-max').value || '60');
+    // Vazio = sem teto: o servidor traz tudo o que cabe no período escolhido.
+    fd.append('max_posts', document.getElementById('social-max').value || '');
     fd.append('since_days', document.getElementById('social-period').value || '');
     fd.append('platform', (document.getElementById('social-network') || {}).value || 'instagram');
     url = '/api/social/collect';

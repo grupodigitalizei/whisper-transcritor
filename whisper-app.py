@@ -807,9 +807,76 @@ def _result_dir(filename: str) -> str:
     os.makedirs(d, exist_ok=True)
     return d
 
+def _fmt_num_br(n) -> str:
+    """12345 → '12.345' (separador de milhar brasileiro)."""
+    try:
+        return f"{int(n):,}".replace(",", ".")
+    except (TypeError, ValueError):
+        return str(n)
+
+def _yaml_val(v) -> str:
+    # JSON é YAML válido: string entre aspas duplas com escape e lista em
+    # fluxo. Evita quebrar o front matter com ':' ou '#' de uma legenda.
+    return json.dumps(v, ensure_ascii=False)
+
+def _social_markdown_parts(social: dict, name: str, lang: str, model: str,
+                           date: str) -> tuple[list, list]:
+    """Front matter YAML + seção de métricas/legenda de um post de rede social.
+    Devolve (linhas antes do título, linhas depois do cabeçalho)."""
+    s = social
+    fm = {
+        "titulo":        name,
+        "fonte":         s.get("url"),
+        "plataforma":    s.get("platform"),
+        "perfil":        s.get("username"),
+        "seguidores":    s.get("followers"),
+        "tipo":          s.get("type"),
+        "publicado_em":  s.get("date"),
+        "duracao_s":     s.get("duration_s"),
+        "views":         s.get("views"),
+        "likes":         s.get("likes"),
+        "comentarios":   s.get("comments"),
+        "reposts":       s.get("reshares"),
+        "er_pct":        s.get("er"),
+        "hashtags":      s.get("hashtags") or [],
+        "codigo":        s.get("code"),
+        "arquivo_midia": s.get("file"),
+        "coletado_em":   s.get("collected_at"),
+        "idioma":        lang if lang not in (None, "", "?") else None,
+        "modelo":        model if model not in (None, "", "?") else None,
+        "transcrito_em": date or None,
+    }
+    head = ["---"] + [f"{k}: {_yaml_val(v)}" for k, v in fm.items()
+                      if v not in (None, "")] + ["---", ""]
+
+    linhas = [("Plataforma", s.get("platform")),
+              ("Perfil", f"@{s['username']}" if s.get("username") else None),
+              ("Seguidores", _fmt_num_br(s["followers"]) if s.get("followers") else None),
+              ("Tipo", s.get("type")),
+              ("Publicado em", s.get("date")),
+              ("Duração", f"{s['duration_s']} s" if s.get("duration_s") else None),
+              ("Views", _fmt_num_br(s["views"]) if s.get("views") is not None else None),
+              ("Likes", _fmt_num_br(s["likes"]) if s.get("likes") is not None else None),
+              ("Comentários", _fmt_num_br(s["comments"]) if s.get("comments") is not None else None),
+              ("Reposts", _fmt_num_br(s["reshares"]) if s.get("reshares") else None),
+              ("Engajamento (ER)", f"{s['er']}%" if s.get("er") is not None else None),
+              ("Coletado em", s.get("collected_at"))]
+    body = ["", "## Métricas do post", "", "| Métrica | Valor |", "| --- | --- |"]
+    body += [f"| {k} | {str(v).replace('|', '/')} |" for k, v in linhas if v not in (None, "")]
+    tags = s.get("hashtags") or []
+    if tags:
+        body += ["", "**Hashtags:** " + " ".join(f"#{t}" for t in tags)]
+    cap = (s.get("caption") or "").strip()
+    if cap:
+        body += ["", "## Legenda", ""] + [f"> {ln}" if ln.strip() else ">"
+                                         for ln in cap.splitlines()]
+    body += ["", "## Transcrição"]
+    return head, body
+
 def _build_markdown_text(name: str, text: str, lang: str = "?",
                          duration: str = "—", model: str = "?", date: str = "",
-                         source_url: str | None = None) -> str:
+                         source_url: str | None = None,
+                         social: dict | None = None) -> str:
     """Compose a Markdown version of a transcription: title + metadata line,
     then the plain text as the body. Pure formatter — no I/O.
 
@@ -822,15 +889,56 @@ def _build_markdown_text(name: str, text: str, lang: str = "?",
         f"**Modelo:** {model}"     if model    not in (None, "", "?") else None,
         f"**Transcrito em:** {date}" if date   not in (None, "") else None,
     ) if p)
-    parts = [f"# {name}"]
+    # Post de rede social: front matter (lido por Obsidian/scripts) + métricas
+    # e legenda, para o .md bastar sozinho sem voltar ao app.
+    head, social_body = ([], [])
+    if social:
+        source_url = source_url or social.get("url")
+        head, social_body = _social_markdown_parts(social, name, lang, model, date)
+    parts = head + [f"# {name}"]
     if meta:
         parts += ["", meta]
     if source_url:
         # Link explícito (texto + destino) em vez de autolink: assim continua
         # legível mesmo quando o .md é colado num editor que não renderiza.
         parts += ["", f"**Fonte original:** [{source_url}]({source_url})"]
-    parts += ["", "---", "", text.strip(), ""]
+    # Com metadados, o "## Transcrição" já separa o corpo — a régua sobraria.
+    parts += social_body if social_body else ["", "---"]
+    parts += ["", text.strip(), ""]
     return "\n".join(parts)
+
+def _social_meta_path(filename: str) -> str:
+    base = _result_base(filename)
+    return os.path.join(RESULTS_DIR, base, f"{base}.social.json")
+
+def _save_social_meta(filename: str, meta: dict) -> None:
+    """Guarda as métricas do post ao lado do resultado da transcrição. Fica no
+    diretório de resultados (e não no media.json) porque é dado do .md: some
+    junto quando a transcrição é apagada e entra no ZIP completo."""
+    os.makedirs(os.path.dirname(_social_meta_path(filename)), exist_ok=True)
+    with open(_social_meta_path(filename), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
+def _load_social_meta(filename: str) -> dict | None:
+    try:
+        with open(_social_meta_path(filename), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+def _social_meta_from_row(row: dict, filename: str, profile: dict | None = None,
+                          collected_at: str | None = None) -> dict:
+    keys = ("code", "url", "platform", "type", "date", "likes", "comments",
+            "reshares", "views", "er", "duration_s", "hashtags", "username",
+            "followers", "caption", "title", "thumb_url")
+    meta = {k: row.get(k) for k in keys}
+    meta["platform"] = meta["platform"] or "Instagram"
+    if meta.get("followers") is None and profile:
+        meta["followers"] = profile.get("followers")
+    meta["file"] = filename
+    meta["collected_at"] = collected_at
+    return meta
 
 def _source_url_for(filename: str, media: list | None = None) -> str | None:
     """URL de origem do item, quando ele veio de um link (YouTube, Instagram,
@@ -861,7 +969,15 @@ def _ensure_markdown(filename: str, history: list | None = None) -> str | None:
         return None
     md_path = os.path.join(d, f"{base}.md")
     source_url = _source_url_for(filename)
-    if os.path.exists(md_path):
+    social = _load_social_meta(filename)
+    if os.path.exists(md_path) and social:
+        try:
+            with open(md_path, encoding="utf-8") as f:
+                if "## Métricas do post" in f.read():
+                    return md_path
+        except OSError:
+            return md_path
+    elif os.path.exists(md_path):
         # Um .md gerado antes de existir a linha "Fonte original" fica sem ela
         # para sempre, já que este caminho normalmente só reaproveita o arquivo.
         # Se hoje temos a URL e o arquivo ainda não a cita, vale regerar — o .md
@@ -885,7 +1001,7 @@ def _ensure_markdown(filename: str, history: list | None = None) -> str | None:
         name=_original_name_for(filename), text=text,
         lang=entry.get("lang", "?"), duration=entry.get("duration", "—"),
         model=entry.get("mode", "?"), date=entry.get("date", ""),
-        source_url=source_url,
+        source_url=source_url, social=social,
     )
     with open(md_path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -901,7 +1017,7 @@ def _save_result_files(filename: str, result: dict):
         name=_original_name_for(filename), text=result["text"],
         lang=result.get("lang", "?"), duration=result.get("duration", "—"),
         model=entry.get("mode", "?"), date=entry.get("date", ""),
-        source_url=_source_url_for(filename),
+        source_url=_source_url_for(filename), social=_load_social_meta(filename),
     )
     for fname, content in [
         (f"{base}.txt",            result["text"]),
@@ -1664,6 +1780,10 @@ def _require_social():
 # /api/social/* para a Área Pública, então aqui não há escopo por papel a
 # aplicar: quem chega já é admin.
 
+# Trava de segurança da coleta por perfil (não é o limite que o usuário vê:
+# com o campo "Máx. posts" vazio, quem decide até onde ir é o período).
+SOCIAL_MAX_POSTS = 5000
+
 @app.get("/api/social/status")
 async def api_social_status():
     """Diz se o motor de coleta está pronto (ego-lite instalado)."""
@@ -1673,7 +1793,7 @@ async def api_social_status():
 @app.post("/api/social/collect")
 async def api_social_collect(
     username:   str = Form(...),
-    max_posts:  int = Form(60),
+    max_posts:  str = Form(""),   # "" = sem teto: vale o período escolhido
     since_days: str = Form(""),   # "" = sem limite de período (só Instagram)
     platform:   str = Form("instagram"),
 ):
@@ -1685,14 +1805,21 @@ async def api_social_collect(
     if not social_collector.ego_available():
         raise HTTPException(400, "ego lite não encontrado. Instale (https://lite.ego.app) e faça login na rede.")
     platform = (platform or "instagram").strip().lower()
-    max_posts = max(1, min(int(max_posts or 60), 200))
+    # O campo vazio quer dizer "tudo o que cabe no filtro de período": o teto
+    # fixo de 200 cortava a coleta no meio de um período de 12 meses e a tela
+    # mostrava só parte do perfil. SOCIAL_MAX_POSTS fica só como trava de
+    # segurança contra uma coleta que nunca termina.
+    mp = (max_posts or "").strip()
+    sem_teto = not mp.isdigit() or int(mp) <= 0
+    max_posts = SOCIAL_MAX_POSTS if sem_teto else min(int(mp), SOCIAL_MAX_POSTS)
+    alvo_tela = None if sem_teto else max_posts   # sem teto, não mostra "de N"
     sd = int(since_days) if (since_days or "").strip().isdigit() else None
 
     if platform == "instagram":
         def _task(job, log):
             def prog(n, msg=None):
                 if n is not None:
-                    job["progress"] = {"collected": n, "target": max_posts}
+                    job["progress"] = {"collected": n, "target": alvo_tela}
                 if msg:
                     log(msg)
             ds_id, path = social_collector.collect_profile(username, max_posts,
@@ -1722,7 +1849,7 @@ async def api_social_collect(
 
     def _task_multi(job, log):
         def prog(done, total):
-            job["progress"] = {"collected": done, "target": total or max_posts}
+            job["progress"] = {"collected": done, "target": total or alvo_tela}
         res = social_medialink.probe(prof_url, max_items=max_posts, on_progress=prog)
         if not res.get("rows"):
             raise RuntimeError("nenhum vídeo encontrado (perfil privado, vazio ou exige login).")
@@ -1899,9 +2026,18 @@ def _social_baixar(cdn_url, fpath, post_url, log, code):
 
 
 def _social_start_transcription(file_path, filename, name, url, model,
-                                language, task, filter_fillers, folder):
+                                language, task, filter_fillers, folder,
+                                social_meta=None):
     """Dispara transcrição de um arquivo social JÁ baixado no disco — mesmo
-    pipeline do retry 'arquivo já presente' (linha do _retry_item)."""
+    pipeline do retry 'arquivo já presente' (linha do _retry_item).
+
+    `social_meta` (métricas/legenda do post) é gravado antes da transcrição
+    começar, para o .md final já nascer com elas."""
+    if social_meta:
+        try:
+            _save_social_meta(filename, social_meta)
+        except OSError:
+            pass   # metadado é acessório: não impede a transcrição
     task_id = str(uuid.uuid4())
     _set_task(task_id, status="queued", progress=0, name=name or filename, filename=filename)
     _save_to_history(filename, {}, model, status="queued", task_id=task_id,
@@ -2068,8 +2204,11 @@ async def api_social_fetch(
                     failed += 1
                     log(f"{code}: não enviado para transcrição — {motivo}")
                 else:
+                    meta = _social_meta_from_row(row, filename, ds.get("profile"),
+                                                 ds.get("collected_at"))
                     tid = _social_start_transcription(fpath, filename, name, row.get("url"),
-                                                      model, language, task, do_filter, folder)
+                                                      model, language, task, do_filter, folder,
+                                                      social_meta=meta)
                     task_ids.append(tid)
                     transcribing += 1
             elif want_tr:
