@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Whisper Transcritor — FastAPI + HTML frontend"""
 from __future__ import annotations
-import os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools
+import asyncio, os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools
 from urllib.parse import urlparse, quote, urljoin, urlencode
 from html.parser import HTMLParser
 from html import unescape as html_unescape
@@ -32,6 +32,7 @@ import download_engine  # cascata de motores: se um jeito de baixar falha, tenta
 import subscriptions    # assinaturas: acompanha canais/perfis e traz o que sai de novo
 import storage         # inventário de disco: o que ocupa espaço e como limpar
 import compressor       # compressão de vídeo/áudio via FFmpeg (hardware no Apple Silicon)
+import kb               # base de conhecimento: exporta transcrições por pasta para a rotina do Claude
 
 try:
     from social import core as social_core, collector as social_collector, \
@@ -77,6 +78,7 @@ RESULTS_DIR  = os.path.join(DATA_DIR, "results")
 UPLOAD_DIR   = os.path.join(DATA_DIR, "uploads")
 HISTORY_FILE = os.path.join(DATA_DIR, "history.json")
 MEDIA_FILE   = os.path.join(DATA_DIR, "media.json")
+KB_DIR       = os.environ.get("WHISPER_KB_DIR") or kb.DEFAULT_KB_DIR
 FOLDERS_FILE = os.path.join(DATA_DIR, "folders.json")
 # Pastas que um usuário público criou. Existem só para uma pasta recém-criada
 # (ainda vazia) não desaparecer da tela dele — as pastas com conteúdo público
@@ -1247,6 +1249,27 @@ def _get_task(task_id: str) -> dict:
     with _tasks_lock:
         return dict(_tasks.get(task_id, {}))
 
+# ── Base de conhecimento: gancho pós-transcrição ───────────────
+def _kb_exportar_para(filename: str) -> None:
+    """Exporta para a base as pastas ativas que contêm a pasta deste arquivo.
+    Nunca levanta: a base é acessório e não pode derrubar a transcrição."""
+    try:
+        entry = next((h for h in _load_history() if h.get("file") == filename), None)
+        if not entry:
+            return
+        pastas = kb.pastas_para_folder(DATA_DIR, entry.get("folder") or "")
+        if pastas:
+            kb.exportar(DATA_DIR, KB_DIR, pastas)
+    except Exception as exc:   # noqa: BLE001
+        print(f"[kb] exportação pós-transcrição falhou: {exc}")
+
+def _kb_gancho(filename: str) -> None:
+    """Dispara a exportação em thread daemon (barata, mas fora do caminho crítico)."""
+    try:
+        threading.Thread(target=_kb_exportar_para, args=(filename,), daemon=True).start()
+    except Exception as exc:   # noqa: BLE001
+        print(f"[kb] não iniciou a exportação: {exc}")
+
 def _run_transcription(task_id, file_path, filename, model_name,
                        language, task_type, do_filter):
     _thread_local.task_id = task_id
@@ -1312,6 +1335,7 @@ def _run_transcription(task_id, file_path, filename, model_name,
                       duration=result["duration"], words=result["words"],
                       completed_at=completed_at, processing_secs=processing_secs)
             _save_media(filename, _result_base(filename), is_transcribed=True, status="done")
+            _kb_gancho(filename)
 
         except Exception as exc:
             error_msg = str(exc)
@@ -5637,6 +5661,63 @@ def _storage_sincronizar_catalogos(cat_id: str, ids: list) -> None:
             history = [h for h in _load_history()
                        if _result_base(h.get("file") or "") not in bases]
             _atomic_write_json(HISTORY_FILE, history)
+
+# -- Base de conhecimento (admin-only)
+@app.get("/api/kb/folders")
+async def api_kb_folders(request: Request):
+    """Pastas que alimentam a base, com contagens e o caminho no Mac."""
+    _require_admin(request)
+    return await asyncio.to_thread(kb.status, DATA_DIR, KB_DIR)
+
+@app.post("/api/kb/folders")
+async def api_kb_set_folder(request: Request, folder: str = Form(...),
+                            ativo: str = Form("true")):
+    """Liga ou desliga uma pasta na base. Ao ligar, exporta o que já existe nela."""
+    _require_admin(request)
+    folder = _validate_folder_name(folder)
+    if not folder:
+        raise HTTPException(400, "Informe uma pasta.")
+    ligar = ativo.strip().lower() == "true"
+    if ligar:
+        _ensure_folder_tree(folder)
+    try:
+        kb.kb_path_for(KB_DIR, folder)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    kb.set_kb_folder(DATA_DIR, folder, ligar)
+    if ligar:
+        try:
+            await asyncio.to_thread(kb.exportar, DATA_DIR, KB_DIR, [folder])
+        except Exception as exc:   # noqa: BLE001
+            raise HTTPException(500, f"Não consegui exportar a pasta: {exc}")
+    return await asyncio.to_thread(kb.status, DATA_DIR, KB_DIR)
+
+@app.get("/api/kb/zip")
+async def api_kb_zip(request: Request, folder: str):
+    """A base de uma pasta (fontes, pendentes e o que a rotina gerou) em ZIP."""
+    _require_admin(request)
+    folder = _validate_folder_name(folder)
+    if not folder:
+        raise HTTPException(400, "Informe uma pasta.")
+    try:
+        raiz = kb.kb_path_for(KB_DIR, folder)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if not os.path.isdir(raiz):
+        raise HTTPException(404, "Esta pasta ainda não tem base de conhecimento.")
+    nome = folder.replace("/", "_")
+    zip_path = os.path.join(DATA_DIR, f"kb_{uuid.uuid4().hex[:8]}.zip")
+    def _montar():
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for dirpath, _dirs, nomes in os.walk(raiz):
+                for n in nomes:
+                    if n.endswith(".tmp"):
+                        continue
+                    full = os.path.join(dirpath, n)
+                    zf.write(full, os.path.join(nome, os.path.relpath(full, raiz)))
+    await asyncio.to_thread(_montar)
+    return FileResponse(zip_path, filename=f"base_{nome}.zip",
+                        background=BackgroundTask(_safe_remove, zip_path))
 
 @app.get("/api/storage")
 async def api_storage(request: Request):
