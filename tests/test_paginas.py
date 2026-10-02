@@ -142,6 +142,7 @@ def test_equipe_nao_recebe_marcador_de_admin_no_body():
 _EXTRAIDAS = {
     "armazenamento": ("/armazenamento", "card-storage", "js/pages/armazenamento.js",
                       ["storage-preview-overlay"], "storage"),
+    "comprimir": ("/comprimir", "card-compress", "js/pages/comprimir.js", [], "compress"),
 }
 _IDS_EXTRAIDAS = sorted(_EXTRAIDAS)
 

@@ -1978,7 +1978,7 @@ function switchTab(tab) {
 // Group = 'main' for the page tabs, 'modal' for the upload modal tabs.
 const _TABLIST_GROUPS = {
   main:  ['main-tab-transcriptions', 'main-tab-public', 'main-tab-media',
-          'main-tab-social', 'main-tab-compress', 'main-tab-subs', 'main-tab-advanced'],
+          'main-tab-social', 'main-tab-subs', 'main-tab-advanced'],
   modal: ['tab-file', 'tab-url', 'tab-batch'],
   'adv-type':    ['adv-type-auto', 'adv-type-video', 'adv-type-audio', 'adv-type-image'],
   'adv-urlmode': ['adv-urlmode-single', 'adv-urlmode-batch'],
@@ -2002,6 +2002,11 @@ function onTablistKey(e, group) {
   const target = document.getElementById(ids[next]);
   target.focus();
   target.click(); // activate on arrow (matches automatic-activation pattern)
+}
+
+// Baixar um arquivo da Biblioteca (a Biblioteca e a página Comprimir usam).
+function dlMediaFile(filename) {
+  window.location = `/api/download-media/${encodeURIComponent(filename)}`;
 }
 
 function formatBytes(bytes, decimals = 1) {
