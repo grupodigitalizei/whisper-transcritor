@@ -217,3 +217,14 @@ def test_link_antigo_com_aba_redireciona_para_a_pagina(pid):
         query_params = {"aba": aba}
     resp = asyncio.run(app.serve_html(_Req()))
     assert resp.status_code == 303 and resp.headers["location"] == rota
+
+
+def test_transcricoes_provisoriamente_serve_o_spa():
+    """Até a E10, /transcricoes é o destino dos redirects e do goToPage."""
+    import asyncio
+    import types
+    app = _app()
+    req = types.SimpleNamespace(state=types.SimpleNamespace(role=app.auth.ROLE_ADMIN))
+    resp = asyncio.run(app.serve_transcricoes(req))
+    assert resp.status_code == 200
+    assert 'data-page="spa"' in resp.body.decode("utf-8")

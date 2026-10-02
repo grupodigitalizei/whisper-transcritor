@@ -1686,6 +1686,12 @@ async def serve_html(request: Request):
         return RedirectResponse(_PAGES[destino][0], status_code=303)
     return _render_page("spa", _role_of(request))
 
+# Provisório (até a E10): /transcricoes ainda é o SPA. Os redirects da equipe e os
+# goToPage('transcricoes') das páginas já extraídas precisam de um destino real.
+@app.get("/transcricoes", response_class=HTMLResponse)
+async def serve_transcricoes(request: Request):
+    return _render_page("spa", _role_of(request))
+
 def _registrar_pagina(pid: str, rota: str):
     async def _pagina(request: Request):
         return _render_page(pid, _role_of(request))
