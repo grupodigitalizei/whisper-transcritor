@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None,
 
 
 def _extrair(nome):
-    """Recorta uma função do app.js contando chaves a partir da declaração."""
+    """Recorta uma função do JS do app contando chaves a partir da declaração."""
     fonte = ler_js()
     ini = fonte.index(f"function {nome}(")
     nivel, i = 0, fonte.index("{", ini)

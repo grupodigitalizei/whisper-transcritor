@@ -25,6 +25,18 @@ cd "$(dirname "$0")"
 
 ABA="${1:-transcriptions}"
 APP_URL="${APP_URL:-http://127.0.0.1:7860/}"
+# Cada aba antiga é hoje uma página própria: abre a rota dela.
+case "$ABA" in
+  transcriptions) ROTA="transcricoes" ;;
+  social)         ROTA="redes-sociais" ;;
+  media)          ROTA="biblioteca" ;;
+  advanced)       ROTA="download" ;;
+  storage)        ROTA="armazenamento" ;;
+  compress)       ROTA="comprimir" ;;
+  subs)           ROTA="assinaturas" ;;
+  public)         ROTA="publicas" ;;
+  *) echo "erro: aba desconhecida '$ABA' (transcriptions, social, media, advanced, storage, compress, subs, public)"; exit 1 ;;
+esac
 OUT_DIR="$PWD/auditoria-render"
 LARGURAS="${LARGURAS:-1440,1024,768,390,320}"
 
@@ -44,7 +56,7 @@ const fs = require('fs')
 const task = await useOrCreateTaskSpace('auditoria ui')
 cliLog('task space: ' + task.id)
 
-await openOrReuseTab(APP_URL, { wait: true, timeout: 30 })
+await openOrReuseTab(APP_URL.replace(/\/$/, '') + '/' + '$ROTA', { wait: true, timeout: 30 })
 await wait(2)
 
 const info = await pageInfo()
@@ -59,8 +71,6 @@ if (String(url).indexOf('/login') === 0) {
 // Abre a aba pedida e, no caso de social, carrega o dataset mais recente para
 // medir com CONTEÚDO REAL — tela vazia nunca mostra bug de overflow.
 await js(String.raw\`(async () => {
-  const map = { transcriptions:'transcriptions', social:'social', media:'media', advanced:'advanced' };
-  switchMainTab(map['\${ABA}'] || 'transcriptions');
   if ('\${ABA}' === 'social') {
     const pick = document.getElementById('social-dataset-picker');
     if (pick && pick.options.length) {

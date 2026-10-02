@@ -276,14 +276,13 @@ async function promptRenameFile(id) {
 // Só grava na URL o que difere do padrão, para o endereço ficar curto e legível.
 const _VIEW_URL_DEFAULTS = {
   q: '', status: 'all', orig: 'all', pasta: 'all',
-  vis: 'all', ord: 'date', dir: 'desc',
+  ord: 'date', dir: 'desc',
 };
 const _VIEW_URL_MAP = {
   q:      ['search',         v => v],
   status: ['statusFilter',   v => v],
   orig:   ['originalFilter', v => v],
   pasta:  ['folderFilter',   v => v],
-  vis:    ['visibility',     v => v],
   ord:    ['sortKey',        v => v],
   dir:    ['sortDir',        v => v],
 };
@@ -305,9 +304,6 @@ function _syncViewToUrl() {
         params.set(param, String(valor));
       }
     }
-    // ?aba= (aba aberta no SPA) não é filtro, mas precisa sobreviver ao sync.
-    const aba = new URLSearchParams(location.search).get('aba');
-    if (aba) params.set('aba', aba);
     const qs = params.toString();
     const alvo = location.pathname + (qs ? '?' + qs : '') + location.hash;
     // replaceState, não pushState: cada ajuste de filtro não merece uma entrada
@@ -323,7 +319,6 @@ function _syncViewToUrl() {
 const _VIEW_URL_VALIDOS = {
   statusFilter:   ['all', 'queued', 'processing', 'done', 'error'],
   originalFilter: ['all', 'available', 'missing'],
-  visibility:     ['all', 'public'],
   sortKey:        ['name', 'date', 'mode', 'status'],
   sortDir:        ['asc', 'desc'],
 };
@@ -346,6 +341,18 @@ function _hydrateViewFromUrl() {
       const el = document.getElementById(id);
       if (el) el.value = busca;
     }
+    // Chips e selects de status/original também (senão "Todos" fica marcado
+    // enquanto a lista já está filtrada).
+    document.querySelectorAll('.chip[data-status]').forEach(el => {
+      el.setAttribute('aria-pressed', el.dataset.status === _view.statusFilter);
+    });
+    document.querySelectorAll('.chip[data-original]').forEach(el => {
+      el.setAttribute('aria-pressed', el.dataset.original === _view.originalFilter);
+    });
+    const selS = document.getElementById('status-filter-select');
+    if (selS) selS.value = _view.statusFilter;
+    const selO = document.getElementById('original-filter-select');
+    if (selO) selO.value = _view.originalFilter;
     if (busca) {
       const bar = document.getElementById('search-bar');
       const btn = document.getElementById('search-toggle');
@@ -1188,84 +1195,6 @@ async function deleteSelected() {
   }
 }
 
-const _MAIN_TAB_TITLES = {
-  transcriptions: 'Transcrições',
-  public:         'Transcrições Públicas',
-};
-
-// "public" não tem card próprio: é a MESMA tabela de transcrições com o escopo
-// trocado. Reusar em vez de duplicar mantém as duas abas com exatamente as
-// mesmas funções (filtros, lote, renomear, respiros, ZIP...) para sempre.
-const _MAIN_TAB_CARDS = {
-  transcriptions: 'card-transcriptions',
-  public:         'card-transcriptions',
-};
-
-// Abas restritas ao admin. A equipe não tem o botão, mas quem chama
-// switchMainTab por outro caminho cai aqui e volta para a aba inicial.
-const _ADMIN_ONLY_TABS = new Set(['public']);
-
-// Clique no menu: os itens são links reais (/?aba=<tab>), mas dentro do SPA a
-// troca é local. Ctrl/Cmd/Shift+clique deixam o navegador abrir o link.
-function _navAba(ev, tab) {
-  if (ev && (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button)) return true;
-  if (ev) ev.preventDefault();
-  switchMainTab(tab);
-  return false;
-}
-
-// Mantém ?aba= na URL em sincronia com a aba aberta (F5 volta para a mesma tela).
-function _syncAbaToUrl(tab) {
-  try {
-    const u = new URL(location.href);
-    if (tab && tab !== 'transcriptions') u.searchParams.set('aba', tab);
-    else u.searchParams.delete('aba');
-    const alvo = u.pathname + (u.search || '') + u.hash;
-    if (alvo !== location.pathname + location.search + location.hash) history.replaceState(null, '', alvo);
-  } catch { /* URL inválida: ignora */ }
-}
-
-function switchMainTab(tab) {
-  if (_ADMIN_ONLY_TABS.has(tab) && !_me.is_admin) tab = 'transcriptions';
-  const activeCard = _MAIN_TAB_CARDS[tab] || 'card-transcriptions';
-  ['transcriptions', 'public'].forEach(t => {
-    const pressed = t === tab;
-    const btn = document.getElementById('main-tab-' + t);
-    if (btn) {
-      btn.setAttribute('aria-selected', pressed);
-      btn.setAttribute('aria-pressed', pressed); // legacy — kept for any callers reading it
-      btn.tabIndex = pressed ? 0 : -1;
-    }
-    // Título do header acompanha a seção ativa
-    if (pressed) {
-      const title = document.getElementById('page-title');
-      if (title) title.textContent = _MAIN_TAB_TITLES[t];
-    }
-    // Use '' to clear the inline style so the element falls back to its CSS
-    // rule. #card-transcriptions is .card-with-sidebar (display:grid on desktop,
-    // block on mobile via media query); forcing 'block' would break the grid.
-    const card = document.getElementById(_MAIN_TAB_CARDS[t]);
-    if (card) card.style.display = (_MAIN_TAB_CARDS[t] === activeCard) ? '' : 'none';
-  });
-
-  // Troca o escopo e repinta. Um funcionário fica sempre em 'all' — o servidor
-  // já mandou apenas o acervo público para ele.
-  if (_me.is_admin && (tab === 'transcriptions' || tab === 'public')) {
-    _view.visibility = (tab === 'public') ? 'public' : 'all';
-    selected.clear();          // seleção de uma aba não vaza para a outra
-    _syncPublicBanner(tab === 'public' ? 'admin-public' : 'none');
-    renderFiles();
-    syncBulkBar();
-    _renderStatusFilterCounts();
-    renderFolderTree();
-    loadStats();
-  }
-
-  _syncAbaToUrl(tab);
-}
-
-
-
 // Cancel a specific transcription by task_id (used by the per-row action menu).
 async function cancelTranscriptionById(taskId) {
   closeAllDDs();
@@ -1476,18 +1405,26 @@ function dlViewerFile(fmt) {
 
 // ═══════════════════════════════════════════════════════════════
 //  BOOT — feito por bootCommon() (common.js) em DOMContentLoaded, depois que
-//  este arquivo já declarou tudo. O PAGE_INIT abre a aba pedida em ?aba=.
+//  este arquivo já declarou tudo. Serve /transcricoes e /publicas (mesma tela;
+//  a visibilidade é a rota, não um filtro na URL).
 // ═══════════════════════════════════════════════════════════════
 PAGE_INIT = async () => {
+  // Admin em /publicas vê só o que publicou. A equipe continua forçada em 'all'
+  // por loadSession (o servidor já manda só o acervo público para ela).
+  if (PAGE_ID === 'publicas' && _me.is_admin) {
+    _view.visibility = 'public';
+    _syncPublicBanner('admin-public');
+  }
+  renderFiles();
+  syncBulkBar();
+  _renderStatusFilterCounts();
+  renderFolderTree();
+  loadStats();
   // ?abrir=<arquivo> (vindo de "ver transcrição" na Biblioteca): abre o viewer.
   if (_ABRIR_ARQUIVO) {
     if (!files.length) await loadHistory();
     const alvo = files.find(x => x.file === _ABRIR_ARQUIVO);
     if (alvo) viewFile(alvo.id);
     else showToast('Transcrição não encontrada.', 'error');
-  }
-  const aba = new URLSearchParams(location.search).get('aba');
-  if (aba && Object.prototype.hasOwnProperty.call(_MAIN_TAB_CARDS, aba) && aba !== 'transcriptions') {
-    switchMainTab(aba);
   }
 };

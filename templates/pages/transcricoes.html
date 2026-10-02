@@ -1,7 +1,7 @@
 {% extends "layout.html" %}
 {% block content %}
     <!-- Files Card -->
-    <div class="card" id="card-transcriptions" role="tabpanel" aria-labelledby="main-tab-transcriptions">
+    <div class="card" id="card-transcriptions" role="region" aria-labelledby="page-title">
 
     <!-- Card principal (conte\u00fado original) -->
     <div id="card-transcriptions-main" style="display:flex;flex-direction:column;min-width:0;">
@@ -243,5 +243,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ asset('app.js') }}" defer></script>
+<script src="{{ asset('js/pages/transcricoes.js') }}" defer></script>
 {% endblock %}

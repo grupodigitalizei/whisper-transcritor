@@ -340,10 +340,10 @@ status ("ego lite conectado") no topo da aba.
 whisper-transcritor/
 ├── whisper-app.py   # Backend FastAPI (API + servidor)
 ├── auth.py          # Senhas (PBKDF2) + sessões dos dois acessos
-├── index.html       # Frontend (HTML)
+├── templates/       # Frontend: layout.html + pages/<tela>.html (Jinja2)
 ├── login.html       # Tela de login
 ├── publicar.sh      # Sobe/derruba o túnel público (Tailscale Funnel)
-├── static/          # app.js, style.css, fontes, favicon
+├── static/          # style.css, fontes, favicon; js/common.js + js/pages/<tela>.js
 ├── social/          # Aba Redes Sociais: coletor ego-lite + normalização + download + export
 │   ├── collector.py     # Coleta Instagram (perfil/URLs) via ego-browser
 │   ├── core.py          # Normalização, cálculo de ER e tendências
@@ -360,6 +360,27 @@ whisper-transcritor/
     ├── uploads/          # Uploads temporários (limpos após transcrição)
     └── social/           # Coletas do Instagram (datasets + cache + exports)
 ```
+
+---
+
+## 🧭 Páginas
+
+Cada tela é uma página própria (HTML renderizado por `templates/`, JS em `static/js/`):
+
+| Rota | Tela | Acesso |
+|------|------|--------|
+| `/transcricoes` | Transcrições | todos |
+| `/publicas` | Transcrições Públicas | admin |
+| `/biblioteca` | Biblioteca de Mídia | todos |
+| `/download` | Download Avançado | todos |
+| `/assinaturas` | Assinaturas | admin |
+| `/redes-sociais` | Redes Sociais | admin |
+| `/armazenamento` | Armazenamento | admin |
+| `/comprimir` | Comprimir Vídeo | admin |
+
+A equipe que abrir uma página de admin cai em `/transcricoes`. `/` redireciona (303)
+para `/transcricoes` mantendo os filtros da URL; links antigos `/?aba=<tab>` e
+`/?vis=public` levam à rota correspondente.
 
 ---
 

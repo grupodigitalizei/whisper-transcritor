@@ -209,7 +209,7 @@ def test_transcricoes_le_o_abrir_antes_do_primeiro_render():
     """_syncViewToUrl recria a query só com os filtros; o ?abrir= precisa ser
     capturado na carga do script e tratado no init (viewer ou toast de erro)."""
     from _front import _ler
-    js = _ler("static/app.js")
+    js = _ler("static/js/pages/transcricoes.js")
     assert "const _ABRIR_ARQUIVO = new URLSearchParams(location.search).get('abrir')" in js
     init = js[js.index("PAGE_INIT = async"):]
     assert "viewFile(alvo.id)" in init and "Transcrição não encontrada." in init

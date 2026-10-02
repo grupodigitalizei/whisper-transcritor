@@ -2,7 +2,7 @@
 """Whisper Transcritor — FastAPI + HTML frontend"""
 from __future__ import annotations
 import os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools
-from urllib.parse import urlparse, quote, urljoin
+from urllib.parse import urlparse, quote, urljoin, urlencode
 from html.parser import HTMLParser
 from html import unescape as html_unescape
 # requests era usado em /api/social/media e no download de imagem sem nunca
@@ -82,7 +82,6 @@ FOLDERS_FILE = os.path.join(DATA_DIR, "folders.json")
 # (ainda vazia) não desaparecer da tela dele — as pastas com conteúdo público
 # já são deduzidas dos próprios itens.
 PUBLIC_FOLDERS_FILE = os.path.join(DATA_DIR, "public_folders.json")
-HTML_FILE    = os.path.join(SCRIPT_DIR, "index.html")
 TEMPLATES_DIR = os.path.join(SCRIPT_DIR, "templates")
 LOGIN_FILE   = os.path.join(SCRIPT_DIR, "login.html")
 STATIC_DIR   = os.path.join(SCRIPT_DIR, "static")
@@ -1371,11 +1370,12 @@ app = FastAPI(title="Whisper Transcritor", lifespan=_lifespan)
 
 # Rotas que funcionam sem sessão — só o necessário para conseguir logar.
 # ── Páginas (templates Jinja2) ─────────────────────────────────
-# O front está sendo dividido em uma página por tela. Enquanto isso, "spa" é a
-# página única que ainda tem todas as telas; cada tela extraída ganha uma entrada
-# própria aqui. id: (rota, título, admin_only, script da página).
+# Uma página por tela. id: (rota, título, admin_only, script da página).
+# /publicas usa o mesmo template e o mesmo script de /transcricoes: a visibilidade
+# é a rota.
 _PAGES = {
-    "spa": ("/", "Transcrições", False, "app.js"),
+    "transcricoes": ("/transcricoes", "Transcrições", False, "transcricoes"),
+    "publicas": ("/publicas", "Transcrições Públicas", True, "transcricoes"),
     "armazenamento": ("/armazenamento", "Armazenamento", True, "armazenamento"),
     "comprimir": ("/comprimir", "Comprimir Vídeo", True, "comprimir"),
     "assinaturas": ("/assinaturas", "Assinaturas", True, "assinaturas"),
@@ -1383,16 +1383,17 @@ _PAGES = {
     "download": ("/download", "Download Avançado", False, "download"),
     "biblioteca": ("/biblioteca", "Biblioteca de Mídia", False, "biblioteca"),
 }
-# Aba do SPA -> página que a substituiu. O nav usa a rota limpa e o "/?aba=<tab>"
-# antigo redireciona para ela.
-_TAB_TO_PAGE = {"storage": "armazenamento", "compress": "comprimir",
+# Aba do antigo SPA -> página que a substituiu. O nav usa a rota limpa e o
+# "/?aba=<tab>" antigo (links e favoritos) redireciona para ela.
+_TAB_TO_PAGE = {"transcriptions": "transcricoes", "public": "publicas",
+                "storage": "armazenamento", "compress": "comprimir",
                 "subs": "assinaturas", "social": "redes-sociais",
                 "advanced": "download", "media": "biblioteca"}
 # Quem não é admin e abre uma página admin-only é levado para cá (as APIs
 # continuam respondendo 403; o redirect só evita um beco sem saída na tela).
 _PAGE_FALLBACK = "/transcricoes"
 # Telas que mostram a busca do topo e o breadcrumb de pastas.
-_PAGES_WITH_SEARCH = {"spa", "transcricoes", "publicas"}
+_PAGES_WITH_SEARCH = {"transcricoes", "publicas"}
 
 # Ícones do menu lateral (mesmos SVGs de antes, agora escritos uma vez só).
 _NAV_ICONS = {
@@ -1417,12 +1418,9 @@ _NAV_ICONS = {
 def _nav_item(tab, label, card, admin_only=False):
     return {"tab": tab, "label": label, "card": card, "admin_only": admin_only,
             "icon": _NAV_ICONS[tab],
-            "page": _TAB_TO_PAGE.get(tab),
-            "href": (_PAGES[_TAB_TO_PAGE[tab]][0] if tab in _TAB_TO_PAGE
-                     else "/" if tab == "transcriptions" else f"/?aba={tab}")}
+            "page": _TAB_TO_PAGE[tab],
+            "href": _PAGES[_TAB_TO_PAGE[tab]][0]}
 
-# Itens ainda no SPA apontam para /?aba=<tab>; a medida que cada tela vira uma
-# página, o href passa a ser a rota limpa dela.
 _NAV = [
     {"label": "Meu acervo", "empty_for_public": False, "items": [
         _nav_item("transcriptions", "Transcrições", "card-transcriptions"),
@@ -1457,15 +1455,14 @@ def _asset(rel: str) -> str:
 
 _jinja.globals["asset"] = _asset
 
-def _render_page(page_id: str, role: str, active_tab: "str | None" = None) -> HTMLResponse:
+def _render_page(page_id: str, role: str) -> HTMLResponse:
     """Monta a página (layout + fragmento da tela). Síncrona e sem Request, para
     poder ser chamada direto nos testes."""
     _rota, titulo, _admin_only, _script = _PAGES[page_id]
-    if active_tab is None:   # só o SPA tem aba ativa; página real marca aria-current
-        active_tab = "transcriptions" if page_id == "spa" else ""
-    html = _jinja.get_template(f"pages/{page_id}.html").render(
+    template = "transcricoes" if page_id == "publicas" else page_id
+    html = _jinja.get_template(f"pages/{template}.html").render(
         page=page_id, title=titulo, role="admin" if role == auth.ROLE_ADMIN else "public",
-        nav=_NAV, active_tab=active_tab, show_search=page_id in _PAGES_WITH_SEARCH)
+        nav=_NAV, show_search=page_id in _PAGES_WITH_SEARCH)
     # O próprio HTML ficava cacheável: o navegador servia uma cópia antiga da
     # página com o JS novo. Como a página é a fonte dos IDs que o JS procura, um
     # elemento adicionado depois (um modal, um painel) simplesmente não existia
@@ -1678,19 +1675,25 @@ async def api_set_visibility(request: Request,
 # Serve CSS / JS / fonts locally so the UI works offline and avoids CDN dependency.
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-@app.get("/", response_class=HTMLResponse)
-async def serve_html(request: Request):
-    # Link antigo /?aba=<tab> de uma tela que virou página própria.
-    destino = _TAB_TO_PAGE.get(request.query_params.get("aba", ""))
-    if destino:
-        return RedirectResponse(_PAGES[destino][0], status_code=303)
-    return _render_page("spa", _role_of(request))
+def _home_redirect_for(query_params, role) -> str:
+    """Destino do GET / (compatibilidade com links e favoritos do SPA antigo):
+    ?aba=<tab> vai para a rota que substituiu a aba; ?vis=public (admin) vai para
+    /publicas; o resto vai para /transcricoes. Os demais parâmetros (filtros)
+    acompanham o redirect."""
+    params = [(k, v) for k, v in query_params.multi_items()]
+    aba = dict(params).get("aba", "")
+    vis = dict(params).get("vis", "")
+    pid = _TAB_TO_PAGE.get(aba)
+    if pid is None:
+        pid = "publicas" if (vis == "public" and role == auth.ROLE_ADMIN) else "transcricoes"
+    resto = [(k, v) for k, v in params if k not in ("aba", "vis")]
+    qs = urlencode(resto)
+    return _PAGES[pid][0] + ("?" + qs if qs else "")
 
-# Provisório (até a E10): /transcricoes ainda é o SPA. Os redirects da equipe e os
-# goToPage('transcricoes') das páginas já extraídas precisam de um destino real.
-@app.get("/transcricoes", response_class=HTMLResponse)
-async def serve_transcricoes(request: Request):
-    return _render_page("spa", _role_of(request))
+@app.get("/")
+async def serve_home(request: Request):
+    return RedirectResponse(_home_redirect_for(request.query_params, _role_of(request)),
+                            status_code=303)
 
 def _registrar_pagina(pid: str, rota: str):
     async def _pagina(request: Request):
@@ -1698,11 +1701,10 @@ def _registrar_pagina(pid: str, rota: str):
     _pagina.__name__ = f"pagina_{pid.replace('-', '_')}"
     app.get(rota, response_class=HTMLResponse)(_pagina)
 
-# Uma rota limpa por página extraída do SPA (o redirect da equipe nas páginas
+# Uma rota limpa por página (o redirect da equipe nas páginas
 # admin-only é feito pelo middleware, via _page_redirect_for).
 for _pid, (_rota, _t, _a, _s) in _PAGES.items():
-    if _pid != "spa":
-        _registrar_pagina(_pid, _rota)
+    _registrar_pagina(_pid, _rota)
 
 # -- History & stats
 @app.get("/api/history")

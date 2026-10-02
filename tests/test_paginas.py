@@ -19,7 +19,7 @@ from _jsscan import toplevel_decls
 
 _IGNORAR = {"if", "event", "this", "document", "window", "return", "function",
             "new", "typeof", "void", "confirm", "alert",
-            "foo"}  # foo: exemplo dentro de comentário do app.js
+            "foo"}  # foo: exemplo dentro de comentário do JS
 
 _RE_HANDLER = re.compile(r"""\bon[a-z]+\s*=\s*["']\s*([A-Za-z_$][\w$]*)\s*\(""")
 _RE_SCRIPT = re.compile(r"""<script[^>]+src="/static/([^"?]+)""")
@@ -30,12 +30,12 @@ def _paginas():
     if os.path.isdir(os.path.join(ROOT, "templates", "pages")):
         ids = sorted(os.path.splitext(os.path.basename(p))[0]
                      for p in glob.glob(os.path.join(ROOT, "templates", "pages", "*.html")))
-        # páginas ainda não registradas em _PAGES não renderizam
         import _front
         app = _front.carregar_app("wa_paginas")
-        ids = [i for i in ids if i in getattr(app, "_PAGES", {}) or i == "spa"]
+        # publicas não tem template próprio: reusa o de transcricoes
+        ids = sorted(set(ids) | set(app._PAGES))
     else:
-        ids = ["spa"]
+        ids = []
     saida = []
     for pid in ids:
         html = render(pid)
@@ -51,15 +51,14 @@ def _ler(rel):
 
 def _declaracoes(js):
     """Nomes declarados no nível de topo (por profundidade de chaves, não por
-    indentação: o app.js tem trechos de topo indentados)."""
+    indentação: o JS tem trechos de topo indentados)."""
     return set(toplevel_decls(js))
 
 
 def _todos_js():
     achados = []
-    for base in ("static/app.js", "static/js/common.js"):
-        if _existe(base):
-            achados.append(base)
+    if _existe("static/js/common.js"):
+        achados.append("static/js/common.js")
     achados += sorted(os.path.relpath(p, ROOT) for p in
                       glob.glob(os.path.join(ROOT, "static", "js", "pages", "*.js")))
     return achados
@@ -133,15 +132,19 @@ def test_page_redirect_so_para_equipe_em_pagina_admin():
 
 def test_equipe_nao_recebe_marcador_de_admin_no_body():
     app = _app()
-    html = app._render_page("spa", app.auth.ROLE_PUBLIC).body.decode("utf-8")
-    assert 'data-role="public"' in html and 'data-page="spa"' in html
+    html = app._render_page("transcricoes", app.auth.ROLE_PUBLIC).body.decode("utf-8")
+    assert 'data-role="public"' in html and 'data-page="transcricoes"' in html
 
 
-# ── páginas extraídas do SPA (uma por etapa) ─────────────────────────────────
+# ── páginas ──────────────────────────────────────────────────────────────────
 # id: (rota, id do card, arquivo js, modais próprios, aba antiga do SPA)
 # _ABERTAS: páginas que a equipe também acessa (as outras são admin-only).
-_ABERTAS = {"download", "biblioteca"}
+_ABERTAS = {"transcricoes", "download", "biblioteca"}
 _EXTRAIDAS = {
+    "transcricoes": ("/transcricoes", "card-transcriptions", "js/pages/transcricoes.js",
+                     ["viewer-overlay"], "transcriptions"),
+    "publicas": ("/publicas", "card-transcriptions", "js/pages/transcricoes.js",
+                 ["viewer-overlay"], "public"),
     "armazenamento": ("/armazenamento", "card-storage", "js/pages/armazenamento.js",
                       ["storage-preview-overlay"], "storage"),
     "comprimir": ("/comprimir", "card-compress", "js/pages/comprimir.js", [], "compress"),
@@ -154,7 +157,7 @@ _IDS_EXTRAIDAS = sorted(_EXTRAIDAS)
 
 
 @pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
-def test_pagina_extraida_renderiza_com_card_e_scripts(pid):
+def test_pagina_renderiza_com_card_e_scripts(pid):
     rota, card, js, modais, aba = _EXTRAIDAS[pid]
     app = _app()
     assert app._PAGES[pid][0] == rota and app._PAGES[pid][2] is (pid not in _ABERTAS)
@@ -171,22 +174,20 @@ def test_pagina_extraida_renderiza_com_card_e_scripts(pid):
 
 
 @pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
-def test_pagina_extraida_menu_marca_aria_current(pid):
+def test_pagina_menu_marca_aria_current(pid):
     rota, _c, _j, _m, aba = _EXTRAIDAS[pid]
     app = _app()
     html = app._render_page(pid, app.auth.ROLE_ADMIN).body.decode("utf-8")
     tag = re.search(r'<a [^>]*id="main-tab-%s"[^>]*>' % aba, html).group(0)
     assert f'href="{rota}"' in tag and 'aria-current="page"' in tag
     assert "onclick" not in tag and 'role="tab"' not in tag
-    # no SPA o mesmo item é link real, sem aria-current
-    spa = app._render_page("spa", app.auth.ROLE_ADMIN).body.decode("utf-8")
-    tag_spa = re.search(r'<a [^>]*id="main-tab-%s"[^>]*>' % aba, spa).group(0)
-    assert f'href="{rota}"' in tag_spa and "aria-current" not in tag_spa
-    assert "onclick" not in tag_spa
+    # só esse item é a página atual
+    assert html.count('aria-current="page"') == 1
+    assert 'role="tablist"' not in html.split("</nav>")[0]
 
 
 @pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
-def test_pagina_extraida_equipe_vai_para_transcricoes(pid):
+def test_pagina_equipe_vai_para_transcricoes(pid):
     """Admin-only: a equipe cai em /transcricoes. Abertas: a equipe entra."""
     rota = _EXTRAIDAS[pid][0]
     app = _app()
@@ -195,36 +196,73 @@ def test_pagina_extraida_equipe_vai_para_transcricoes(pid):
     assert app._page_redirect_for(rota, app.auth.ROLE_ADMIN) is None
 
 
-@pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
-def test_card_extraido_saiu_do_spa(pid):
-    _r, card, _j, modais, aba = _EXTRAIDAS[pid]
+def test_publicas_e_transcricoes_compartilham_template_e_script():
     app = _app()
-    spa = app._render_page("spa", app.auth.ROLE_ADMIN).body.decode("utf-8")
-    assert f'id="{card}"' not in spa
-    for m in modais:
-        assert f'id="{m}"' not in spa
-    js = _ler("static/app.js")
-    assert f"'{aba}'" not in js.split("function switchMainTab")[1].split("\n}\n")[0]
+    assert app._PAGES["publicas"][3] == app._PAGES["transcricoes"][3] == "transcricoes"
+    a = app._render_page("transcricoes", app.auth.ROLE_ADMIN).body.decode("utf-8")
+    b = app._render_page("publicas", app.auth.ROLE_ADMIN).body.decode("utf-8")
+    assert 'data-page="publicas"' in b and "Transcrições Públicas" in b
+    assert 'id="viewer-overlay"' in a and 'id="viewer-overlay"' in b
+
+
+# ── "/" vira redirect de compatibilidade ─────────────────────────────────────
+def _home(app, qs, papel):
+    import asyncio
+    import types
+    from starlette.datastructures import QueryParams
+    req = types.SimpleNamespace(query_params=QueryParams(qs),
+                                state=types.SimpleNamespace(role=papel))
+    resp = asyncio.run(app.serve_home(req))
+    assert resp.status_code == 303
+    return resp.headers["location"]
 
 
 @pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
 def test_link_antigo_com_aba_redireciona_para_a_pagina(pid):
-    import asyncio
     rota, _c, _j, _m, aba = _EXTRAIDAS[pid]
     app = _app()
-
-    class _Req:
-        query_params = {"aba": aba}
-    resp = asyncio.run(app.serve_html(_Req()))
-    assert resp.status_code == 303 and resp.headers["location"] == rota
+    assert _home(app, f"aba={aba}", app.auth.ROLE_ADMIN) == rota
 
 
-def test_transcricoes_provisoriamente_serve_o_spa():
-    """Até a E10, /transcricoes é o destino dos redirects e do goToPage."""
-    import asyncio
-    import types
+def test_raiz_sem_parametros_vai_para_transcricoes():
     app = _app()
-    req = types.SimpleNamespace(state=types.SimpleNamespace(role=app.auth.ROLE_ADMIN))
-    resp = asyncio.run(app.serve_transcricoes(req))
-    assert resp.status_code == 200
-    assert 'data-page="spa"' in resp.body.decode("utf-8")
+    assert _home(app, "", app.auth.ROLE_ADMIN) == "/transcricoes"
+    assert _home(app, "", app.auth.ROLE_PUBLIC) == "/transcricoes"
+
+
+def test_raiz_preserva_os_filtros():
+    app = _app()
+    assert (_home(app, "status=done&pasta=X", app.auth.ROLE_ADMIN)
+            == "/transcricoes?status=done&pasta=X")
+    assert (_home(app, "q=ola&orig=missing&ord=name&dir=asc", app.auth.ROLE_PUBLIC)
+            == "/transcricoes?q=ola&orig=missing&ord=name&dir=asc")
+
+
+def test_raiz_vis_public_do_admin_vai_para_publicas():
+    app = _app()
+    assert _home(app, "vis=public", app.auth.ROLE_ADMIN) == "/publicas"
+    assert (_home(app, "vis=public&status=done", app.auth.ROLE_ADMIN)
+            == "/publicas?status=done")
+    # equipe não tem /publicas: vai para /transcricoes sem o vis
+    assert _home(app, "vis=public&q=a", app.auth.ROLE_PUBLIC) == "/transcricoes?q=a"
+
+
+def test_raiz_aba_some_da_query_e_vence_o_vis():
+    app = _app()
+    assert (_home(app, "aba=media&q=x", app.auth.ROLE_ADMIN) == "/biblioteca?q=x")
+    assert _home(app, "aba=inexistente&status=done", app.auth.ROLE_ADMIN) == "/transcricoes?status=done"
+
+
+def test_page_redirect_for_publicas_equipe():
+    app = _app()
+    assert app._page_redirect_for("/publicas", app.auth.ROLE_PUBLIC) == "/transcricoes"
+    assert app._page_redirect_for("/publicas", app.auth.ROLE_ADMIN) is None
+
+
+def test_js_sem_resquicios_do_spa():
+    from _front import ler_js
+    js = ler_js()
+    for morto in ("switchMainTab", "_MAIN_TAB_", "_ADMIN_ONLY_TABS", "_navAba",
+                  "_syncAbaToUrl", "get('aba')"):
+        assert morto not in js, morto
+    assert "visibility:" not in js.split("const _VIEW_URL_MAP")[1].split("};")[0]

@@ -1,8 +1,7 @@
 """Leitura do front para os testes que conferem texto de HTML/JS.
 
-O front está sendo dividido em páginas (common.js + pages/*.js, templates
-Jinja). Estes helpers escondem onde o código mora: enquanto a divisão não
-terminou, caem no index.html e no app.js.
+O front é dividido em páginas (common.js + pages/*.js, templates Jinja).
+Estes helpers escondem onde o código mora.
 """
 import glob
 import importlib.util
@@ -23,16 +22,13 @@ def _existe(rel):
 
 
 def arquivos_js():
-    """Caminhos relativos de todo o JS do app (common, páginas e, enquanto
-    existir, o app.js)."""
+    """Caminhos relativos de todo o JS do app (common e páginas)."""
     lista = []
     if _existe("static/js/common.js"):
         lista.append("static/js/common.js")
     pasta = os.path.join(ROOT, "static", "js", "pages")
     for p in sorted(glob.glob(os.path.join(pasta, "*.js"))):
         lista.append(os.path.relpath(p, ROOT))
-    if _existe("static/app.js"):
-        lista.append("static/app.js")
     return lista
 
 
@@ -48,8 +44,6 @@ def arquivos_html():
     pasta = os.path.join(ROOT, "templates", "pages")
     for p in sorted(glob.glob(os.path.join(pasta, "*.html"))):
         lista.append(os.path.relpath(p, ROOT))
-    if not lista and _existe("index.html"):
-        lista.append("index.html")
     return lista
 
 
@@ -68,24 +62,12 @@ def carregar_app(nome="wa_front"):
 
 
 def render(page_id="transcricoes", role="admin"):
-    """HTML final de uma página. Sem o renderizador de templates, devolve o
-    index.html."""
-    if _existe("templates/layout.html"):
-        app = carregar_app("wa_front_render")
-        if hasattr(app, "_render_page"):
-            # página ainda não extraída do SPA: o conteúdo dela mora em "spa"
-            if page_id not in getattr(app, "_PAGES", {}):
-                page_id = "spa"
-            return app._render_page(page_id, role).body.decode("utf-8")
-    return _ler("index.html")
+    """HTML final de uma página."""
+    app = carregar_app("wa_front_render")
+    return app._render_page(page_id, role).body.decode("utf-8")
 
 
 def resposta_pagina(page_id="transcricoes", role="admin"):
     """Resposta HTTP de uma página (para conferir headers)."""
     app = carregar_app("wa_front_resp")
-    if hasattr(app, "_render_page"):
-        if page_id not in getattr(app, "_PAGES", {}):
-            page_id = "spa"
-        return app._render_page(page_id, role)
-    import asyncio
-    return asyncio.run(app.serve_html())
+    return app._render_page(page_id, role)

@@ -2,8 +2,7 @@
 //  common.js — código compartilhado por todas as telas do Whisper Transcritor.
 //  Script clássico (sem módulo): as funções e variáveis de topo são globais e
 //  usadas por handlers inline (onclick="...") e pelos scripts de cada página.
-//  Não declare aqui um nome que também exista em static/app.js ou em
-//  static/js/pages/*.js: duas declarações de topo com o mesmo nome derrubam a
+//  Não declare aqui um nome que também exista em static/js/pages/*.js: duas declarações de topo com o mesmo nome derrubam a
 //  página inteira (tests/test_paginas.py confere).
 // ═══════════════════════════════════════════════════════════════
 let files    = [];     // [{id, file, name, date, dur, status, mode}]
@@ -1975,9 +1974,8 @@ function switchTab(tab) {
 }
 
 // Roving-tabindex keyboard handler for tablists (ArrowLeft/Right/Home/End).
-// Group = 'main' for the page tabs, 'modal' for the upload modal tabs.
+// Group = 'modal' for the upload modal tabs.
 const _TABLIST_GROUPS = {
-  main:  ['main-tab-transcriptions', 'main-tab-public'],
   modal: ['tab-file', 'tab-url', 'tab-batch'],
   'adv-type':    ['adv-type-auto', 'adv-type-video', 'adv-type-audio', 'adv-type-image'],
   'adv-urlmode': ['adv-urlmode-single', 'adv-urlmode-batch'],
