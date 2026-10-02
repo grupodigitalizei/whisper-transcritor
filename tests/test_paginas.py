@@ -143,6 +143,7 @@ _EXTRAIDAS = {
     "armazenamento": ("/armazenamento", "card-storage", "js/pages/armazenamento.js",
                       ["storage-preview-overlay"], "storage"),
     "comprimir": ("/comprimir", "card-compress", "js/pages/comprimir.js", [], "compress"),
+    "assinaturas": ("/assinaturas", "card-subs", "js/pages/assinaturas.js", [], "subs"),
 }
 _IDS_EXTRAIDAS = sorted(_EXTRAIDAS)
 
