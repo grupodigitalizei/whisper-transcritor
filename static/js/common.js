@@ -61,13 +61,69 @@ async function doLogout() {
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  INIT
+//  INIT — identidade da página, navegação entre páginas e boot comum
 // ═══════════════════════════════════════════════════════════════
-async function init() {
+// Cada página renderizada pelo servidor traz <body data-page="...">. Enquanto o
+// SPA existir, a página única não tem esse atributo e vale 'spa'.
+const PAGE_ID = document.body.dataset.page || 'spa';
+const PAGE_URLS = {
+  'transcricoes':  '/transcricoes',
+  'publicas':      '/publicas',
+  'biblioteca':    '/biblioteca',
+  'download':      '/download',
+  'assinaturas':   '/assinaturas',
+  'redes-sociais': '/redes-sociais',
+  'armazenamento': '/armazenamento',
+  'comprimir':     '/comprimir',
+  'enviar':        '/enviar',
+};
+// Cada página define window.PAGE_INIT = async () => {...} no seu próprio .js;
+// o bootCommon chama depois de sessão, histórico, pastas e polls.
+window.PAGE_INIT = null;
+
+// Navega para outra página. params vira query string (valores vazios saem).
+function goToPage(id, params) {
+  const base = PAGE_URLS[id];
+  if (!base) return;
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params || {})) {
+    if (v !== undefined && v !== null && v !== '') qs.set(k, v);
+  }
+  const q = qs.toString();
+  window.location.href = base + (q ? '?' + q : '');
+}
+
+// Toast que sobrevive a uma navegação: grava e a próxima página mostra no boot.
+function flashToast(msg, type = '') {
+  try { sessionStorage.setItem('wt:flash', JSON.stringify({ msg, type })); } catch { /* sem storage: some */ }
+}
+function _showFlashToast() {
+  let raw = null;
+  try { raw = sessionStorage.getItem('wt:flash'); sessionStorage.removeItem('wt:flash'); } catch { return; }
+  if (!raw) return;
+  try {
+    const { msg, type } = JSON.parse(raw);
+    if (msg) showToast(msg, type || '');
+  } catch { /* ignora lixo */ }
+}
+
+// Envios em andamento (upload de arquivo, lote, compressão): navegar no meio
+// aborta o POST. O beforeunload pede confirmação enquanto o contador > 0.
+let _uploadsEmAndamento = 0;
+function _uploadStart() { _uploadsEmAndamento++; }
+function _uploadEnd()   { _uploadsEmAndamento = Math.max(0, _uploadsEmAndamento - 1); }
+window.addEventListener('beforeunload', (e) => {
+  if (_uploadsEmAndamento > 0) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+async function bootCommon() {
   await loadSession();   // define o papel ANTES do primeiro render
   // Lê busca/filtros/ordenação da URL antes de qualquer render, senão a tela
   // pisca o estado padrão e só depois aplica o que o link pedia.
-  _hydrateViewFromUrl();
+  if (typeof _hydrateViewFromUrl === 'function') _hydrateViewFromUrl();
   await Promise.all([loadHistory(), loadStats(), loadFolders()]);
   await resumeActivePolling();
   startAutoSync();
@@ -88,7 +144,13 @@ async function init() {
       if (!document.hidden) checkYtdlpOutdated();
     });
   }
+  if (typeof PAGE_INIT === 'function') await PAGE_INIT();
+  enhanceSelects();
+  _showFlashToast();
 }
+// Os scripts têm defer: este listener é registrado antes do DOMContentLoaded e
+// roda depois que common.js e o script da página já foram executados.
+document.addEventListener('DOMContentLoaded', bootCommon);
 
 async function resumeActivePolling() {
   try {
@@ -97,11 +159,19 @@ async function resumeActivePolling() {
     const tasks = await res.json(); // { task_id: {status, filename, ...} }
 
     // 2. Reset items stuck as queued/processing whose task is gone (server restart)
-    const resetRes = await fetch('/api/reset-stale', { method: 'POST' });
-    const resetData = await resetRes.json();
-    if (resetData.reset > 0) {
-      // Reload history to pick up newly "error" items
-      await loadHistory();
+    // Só uma vez por sessão do navegador (sessionStorage): com várias páginas,
+    // rodar a cada carregamento marcaria como erro uma entrada "queued" gravada
+    // um instante antes de o task_id existir.
+    let jaResetou = false;
+    try { jaResetou = !!sessionStorage.getItem('wt:reset-stale'); } catch { /* sem storage */ }
+    if (!jaResetou) {
+      try { sessionStorage.setItem('wt:reset-stale', '1'); } catch { /* sem storage */ }
+      const resetRes = await fetch('/api/reset-stale', { method: 'POST' });
+      const resetData = await resetRes.json();
+      if (resetData.reset > 0) {
+        // Reload history to pick up newly "error" items
+        await loadHistory();
+      }
     }
 
     // 3. Resume polling for any tasks that are still alive
@@ -175,13 +245,59 @@ async function loadHistory() {
     files = _historyToFiles(data);
     _syncFingerprint = _makeFingerprint(data);
     _listState = 'ready';
-    renderFiles();
+    if (typeof renderFiles === 'function') renderFiles();
+    _renderQueueStat();
   } catch (e) {
     console.error('loadHistory:', e);
     // Só derruba a tela para o estado de erro se ainda não havia dado nenhum.
     // Se já existe lista na tela, uma falha de sync não pode apagá-la.
     _listState = first ? 'error' : 'ready';
-    renderFiles();
+    if (typeof renderFiles === 'function') renderFiles();
+  }
+}
+
+// Totais da fila de transcrição (ETA somado). Usado pelo card "Na fila" do
+// topo (todas as telas) e pela caixa de resumo da tabela de Transcrições.
+function _queueTotals() {
+  // Decompõe pendentes em: já-em-transcrição (ETA real) + na-fila (estimativa).
+  // Soma "em série" ÷ concorrência permitida (default 1) — é assim que o lote
+  // realmente vai rolar, dado o _transcribe_sem do backend.
+  const pending     = files.filter(f => f.status === 'queued' || f.status === 'processing');
+  const inProgress  = pending.filter(f => f.status === 'processing');
+  const queued      = pending.filter(f => f.status === 'queued');
+  const count       = pending.length;
+
+  const now = Date.now() / 1000;
+  let inProgressSecs = 0;
+  for (const f of inProgress) {
+    const est = estimateRemainingSecs(f, now);
+    if (est != null) inProgressSecs += est;
+  }
+  let queuedSecs = 0;
+  let queuedUnknown = 0;
+  for (const f of queued) {
+    const est = estimateRemainingSecs(f, now);
+    if (est == null) queuedUnknown++;
+    else queuedSecs += est;
+  }
+  // Concorrência de transcrição (1 por padrão, configurável). Itens em paralelo
+  // levam menos wall-clock total — total ≈ tempo_em_curso + soma_fila / N.
+  const concurrency = Math.max(1, _settingsCache?.transcribe_concurrent || 1);
+  const queueWallClock = queuedSecs / concurrency;
+  const totalSecs = inProgressSecs + queueWallClock;
+  return { inProgress, queued, count, queuedUnknown, totalSecs };
+}
+
+// Stat card "Na fila" no topo.
+function _renderQueueStat() {
+  const { count, totalSecs } = _queueTotals();
+  const statVal = document.getElementById('stat-queue');
+  const statSub = document.getElementById('stat-queue-sub');
+  if (statVal && statSub) {
+    statVal.textContent = count;
+    if (count === 0) statSub.textContent = 'nenhuma transcrição pendente';
+    else if (totalSecs > 0) statSub.textContent = `~${fmtSecs(totalSecs)} restantes`;
+    else statSub.textContent = 'aguardando ou processando';
   }
 }
 
@@ -199,7 +315,8 @@ function startAutoSync() {
       if (document.hidden) return; // saves DOM work while tab is in background
       const hasActive = files.some(f => f.status === 'queued' || f.status === 'processing');
       if (hasActive) {
-        _renderQueueSummary();
+        if (typeof _renderQueueSummary === 'function') _renderQueueSummary();
+        else _renderQueueStat();
         // Only re-render rows that have an ETA visible (queued/processing)
         // — cheap because we're iterating a small subset.
         for (const f of files) {
@@ -223,7 +340,8 @@ async function _autoSyncTick() {
     if (fp === _syncFingerprint) return; // nothing changed
     _syncFingerprint = fp;
     files = _historyToFiles(data);
-    renderFiles();
+    if (typeof renderFiles === 'function') renderFiles();
+    _renderQueueStat();
     loadStats();
     loadFolders(); // counts may have changed
     // Restart polling for any active tasks discovered (e.g. uploaded from another tab)
@@ -748,6 +866,11 @@ function _renderFolderSubtreeHTML(node) {
 }
 
 function selectFolder(pathOrKey) {
+  // Fora da tela de Transcrições (sem a tabela), escolher uma pasta leva até ela.
+  if (!document.getElementById('files-tbody')) {
+    goToPage('transcricoes', { pasta: pathOrKey === 'all' ? '' : pathOrKey });
+    return;
+  }
   _view.folderFilter = pathOrKey;
   // Auto-expand ancestors when selecting a nested folder
   if (pathOrKey !== 'all' && pathOrKey !== '__root__' && pathOrKey) {
@@ -1048,7 +1171,9 @@ async function saveSettings() {
     _settingsCache = { download_concurrent: dl, transcribe_concurrent: tr, compress_concurrent: cp };
     showToast('Configurações salvas.', 'success');
     closeSettings();
-    _renderQueueSummary(); // ETA total agora reflete o novo paralelismo
+    // ETA total agora reflete o novo paralelismo
+    if (typeof _renderQueueSummary === 'function') _renderQueueSummary();
+    else _renderQueueStat();
   } catch {
     showToast('Erro de rede ao salvar.', 'error');
   } finally {
@@ -1275,10 +1400,10 @@ async function folderPickerConfirm() {
   closeFolderPicker();
   await loadFolders();
   if (_pickerFonte === 'media') {
-    await loadMedia();
+    if (typeof loadMedia === 'function') await loadMedia();
   } else {
-    renderFiles();
-    syncBulkBar();
+    if (typeof renderFiles === 'function') renderFiles();
+    if (typeof syncBulkBar === 'function') syncBulkBar();
   }
   if (ok && !failed) {
     showToast(
@@ -2292,6 +2417,7 @@ async function dispatchBatch(urls, model, language, taskType, filterFillers, fol
   const quality      = document.getElementById('batch-quality')?.value    || 'best';
   const verb         = downloadOnly ? 'downloads' : 'transcrições';
   showToast(`Enfileirando ${urls.length} ${verb}…`, '');
+  _uploadStart();
   try {
     const fd = new FormData();
     fd.append('urls',           urls.join('\n'));
@@ -2325,6 +2451,8 @@ async function dispatchBatch(urls, model, language, taskType, filterFillers, fol
     }
   } catch {
     showToast('Erro de rede ao enfileirar lote.', 'error');
+  } finally {
+    _uploadEnd();
   }
 }
 
@@ -2421,6 +2549,7 @@ async function sendFile(file, model, language, taskType, filterFillers, folder =
 
   showProgress(file.name);   // task_id known only after the POST returns
 
+  _uploadStart();
   try {
     const res = await fetch('/api/transcribe', { method: 'POST', body: fd });
     if (!res.ok) {
@@ -2442,6 +2571,8 @@ async function sendFile(file, model, language, taskType, filterFillers, folder =
   } catch {
     hideProgress();
     showToast(`Erro ao enviar "${file.name}".`, 'error');
+  } finally {
+    _uploadEnd();
   }
 }
 

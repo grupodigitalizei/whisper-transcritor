@@ -179,42 +179,10 @@ function _renderQueueSummary() {
   const box  = document.getElementById('queue-summary');
   const text = document.getElementById('queue-summary-text');
 
-  // Decompõe pendentes em: já-em-transcrição (ETA real) + na-fila (estimativa).
-  // Soma "em série" ÷ concorrência permitida (default 1) — é assim que o lote
-  // realmente vai rolar, dado o _transcribe_sem do backend.
-  const pending     = files.filter(f => f.status === 'queued' || f.status === 'processing');
-  const inProgress  = pending.filter(f => f.status === 'processing');
-  const queued      = pending.filter(f => f.status === 'queued');
-  const count       = pending.length;
+  const { inProgress, queued, count, queuedUnknown, totalSecs } = _queueTotals();
 
-  const now = Date.now() / 1000;
-  let inProgressSecs = 0;
-  for (const f of inProgress) {
-    const est = estimateRemainingSecs(f, now);
-    if (est != null) inProgressSecs += est;
-  }
-  let queuedSecs = 0;
-  let queuedUnknown = 0;
-  for (const f of queued) {
-    const est = estimateRemainingSecs(f, now);
-    if (est == null) queuedUnknown++;
-    else queuedSecs += est;
-  }
-  // Concorrência de transcrição (1 por padrão, configurável). Itens em paralelo
-  // levam menos wall-clock total — total ≈ tempo_em_curso + soma_fila / N.
-  const concurrency = Math.max(1, _settingsCache?.transcribe_concurrent || 1);
-  const queueWallClock = queuedSecs / concurrency;
-  const totalSecs = inProgressSecs + queueWallClock;
-
-  // Stat card no topo
-  const statVal = document.getElementById('stat-queue');
-  const statSub = document.getElementById('stat-queue-sub');
-  if (statVal && statSub) {
-    statVal.textContent = count;
-    if (count === 0) statSub.textContent = 'nenhuma transcrição pendente';
-    else if (totalSecs > 0) statSub.textContent = `~${fmtSecs(totalSecs)} restantes`;
-    else statSub.textContent = 'aguardando ou processando';
-  }
+  // Stat card "Na fila" no topo (comum a todas as telas)
+  _renderQueueStat();
 
   const eta  = document.getElementById('queue-summary-eta');
   const fill = document.getElementById('queue-summary-fill');
@@ -3685,6 +3653,7 @@ async function _enviarParaComprimir(files) {
   for (const file of validos) {
     const linhaId = 'up-' + Math.random().toString(36).slice(2, 10);
     _renderCompressRow(linhaId, { name: file.name, size: file.size, fase: 'enviando', pct: 0 });
+    _uploadStart();
     try {
       const fd = new FormData();
       fd.append('file', file);
@@ -3702,6 +3671,8 @@ async function _enviarParaComprimir(files) {
     } catch {
       _renderCompressRow(linhaId, { name: file.name, size: file.size,
                                     fase: 'erro', erro: 'erro de rede' });
+    } finally {
+      _uploadEnd();
     }
   }
 }
@@ -4329,8 +4300,6 @@ function moveOneMediaToFolder(id) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  BOOT — por último, depois de todas as declarações de topo (common.js já
-//  foi carregado antes deste arquivo).
+//  BOOT — feito por bootCommon() (common.js) em DOMContentLoaded, depois que
+//  este arquivo já declarou tudo. Nada a chamar aqui.
 // ═══════════════════════════════════════════════════════════════
-init();
-enhanceSelects();
