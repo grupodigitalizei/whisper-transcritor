@@ -17,7 +17,7 @@ mpmath==1.3.0
 networkx==3.6.1
 numba==0.65.0
 numpy==2.4.4
-openai-whisper==20250625
+openai-whisper @ git+https://github.com/openai/whisper.git@86098128c0b4f24f0e2aa2994de830614b474227  # main pós-20250625 (SDPA/beam search); voltar ao PyPI no próximo release
 pydantic==2.13.3
 pydantic_core==2.46.3
 python-multipart==0.0.32
@@ -26,7 +26,7 @@ requests==2.33.1
 starlette==1.6.0
 sympy==1.14.0
 tiktoken==0.12.0
-torch==2.11.0
+torch==2.14.1
 tqdm==4.67.3
 typing-inspection==0.4.2
 typing_extensions==4.15.0
