@@ -110,7 +110,8 @@
     <!-- Conteúdo -->
     <div class="app-content">
 
-    <!-- Stats Cards -->
+    <!-- Stats Cards: só em Transcrições e Públicas -->
+    {% if page in ("transcricoes", "publicas") %}
     <div class="stats-row" role="region" aria-label="Estatísticas de uso">
       <div class="stat-card">
         <div class="stat-icon stat-icon-blue" aria-hidden="true">
@@ -141,6 +142,7 @@
         </div>
       </div>
     </div>
+    {% endif %}
 
   <!-- Cleanup banner: mídias antigas (>7 dias) — fica oculto por padrão; mostrado por checkOldMediaCleanup() -->
   <div class="cleanup-banner" id="cleanup-banner" role="status" aria-live="polite" style="display:none">

@@ -281,3 +281,13 @@ def test_integracoes_tem_documentacao_e_nenhuma_chave_no_html():
     assert 'id="integ-secret-overlay"' in html
     fim_shell = html.rindex("</div><!-- /.app-shell -->")
     assert html.index('id="integ-secret-overlay"') > fim_shell
+
+
+# ── faixa de estatísticas do topo ────────────────────────────────────────────
+def test_faixa_de_estatisticas_so_em_transcricoes_e_publicas():
+    app = _app()
+    for pid in sorted(app._PAGES):
+        html = app._render_page(pid, app.auth.ROLE_ADMIN).body.decode("utf-8")
+        tem = 'id="stat-count"' in html
+        assert tem == (pid in ("transcricoes", "publicas")), pid
+        assert ('class="stats-row"' in html) == tem, pid

@@ -361,8 +361,10 @@ async function loadStats() {
   try {
     const res  = await fetch('/api/stats');
     const data = await res.json();
-    document.getElementById('stat-count').textContent = data.total ?? '0';
-    document.getElementById('stat-hours').textContent = data.duration || '0m';
+    const c = document.getElementById('stat-count');
+    const hr = document.getElementById('stat-hours');
+    if (c) c.textContent = data.total ?? '0';
+    if (hr) hr.textContent = data.duration || '0m';
   } catch { /* ignore */ }
 }
 
@@ -371,8 +373,10 @@ function _renderLocalStats() {
   const secs   = scoped.reduce((acc, f) => acc + (f.dur_secs || 0), 0);
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
-  document.getElementById('stat-count').textContent = scoped.length;
-  document.getElementById('stat-hours').textContent = h ? `${h}h ${m}m` : `${m}m`;
+  const c = document.getElementById('stat-count');
+  const hr = document.getElementById('stat-hours');
+  if (c) c.textContent = scoped.length;
+  if (hr) hr.textContent = h ? `${h}h ${m}m` : `${m}m`;
 }
 
 // ═══════════════════════════════════════════════════════════════
