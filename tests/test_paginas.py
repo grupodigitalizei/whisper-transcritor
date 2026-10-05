@@ -153,6 +153,7 @@ _EXTRAIDAS = {
     "redes-sociais": ("/redes-sociais", "card-social", "js/pages/redes-sociais.js", [], "social"),
     "download": ("/download", "card-advanced", "js/pages/download.js", [], "advanced"),
     "biblioteca": ("/biblioteca", "card-media", "js/pages/biblioteca.js", [], "media"),
+    "integracoes": ("/integracoes", "card-api", "js/pages/integracoes.js", ["integ-secret-overlay"], "api"),
 }
 _IDS_EXTRAIDAS = sorted(_EXTRAIDAS)
 
@@ -267,3 +268,16 @@ def test_js_sem_resquicios_do_spa():
                   "_syncAbaToUrl", "get('aba')"):
         assert morto not in js, morto
     assert "visibility:" not in js.split("const _VIEW_URL_MAP")[1].split("};")[0]
+
+
+def test_integracoes_tem_documentacao_e_nenhuma_chave_no_html():
+    """A documentação vem do partial e o HTML nunca traz uma chave real."""
+    app = _app()
+    html = app._render_page("integracoes", app.auth.ROLE_ADMIN).body.decode("utf-8")
+    assert 'id="integ-docs"' in html and "/api/v1/docs" in html
+    assert not re.search(r"wt_live_[0-9a-f]{8}_[A-Za-z0-9_-]{20,}", html)
+    assert "whsec_" not in html or "whsec_…" in html or "whsec_SEU" in html
+    assert 'id="main-tab-api"' in html and "API e Integrações" in html
+    assert 'id="integ-secret-overlay"' in html
+    fim_shell = html.rindex("</div><!-- /.app-shell -->")
+    assert html.index('id="integ-secret-overlay"') > fim_shell

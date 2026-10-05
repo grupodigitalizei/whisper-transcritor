@@ -1,0 +1,161 @@
+{% extends "layout.html" %}
+{% block content %}
+    <!-- API e Integrações: chaves, webhooks, uso e documentação da API v1 -->
+    <div class="card" id="card-api" role="region" aria-labelledby="page-title">
+      <div class="card-header">
+        <div class="card-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+          API e Integrações
+        </div>
+      </div>
+
+      <div class="subs-body integ-body">
+
+        <!-- ── 1. Endereço da API ── -->
+        <section class="subs-panel" aria-labelledby="integ-addr-title">
+          <h3 class="subs-panel-title" id="integ-addr-title">Endereço da API</h3>
+          <p class="subs-panel-hint">
+            Use este endereço nos seus programas, com uma chave no cabeçalho
+            <code>Authorization: Bearer</code>.
+          </p>
+          <div class="integ-copyline">
+            <code class="integ-inline" id="integ-base">…/api/v1</code>
+            <button type="button" class="btn btn-ghost" onclick="copyIntegBase()">Copiar</button>
+          </div>
+          <div class="integ-note integ-note-warn" id="integ-local-warn" hidden>
+            Você abriu a tela pelo endereço local (<span id="integ-local-host"></span>), que só
+            funciona neste Mac. Para usar de fora, rode <code>./publicar.sh status</code> no terminal,
+            pegue o endereço <code>https://….ts.net</code> e abra esta tela por ele.
+          </div>
+          <div class="integ-note">
+            Use sempre o endereço <code>.ts.net</code> direto. O endereço antigo da Hostgator
+            redireciona (302) e os programas perdem o cabeçalho <code>Authorization</code> no caminho.
+          </div>
+        </section>
+
+        <!-- ── 2. Chaves ── -->
+        <section class="subs-panel" aria-labelledby="integ-keys-title">
+          <h3 class="subs-panel-title" id="integ-keys-title">
+            Chaves de API <span class="subs-count" id="integ-keys-count"></span>
+          </h3>
+          <p class="subs-panel-hint">
+            Cada programa ganha a sua chave. Ela dá acesso total de administrador, então
+            guarde como uma senha. Revogar vale na hora.
+          </p>
+          <div class="pub-msg" id="integ-keys-msg" role="status" aria-live="polite"></div>
+          <div class="subs-form integ-form">
+            <div class="field">
+              <label class="field-label" for="integ-key-name">Nome da chave</label>
+              <input type="text" id="integ-key-name" class="input" maxlength="60"
+                     placeholder="ex.: n8n, site da igreja" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="integ-key-desc">Descrição <span class="field-optional">(opcional)</span></label>
+              <input type="text" id="integ-key-desc" class="input" maxlength="200"
+                     placeholder="para que serve esta chave" autocomplete="off" />
+            </div>
+            <button type="button" class="btn btn-primary subs-submit" id="integ-key-create" onclick="createIntegKey()">
+              Criar chave
+            </button>
+          </div>
+          <div id="integ-keys-list" class="integ-list"></div>
+        </section>
+
+        <!-- ── 3. Webhooks ── -->
+        <section class="subs-panel" aria-labelledby="integ-wh-title">
+          <h3 class="subs-panel-title" id="integ-wh-title">Webhooks</h3>
+          <p class="subs-panel-hint">
+            Quando uma transcrição criada pela API termina (ou falha), o sistema avisa o seu
+            programa neste endereço, com uma assinatura para você conferir que veio daqui.
+          </p>
+          <div class="integ-note integ-note-danger" id="integ-insecure-warn" hidden>
+            Modo de desenvolvimento ativo: webhooks para <code>http://127.0.0.1</code> estão liberados
+            (<code>WHISPER_WEBHOOK_ALLOW_INSECURE_LOCAL=1</code>). Não deixe isso ligado em produção.
+          </div>
+          <div class="pub-msg" id="integ-wh-msg" role="status" aria-live="polite"></div>
+          <div class="subs-form integ-form">
+            <div class="field">
+              <label class="field-label" for="integ-wh-url">URL padrão do webhook</label>
+              <input type="text" id="integ-wh-url" class="input" spellcheck="false" autocomplete="off"
+                     placeholder="https://seu-servidor.com/webhook" aria-describedby="integ-wh-url-hint" />
+              <small class="field-hint" id="integ-wh-url-hint">
+                Precisa ser https e um endereço público. Deixe vazio para não usar webhook por padrão.
+              </small>
+            </div>
+            <div class="field">
+              <label class="integ-check">
+                <input type="checkbox" id="integ-wh-text" />
+                <span>Incluir o texto da transcrição no aviso (até 256 KB)</span>
+              </label>
+            </div>
+            <div class="field">
+              <label class="field-label" for="integ-wh-base">Endereço público da API <span class="field-optional">(opcional)</span></label>
+              <input type="text" id="integ-wh-base" class="input" spellcheck="false" autocomplete="off"
+                     placeholder="https://seu-mac.tailnet.ts.net" aria-describedby="integ-wh-base-hint" />
+              <small class="field-hint" id="integ-wh-base-hint">
+                Usado nos links dos avisos. Sem isso, vale o endereço usado na hora de criar a transcrição.
+              </small>
+            </div>
+            <button type="button" class="btn btn-primary subs-submit" onclick="saveIntegWebhook()">Salvar webhook</button>
+          </div>
+
+          <div class="integ-secret-box">
+            <div>
+              <div class="field-label">Segredo da assinatura</div>
+              <div class="integ-secret-state" id="integ-secret-state">…</div>
+            </div>
+            <div class="integ-actions">
+              <button type="button" class="btn btn-ghost" id="integ-secret-btn" onclick="rotateIntegSecret()">Gerar segredo</button>
+              <button type="button" class="btn btn-ghost" id="integ-test-btn" onclick="testIntegWebhook()">Enviar teste</button>
+            </div>
+          </div>
+          <div class="pub-msg" id="integ-test-msg" role="status" aria-live="polite"></div>
+
+          <h4 class="integ-subtitle">Entregas recentes</h4>
+          <div id="integ-deliveries" class="integ-list"></div>
+        </section>
+
+        <!-- ── 4. Uso recente ── -->
+        <section class="subs-panel" aria-labelledby="integ-usage-title">
+          <h3 class="subs-panel-title" id="integ-usage-title">Uso recente</h3>
+          <p class="subs-panel-hint">As últimas 50 chamadas feitas com chave. Não guardamos cabeçalhos, endereço com parâmetros nem conteúdo.</p>
+          <div id="integ-usage" class="integ-list"></div>
+        </section>
+
+        <!-- ── 5. Documentação ── -->
+        <section class="subs-panel integ-docs" aria-labelledby="integ-docs-title" id="integ-docs">
+          <h3 class="subs-panel-title" id="integ-docs-title">Documentação</h3>
+{% include "partials/integracoes_docs.html" %}
+        </section>
+      </div>
+    </div><!-- /#card-api -->
+{% endblock %}
+
+{% block modals %}
+<!-- Mostrar uma vez: chave de API / segredo do webhook -->
+    <div class="overlay" id="integ-secret-overlay" role="dialog" aria-modal="true"
+         aria-labelledby="integ-secret-title" onclick="if (event.target === this) tryCloseIntegSecret()">
+      <div class="modal" style="max-width:520px">
+        <div class="modal-head">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <h2 class="modal-title" id="integ-secret-title">Guarde esta chave</h2>
+        </div>
+        <div class="modal-body">
+          <p class="dialog-message" id="integ-secret-text" style="display:block"></p>
+          <code class="integ-secret-value" id="integ-secret-value" tabindex="0"></code>
+          <button type="button" class="btn btn-ghost" onclick="copyIntegSecret()">Copiar</button>
+          <label class="integ-check integ-check-ack">
+            <input type="checkbox" id="integ-secret-ack" onchange="onIntegSecretAck()" />
+            <span>Guardei em um lugar seguro</span>
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-primary-lg" id="integ-secret-close" onclick="closeIntegSecret()" disabled style="width:100%">Fechar</button>
+        </div>
+      </div>
+    </div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('js/pages/integracoes.js') }}" defer></script>
+{% endblock %}

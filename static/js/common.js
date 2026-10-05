@@ -75,6 +75,7 @@ const PAGE_URLS = {
   'armazenamento': '/armazenamento',
   'comprimir':     '/comprimir',
   'enviar':        '/enviar',
+  'integracoes':   '/integracoes',
 };
 // Cada página define window.PAGE_INIT = async () => {...} no seu próprio .js;
 // o bootCommon chama depois de sessão, histórico, pastas e polls.
