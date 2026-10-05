@@ -40,6 +40,7 @@ SOCIAL_DATA_DIR = os.path.join(SOCIAL_DIR, "data")
 SOCIAL_CACHE_DIR = os.path.join(SOCIAL_DIR, "cache", "thumbs")
 SOCIAL_EXPORT_DIR = os.path.join(SOCIAL_DIR, "exports")
 SOCIAL_MEDIA_DIR = os.path.join(SOCIAL_DIR, "media")
+CAROUSELS_DIR = os.path.join(DATA_DIR, "carousels")
 
 # Injetado pelo app: devolve o task_id se o arquivo estiver em uso agora.
 _em_uso = lambda filename: None  # noqa: E731
@@ -110,6 +111,13 @@ CATEGORIAS = {
         "titulo": "Mídia de redes sociais",
         "descricao": "Vídeos e imagens baixados pela aba Redes Sociais.",
         "pasta": SOCIAL_MEDIA_DIR,
+        "regeneravel": False,
+    },
+    "carousels": {
+        "titulo": "Carrosséis",
+        "descricao": "Os carrosséis criados na aba Carrosséis (slides, imagens e "
+                     "vídeo/áudio de origem). Apagar aqui remove o carrossel inteiro.",
+        "pasta": CAROUSELS_DIR,
         "regeneravel": False,
     },
     "social_exports": {
@@ -391,7 +399,7 @@ def sobras() -> list:
     """
     esperados = {"history.json", "media.json", "folders.json", "settings.json",
                  "auth.json", "sessions.json", "subscriptions.json",
-                 "public_folders.json", "uploads", "results", "social"}
+                 "public_folders.json", "uploads", "results", "social", "carousels"}
     out = []
     for nome in _listar(DATA_DIR):
         if nome in esperados or nome.startswith("."):

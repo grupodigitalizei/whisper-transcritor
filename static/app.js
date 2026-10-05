@@ -63,6 +63,7 @@ async function doLogout() {
 // ═══════════════════════════════════════════════════════════════
 async function init() {
   await loadSession();   // define o papel ANTES do primeiro render
+  _bootCarouselShare();  // ?carrossel=<token>: qualquer papel logado abre a vista somente leitura
   // Lê busca/filtros/ordenação da URL antes de qualquer render, senão a tela
   // pisca o estado padrão e só depois aplica o que o link pedia.
   _hydrateViewFromUrl();
@@ -86,6 +87,17 @@ async function init() {
       if (!document.hidden) checkYtdlpOutdated();
     });
   }
+}
+
+// Link de carrossel compartilhado (?carrossel=<token>). Os scripts carousel*.js
+// vêm depois do app.js (defer, em ordem), então se ainda não carregaram esperamos o load.
+function _bootCarouselShare() {
+  let token = '';
+  try { token = new URLSearchParams(location.search).get('carrossel') || ''; } catch { /* sem busca */ }
+  if (!/^[A-Za-z0-9_-]{6,128}$/.test(token)) return;
+  const abrir = () => { if (typeof openCarouselShare === 'function') openCarouselShare(token); };
+  if (typeof openCarouselShare === 'function') abrir();
+  else window.addEventListener('load', abrir, { once: true });
 }
 
 async function resumeActivePolling() {
@@ -1023,6 +1035,7 @@ async function openSettings() {
     }
   } catch { /* defaults already selected in DOM */ }
   if (_me.is_admin) _refreshPublicPanel();
+  if (_me.is_admin && typeof carouselSettingsStatus === 'function') carouselSettingsStatus();
   document.getElementById('settings-overlay').classList.add('open');
   document.body.style.overflow = 'hidden';
   attachFocusTrap('settings-overlay');
@@ -3056,10 +3069,13 @@ function switchTab(tab) {
 // Group = 'main' for the page tabs, 'modal' for the upload modal tabs.
 const _TABLIST_GROUPS = {
   main:  ['main-tab-transcriptions', 'main-tab-public', 'main-tab-media',
-          'main-tab-social', 'main-tab-compress', 'main-tab-storage', 'main-tab-subs', 'main-tab-advanced'],
+          'main-tab-social', 'main-tab-carousel', 'main-tab-compress', 'main-tab-storage', 'main-tab-subs', 'main-tab-advanced'],
   modal: ['tab-file', 'tab-url', 'tab-batch'],
   'adv-type':    ['adv-type-auto', 'adv-type-video', 'adv-type-audio', 'adv-type-image'],
   'adv-urlmode': ['adv-urlmode-single', 'adv-urlmode-batch'],
+  // Abas do painel do editor de carrosséis (Conteúdo / Design / IA / Legenda).
+  // Os ids são criados por static/carousel-editor-panels.js.
+  'car-panel': ['car-ptab-conteudo', 'car-ptab-design', 'car-ptab-ia', 'car-ptab-legenda'],
 };
 function onTablistKey(e, group) {
   // Abas escondidas (ex.: "Transcrições Públicas" para um funcionário) saem da
@@ -3087,6 +3103,7 @@ const _MAIN_TAB_TITLES = {
   public:         'Transcrições Públicas',
   media:          'Biblioteca de Mídia',
   social:         'Redes Sociais',
+  carousel:       'Carrosséis',
   compress:       'Comprimir Vídeo',
   storage:        'Armazenamento',
   subs:           'Assinaturas',
@@ -3101,6 +3118,7 @@ const _MAIN_TAB_CARDS = {
   public:         'card-transcriptions',
   media:          'card-media',
   social:         'card-social',
+  carousel:       'card-carousel',
   compress:       'card-compress',
   storage:        'card-storage',
   subs:           'card-subs',
@@ -3109,12 +3127,12 @@ const _MAIN_TAB_CARDS = {
 
 // Abas restritas ao admin. A equipe não tem o botão, mas quem chama
 // switchMainTab por outro caminho cai aqui e volta para a aba inicial.
-const _ADMIN_ONLY_TABS = new Set(['public', 'social', 'subs', 'compress', 'storage']);
+const _ADMIN_ONLY_TABS = new Set(['public', 'social', 'carousel', 'subs', 'compress', 'storage']);
 
 function switchMainTab(tab) {
   if (_ADMIN_ONLY_TABS.has(tab) && !_me.is_admin) tab = 'transcriptions';
   const activeCard = _MAIN_TAB_CARDS[tab] || 'card-transcriptions';
-  ['transcriptions', 'public', 'media', 'social', 'compress', 'storage', 'subs', 'advanced'].forEach(t => {
+  ['transcriptions', 'public', 'media', 'social', 'carousel', 'compress', 'storage', 'subs', 'advanced'].forEach(t => {
     const pressed = t === tab;
     const btn = document.getElementById('main-tab-' + t);
     if (btn) {
@@ -3165,6 +3183,8 @@ function switchMainTab(tab) {
   // disparar chamadas que o servidor recusaria com 403.
   if (tab === 'subs' && _me.is_admin && typeof loadSubscriptions === 'function') loadSubscriptions();
   if (tab === 'storage' && _me.is_admin && typeof loadStorage === 'function') loadStorage();
+  // Carrosséis: só admin (as rotas /api/carousel* devolvem 403 para a equipe).
+  if (tab === 'carousel' && _me.is_admin && typeof initCarouselTab === 'function') initCarouselTab();
 }
 
 function formatBytes(bytes, decimals = 1) {

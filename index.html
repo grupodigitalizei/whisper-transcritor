@@ -16,6 +16,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/carousel.css" />
 </head>
 <body>
 
@@ -58,6 +59,11 @@
       <button type="button" id="main-tab-social" class="app-nav-item admin-only" role="tab" aria-selected="false" aria-controls="card-social" tabindex="-1" onclick="switchMainTab('social')" onkeydown="onTablistKey(event, 'main')">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1"/></svg>
         Redes Sociais
+      </button>
+      <div class="nav-group-label group-empty-for-public" aria-hidden="true">Criar</div>
+      <button type="button" id="main-tab-carousel" class="app-nav-item admin-only" role="tab" aria-selected="false" aria-controls="card-carousel" tabindex="-1" onclick="switchMainTab('carousel')" onkeydown="onTablistKey(event, 'main')">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        Carrosséis
       </button>
       <div class="nav-group-label group-empty-for-public" aria-hidden="true">Ferramentas</div>
       <button type="button" id="main-tab-storage" class="app-nav-item admin-only" role="tab" aria-selected="false" aria-controls="card-storage" tabindex="-1" onclick="switchMainTab('storage')" onkeydown="onTablistKey(event, 'main')">
@@ -480,6 +486,22 @@
       </div>
     </div>
   </div><!-- /#card-media -->
+
+    <!-- Carrosséis Card -->
+    <div class="card" id="card-carousel" style="display:none" role="tabpanel" aria-labelledby="main-tab-carousel">
+      <section id="car-view-lista" class="car-view" aria-label="Meus carrosséis">
+        <div id="car-lista-root"></div>
+      </section>
+      <section id="car-view-criar" class="car-view" aria-label="Novo carrossel" hidden>
+        <div id="car-criar-root"></div>
+      </section>
+      <section id="car-view-editor" class="car-view" aria-label="Editor de carrossel" hidden>
+        <div id="car-editor-root"></div>
+      </section>
+      <section id="car-view-share" class="car-view" aria-label="Carrossel compartilhado" hidden>
+        <div id="car-share-root"></div>
+      </section>
+    </div><!-- /#card-carousel -->
 
     <!-- Social Media Card -->
     <div class="card" id="card-social" style="display:none;" role="tabpanel" aria-labelledby="main-tab-social">
@@ -1507,6 +1529,15 @@
       </div><!-- /settings-col -->
 
       <div class="settings-col">
+      <!-- ── CARROSSÉIS (IA) ── só status; as chaves ficam no .env ── -->
+      <div class="pub-section admin-only" id="car-settings-section">
+        <div class="pub-section-title">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          Carrosséis (IA)
+        </div>
+        <div id="car-settings-status" class="car-settings-status" role="status" aria-live="polite">Verificando…</div>
+      </div>
+
       <!-- ── ÁREA PÚBLICA ── só o admin enxerga este bloco ── -->
       <div class="pub-section admin-only">
         <div class="pub-section-title">
@@ -1585,5 +1616,11 @@
 
 
 <script src="/static/app.js" defer></script>
+<script src="/static/carousel-slide.js" defer></script>
+<script src="/static/carousel.js" defer></script>
+<script src="/static/carousel-lista.js" defer></script>
+<script src="/static/carousel-criar.js" defer></script>
+<script src="/static/carousel-editor.js" defer></script>
+<script src="/static/carousel-editor-panels.js" defer></script>
 </body>
 </html>
