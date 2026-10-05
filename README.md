@@ -377,6 +377,7 @@ Cada tela é uma página própria (HTML renderizado por `templates/`, JS em `sta
 | `/redes-sociais` | Redes Sociais | admin |
 | `/armazenamento` | Armazenamento | admin |
 | `/comprimir` | Comprimir Vídeo | admin |
+| `/integracoes` | API e Integrações | admin |
 
 A equipe que abrir uma página de admin cai em `/transcricoes`. `/` redireciona (303)
 para `/transcricoes` mantendo os filtros da URL; links antigos `/?aba=<tab>` e
@@ -455,6 +456,37 @@ para `/transcricoes` mantendo os filtros da URL; links antigos `/?aba=<tab>` e
 > **Segurança:** todos os endpoints com `{filename}` validam o nome contra path traversal (`..`, `/`, `\`, etc.). Os proxies `/api/social/thumb` e `/api/social/media` só falam com o CDN do Instagram/Facebook (trava SSRF, sem seguir redirecionamentos). Como o servidor escuta em `127.0.0.1`, não há autenticação — não exponha em rede sem proxy reverso.
 
 ---
+
+## 🔑 API pública v1
+
+Para integrar outros programas (n8n, site, scripts). A tela **API e Integrações**
+(`/integracoes`, só admin) cria as chaves, configura o webhook, mostra as entregas e o
+uso e traz um guia completo com exemplos em curl, Python e JavaScript. Referência
+interativa: `/api/v1/docs` (Swagger) e `/api/v1/openapi.json`.
+
+- **Autenticação:** `Authorization: Bearer wt_live_…`. A chave dá acesso total de admin,
+  aparece **uma única vez** ao ser criada e pode ser revogada na hora. Chave na URL
+  (`?api_key=`) é recusada. A chave não gerencia chaves nem senhas (`/api/auth/*` e
+  `/api/integracoes/*` exigem a sessão do navegador). Só o hash da chave fica em disco
+  (`.whisper_data/api_keys.json`, 0600).
+- **Rotas** (`/api/v1`): `me`, `models`, `transcriptions` (criar por arquivo ou
+  `from-url`, listar, consultar, `result`, `files/{fmt}`, `cancel`, apagar), `folders`
+  e `knowledge-base`. Erros no formato `{"error": {code, message, status, request_id}}`.
+- **Webhooks:** `transcription.completed` e `transcription.failed` (inclui cancelada),
+  assinados com HMAC-SHA256 (`X-Transcritor-Signature: t=…,v1=…`, tolerância de 300 s),
+  5 tentativas com recuo, log na tela e reenvio manual. O segredo é global, aparece uma
+  vez e tem rotação com 24 h de convivência. O endereço precisa ser https e público
+  (proteção SSRF); para desenvolvimento local, `WHISPER_WEBHOOK_ALLOW_INSECURE_LOCAL=1`
+  libera `http://127.0.0.1`.
+- **Limites** (por variável de ambiente): `WHISPER_API_RATE_PER_MIN` (300),
+  `WHISPER_API_CREATE_PER_MIN` (30), `WHISPER_API_MAX_QUEUE` (50 em andamento) e
+  `WHISPER_MAX_UPLOAD_MB`. Há `Idempotency-Key` nos dois POSTs de criação.
+
+> **Acesso de fora:** use o endereço `https://….ts.net` do Tailscale Funnel
+> (`./publicar.sh status`). O endereço antigo da Hostgator responde com redirect 302 e os
+> clientes HTTP descartam o `Authorization` quando o redirect troca de host, então a
+> chave não chega. Para arquivos grandes, prefira `from-url` ao upload (o túnel pode ter
+> limite de tamanho/tempo; não testado aqui).
 
 ## 🤖 Modelos disponíveis
 

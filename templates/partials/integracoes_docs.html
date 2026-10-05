@@ -1,7 +1,161 @@
 {% raw %}
-<p class="subs-panel-hint">
-  Guia completo da API v1. Referência interativa:
-  <a href="/api/v1/docs" target="_blank" rel="noopener">Swagger (/api/v1/docs)</a> ·
-  <a href="/api/v1/openapi.json" target="_blank" rel="noopener">openapi.json</a>.
-</p>
+<p class="subs-panel-hint">Guia da API v1: criar transcrições por arquivo ou link, acompanhar, baixar o resultado e receber avisos por webhook. Referência interativa: <a href="/api/v1/docs" target="_blank" rel="noopener">Swagger (/api/v1/docs)</a> · <a href="/api/v1/openapi.json" target="_blank" rel="noopener">openapi.json</a>. Nos exemplos, <code>wt_live_SUA_CHAVE</code> é a chave que você criou acima, e o endereço já é o desta página.</p>
+<div class="integ-langs" role="tablist" aria-label="Linguagem dos exemplos"><button type="button" class="integ-lang-btn" role="tab" data-lang="curl" aria-selected="true" onclick="setIntegLang('curl')">curl</button><button type="button" class="integ-lang-btn" role="tab" data-lang="python" aria-selected="false" onclick="setIntegLang('python')">Python</button><button type="button" class="integ-lang-btn" role="tab" data-lang="js" aria-selected="false" onclick="setIntegLang('js')">JavaScript</button></div>
+<h4>Autenticação</h4>
+<p>Envie a chave em todo pedido, no cabeçalho <code>Authorization: Bearer</code>. Chave na URL (<code>?api_key=…</code>) é recusada com erro 400, porque vazaria em logs. A chave dá acesso total de administrador; ela não cria nem revoga chaves e não troca senha (isso só pela tela, com a sessão do navegador).</p>
+<div class="integ-codebox" data-lang="curl"><pre data-code>curl -sS __BASE__/api/v1/me \
+  -H "Authorization: Bearer wt_live_SUA_CHAVE"</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo curl">Copiar</button></div>
+<div class="integ-codebox" data-lang="python"><pre data-code>import requests
+
+BASE = "__BASE__/api/v1"
+H = {"Authorization": "Bearer wt_live_SUA_CHAVE"}
+print(requests.get(f"{BASE}/me", headers=H).json())</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<div class="integ-codebox" data-lang="js"><pre data-code>const BASE = "__BASE__/api/v1";
+const H = { Authorization: "Bearer wt_live_SUA_CHAVE" };
+console.log(await (await fetch(`${BASE}/me`, { headers: H })).json());</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<p>Resposta: <code>{"key": {"id": "…", "name": "…"}, "version": "1"}</code>. Serve para testar a chave.</p>
+<h4>Criar transcrição enviando um arquivo</h4>
+<p><code>POST /api/v1/transcriptions</code> (multipart). Campos: <code>file</code> (obrigatório), <code>model</code> (padrão turbo), <code>language</code> (padrão pt; <code>auto</code> detecta), <code>task</code> (transcribe ou translate), <code>folder</code>, <code>filter_fillers</code> (true/false), <code>webhook_url</code>, <code>webhook_include_text</code> (true/false) e <code>metadata</code> (texto com um objeto JSON de até 8 KB, devolvido nos avisos). Responde <strong>202</strong> com o item; guarde o <code>id</code>. Os itens criados pela API nascem privados. A lista de modelos e limites está em <code>GET /api/v1/models</code>.</p>
+<div class="integ-codebox" data-lang="curl"><pre data-code>curl -sS __BASE__/api/v1/transcriptions \
+  -H "Authorization: Bearer wt_live_SUA_CHAVE" \
+  -F file=@aula.mp3 -F model=turbo -F language=pt \
+  -F 'metadata={"pedido":"42"}' </pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo curl">Copiar</button></div>
+<div class="integ-codebox" data-lang="python"><pre data-code>with open("aula.mp3", "rb") as f:
+    r = requests.post(f"{BASE}/transcriptions", headers=H,
+        files={"file": f},
+        data={"model": "turbo", "language": "pt", "metadata": '{"pedido": "42"}'})
+item = r.json()          # 202
+print(item["id"], item["status"])</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<div class="integ-codebox" data-lang="js"><pre data-code>const form = new FormData();
+form.append("file", new Blob([await (await import("node:fs/promises")).readFile("aula.mp3")]), "aula.mp3");
+form.append("model", "turbo");
+form.append("language", "pt");
+form.append("metadata", JSON.stringify({ pedido: "42" }));
+const r = await fetch(`${BASE}/transcriptions`, { method: "POST", headers: H, body: form });
+const item = await r.json();      // 202
+console.log(item.id, item.status);</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<p>Arquivos muito grandes podem esbarrar em limites do túnel; para eles prefira o envio por link, logo abaixo. O servidor recusa com 413 quando o <code>Content-Length</code> passa do limite.</p>
+<h4>Criar transcrição a partir de um link</h4>
+<p><code>POST /api/v1/transcriptions/from-url</code> (JSON). Aceita links de YouTube, redes sociais, Google Drive e arquivos diretos. Campos: <code>url</code> e os mesmos opcionais do envio por arquivo (<code>metadata</code> aqui é um objeto JSON).</p>
+<div class="integ-codebox" data-lang="curl"><pre data-code>curl -sS __BASE__/api/v1/transcriptions/from-url \
+  -H "Authorization: Bearer wt_live_SUA_CHAVE" -H "Content-Type: application/json" \
+  -d '{"url": "https://www.youtube.com/watch?v=XXXX", "model": "turbo", "language": "pt"}' </pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo curl">Copiar</button></div>
+<div class="integ-codebox" data-lang="python"><pre data-code>r = requests.post(f"{BASE}/transcriptions/from-url", headers=H,
+    json={"url": "https://www.youtube.com/watch?v=XXXX", "model": "turbo", "language": "pt"})
+item = r.json()</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<div class="integ-codebox" data-lang="js"><pre data-code>const r = await fetch(`${BASE}/transcriptions/from-url`, {
+  method: "POST",
+  headers: { ...H, "Content-Type": "application/json" },
+  body: JSON.stringify({ url: "https://www.youtube.com/watch?v=XXXX", model: "turbo", language: "pt" }),
+});
+const item = await r.json();</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<h4>Consultar o andamento</h4>
+<p><code>GET /api/v1/transcriptions/{id}</code>. O <code>status</code> vai de <code>queued</code> e <code>processing</code> até <code>done</code>, <code>error</code> ou <code>cancelled</code>. Se usar polling, consulte a cada 5 a 10 segundos (menos que isso só gasta recurso). O melhor é receber por webhook (veja abaixo) e usar o polling só como reserva.</p>
+<div class="integ-codebox" data-lang="curl"><pre data-code>curl -sS __BASE__/api/v1/transcriptions/ID \
+  -H "Authorization: Bearer wt_live_SUA_CHAVE"</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo curl">Copiar</button></div>
+<div class="integ-codebox" data-lang="python"><pre data-code>import time
+while True:
+    item = requests.get(f"{BASE}/transcriptions/{item_id}", headers=H).json()
+    if item["status"] in ("done", "error", "cancelled"):
+        break
+    time.sleep(5)</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<div class="integ-codebox" data-lang="js"><pre data-code>let item;
+do {
+  await new Promise((ok) =&gt; setTimeout(ok, 5000));
+  item = await (await fetch(`${BASE}/transcriptions/${id}`, { headers: H })).json();
+} while (!["done", "error", "cancelled"].includes(item.status));</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<div class="integ-codebox"><pre data-code>{
+  "id": "0b6c…", "file": "0b6c1d2e_aula.mp3", "name": "aula", "status": "done",
+  "progress": 100, "error": null, "folder": "", "model": "turbo", "language": "pt",
+  "duration": "2:10", "words": 312, "metadata": {"pedido": "42"},
+  "created_at": "2026-10-05T14:00:00Z", "completed_at": "2026-10-05T14:01:30Z",
+  "links": {"self": "…", "result": "…", "txt": "…", "srt": "…", "json": "…", "md": "…", "timestamps": "…"}
+}</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JSON">Copiar</button></div>
+<p>Em caso de erro, <code>error</code> traz <code>{code, message}</code>: <code>download_failed</code>, <code>transcription_failed</code>, <code>cancelled</code>, <code>server_restarted</code> ou <code>deleted</code>.</p>
+<h4>Resultado e download</h4>
+<p><code>GET /api/v1/transcriptions/{id}/result</code> devolve <code>{text, timestamped, srt}</code> (404 enquanto não terminou). <code>GET /api/v1/transcriptions/{id}/files/{fmt}</code> baixa o arquivo; <code>fmt</code> pode ser <code>txt</code>, <code>srt</code>, <code>json</code>, <code>md</code> ou <code>timestamps</code>.</p>
+<div class="integ-codebox" data-lang="curl"><pre data-code>curl -sS __BASE__/api/v1/transcriptions/ID/result -H "Authorization: Bearer wt_live_SUA_CHAVE"
+curl -sS -o aula.srt __BASE__/api/v1/transcriptions/ID/files/srt -H "Authorization: Bearer wt_live_SUA_CHAVE"</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo curl">Copiar</button></div>
+<div class="integ-codebox" data-lang="python"><pre data-code>texto = requests.get(f"{BASE}/transcriptions/{item_id}/result", headers=H).json()["text"]
+srt = requests.get(f"{BASE}/transcriptions/{item_id}/files/srt", headers=H).content</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<div class="integ-codebox" data-lang="js"><pre data-code>const { text } = await (await fetch(`${BASE}/transcriptions/${id}/result`, { headers: H })).json();
+const srt = await (await fetch(`${BASE}/transcriptions/${id}/files/srt`, { headers: H })).text();</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<h4>Listar</h4>
+<p><code>GET /api/v1/transcriptions</code>, mais recentes primeiro. Filtros: <code>status</code>, <code>folder</code> (inclui subpastas), <code>q</code> (busca no nome), <code>created_after</code> (epoch em segundos), <code>limit</code> (1 a 100, padrão 20) e <code>offset</code>. A resposta traz <code>data</code>, <code>total</code> e <code>next_offset</code> (null no fim).</p>
+<div class="integ-codebox" data-lang="curl"><pre data-code>curl -sS "__BASE__/api/v1/transcriptions?status=done&amp;limit=10" -H "Authorization: Bearer wt_live_SUA_CHAVE"</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo curl">Copiar</button></div>
+<div class="integ-codebox" data-lang="python"><pre data-code>lista = requests.get(f"{BASE}/transcriptions", headers=H, params={"status": "done", "limit": 10}).json()</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<div class="integ-codebox" data-lang="js"><pre data-code>const lista = await (await fetch(`${BASE}/transcriptions?status=done&amp;limit=10`, { headers: H })).json();</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<h4>Cancelar e apagar</h4>
+<p><code>POST /api/v1/transcriptions/{id}/cancel</code> cancela uma transcrição em andamento (409 se já terminou). <code>DELETE /api/v1/transcriptions/{id}?scope=both|transcription|media</code> apaga (padrão <code>both</code>; 409 se ainda estiver em andamento: cancele antes).</p>
+<div class="integ-codebox" data-lang="curl"><pre data-code>curl -sS -X POST __BASE__/api/v1/transcriptions/ID/cancel -H "Authorization: Bearer wt_live_SUA_CHAVE"
+curl -sS -X DELETE __BASE__/api/v1/transcriptions/ID -H "Authorization: Bearer wt_live_SUA_CHAVE"</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo curl">Copiar</button></div>
+<div class="integ-codebox" data-lang="python"><pre data-code>requests.post(f"{BASE}/transcriptions/{item_id}/cancel", headers=H)
+requests.delete(f"{BASE}/transcriptions/{item_id}", headers=H)</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<div class="integ-codebox" data-lang="js"><pre data-code>await fetch(`${BASE}/transcriptions/${id}/cancel`, { method: "POST", headers: H });
+await fetch(`${BASE}/transcriptions/${id}`, { method: "DELETE", headers: H });</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<h4>Pastas</h4>
+<p><code>GET /api/v1/folders</code> lista as pastas com contagem; <code>POST /api/v1/folders</code> cria uma (JSON <code>{"path": "Clientes/Acme"}</code>). Passe o mesmo caminho em <code>folder</code> ao criar uma transcrição.</p>
+<div class="integ-codebox" data-lang="curl"><pre data-code>curl -sS __BASE__/api/v1/folders -H "Authorization: Bearer wt_live_SUA_CHAVE"
+curl -sS __BASE__/api/v1/folders -H "Authorization: Bearer wt_live_SUA_CHAVE" \
+  -H "Content-Type: application/json" -d '{"path": "Clientes/Acme"}' </pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo curl">Copiar</button></div>
+<div class="integ-codebox" data-lang="python"><pre data-code>pastas = requests.get(f"{BASE}/folders", headers=H).json()["data"]
+requests.post(f"{BASE}/folders", headers=H, json={"path": "Clientes/Acme"})</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<div class="integ-codebox" data-lang="js"><pre data-code>const pastas = (await (await fetch(`${BASE}/folders`, { headers: H })).json()).data;
+await fetch(`${BASE}/folders`, { method: "POST", headers: { ...H, "Content-Type": "application/json" }, body: JSON.stringify({ path: "Clientes/Acme" }) });</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<h4>Base de conhecimento</h4>
+<p><code>GET /api/v1/knowledge-base</code> mostra as pastas que alimentam a base. <code>POST /api/v1/knowledge-base/folders</code> liga ou desliga uma pasta (JSON <code>{"folder": "Clientes/Acme", "active": true}</code>).</p>
+<div class="integ-codebox" data-lang="curl"><pre data-code>curl -sS __BASE__/api/v1/knowledge-base/folders -H "Authorization: Bearer wt_live_SUA_CHAVE" \
+  -H "Content-Type: application/json" -d '{"folder": "Clientes/Acme", "active": true}' </pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo curl">Copiar</button></div>
+<div class="integ-codebox" data-lang="python"><pre data-code>requests.post(f"{BASE}/knowledge-base/folders", headers=H, json={"folder": "Clientes/Acme", "active": True})</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<div class="integ-codebox" data-lang="js"><pre data-code>await fetch(`${BASE}/knowledge-base/folders`, { method: "POST", headers: { ...H, "Content-Type": "application/json" }, body: JSON.stringify({ folder: "Clientes/Acme", active: true }) });</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<h4>Webhooks</h4>
+<p>Quando uma transcrição criada pela API termina, o sistema faz um <code>POST</code> no endereço configurado (acima, ou em <code>webhook_url</code> na criação; <code>webhook_url=""</code> desliga para aquele pedido). Eventos: <code>transcription.completed</code>, <code>transcription.failed</code> (inclui cancelada, com <code>error.code="cancelled"</code>) e <code>webhook.test</code>. Responda com qualquer 2xx em até 10 segundos. Falhas de rede, 5xx, 408 e 429 são tentadas de novo (5 tentativas: na hora, 30 s, 2 min, 10 min e 1 h); os outros 4xx não. Os links no aviso são absolutos e a chave é necessária para baixá-los. Use <code>X-Transcritor-Event-Id</code> para ignorar avisos repetidos.</p>
+<div class="integ-codebox"><pre data-code>{
+  "id": "evt_9f2c…", "type": "transcription.completed", "created_at": "2026-10-05T14:01:30Z",
+  "data": { "id": "0b6c…", "status": "done", "metadata": {"pedido": "42"},
+            "links": {"txt": "https://…/api/v1/transcriptions/0b6c…/files/txt"},
+            "text": "só se 'incluir o texto' estiver ligado" }
+}</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JSON">Copiar</button></div>
+<p>Cabeçalhos enviados: <code>X-Transcritor-Event</code>, <code>X-Transcritor-Event-Id</code>, <code>X-Transcritor-Delivery</code> e <code>X-Transcritor-Signature: t=&lt;unix&gt;,v1=&lt;hex&gt;</code>. A assinatura é o HMAC-SHA256 do texto <code>"&lt;t&gt;." + corpo_bruto</code> com o seu segredo. Durante uma rotação de segredo (24 h) vêm duas assinaturas <code>v1=</code>; aceite se qualquer uma bater. Confira usando o corpo <strong>bruto</strong> (antes de interpretar o JSON) e rejeite se <code>t</code> estiver a mais de 300 segundos de agora.</p>
+<p><strong>Verificar em Python</strong></p>
+<div class="integ-codebox"><pre data-code>import hmac, hashlib, time
+
+def assinatura_valida(cabecalho: str, corpo: bytes, segredos: list[str], tolerancia=300) -&gt; bool:
+    partes = [p.split("=", 1) for p in cabecalho.split(",")]
+    t = next((v for k, v in partes if k == "t"), None)
+    v1 = [v for k, v in partes if k == "v1"]
+    if t is None or not v1 or abs(time.time() - int(t)) &gt; tolerancia:
+        return False
+    for segredo in segredos:
+        esperado = hmac.new(segredo.encode(), f"{t}.".encode() + corpo, hashlib.sha256).hexdigest()
+        if any(hmac.compare_digest(esperado, recebido) for recebido in v1):
+            return True
+    return False</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<p><strong>Verificar em Node (18+)</strong></p>
+<div class="integ-codebox"><pre data-code>import crypto from "node:crypto";
+
+export function assinaturaValida(cabecalho, corpoBruto, segredos, tolerancia = 300) {
+  const partes = cabecalho.split(",").map((p) =&gt; p.split("="));
+  const t = partes.find(([k]) =&gt; k === "t")?.[1];
+  const v1 = partes.filter(([k]) =&gt; k === "v1").map(([, v]) =&gt; v);
+  if (!t || !v1.length || Math.abs(Date.now() / 1000 - Number(t)) &gt; tolerancia) return false;
+  return segredos.some((segredo) =&gt; {
+    const esperado = crypto.createHmac("sha256", segredo).update(`${t}.`).update(corpoBruto).digest();
+    return v1.some((v) =&gt; {
+      const recebido = Buffer.from(v, "hex");
+      return recebido.length === esperado.length &amp;&amp; crypto.timingSafeEqual(esperado, recebido);
+    });
+  });
+}</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<h4>Idempotency-Key</h4>
+<p>Nos dois pedidos de criação, envie um cabeçalho <code>Idempotency-Key</code> (até 255 caracteres) para repetir um pedido sem duplicar. Mesma chave com o mesmo conteúdo devolve o mesmo item, com <code>Idempotent-Replayed: true</code>; com conteúdo diferente, erro 409 <code>idempotency_mismatch</code>. Vale por 24 horas.</p>
+<div class="integ-codebox" data-lang="curl"><pre data-code>curl -sS __BASE__/api/v1/transcriptions/from-url -H "Authorization: Bearer wt_live_SUA_CHAVE" \
+  -H "Idempotency-Key: pedido-42" -H "Content-Type: application/json" -d '{"url": "https://…"}' </pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo curl">Copiar</button></div>
+<div class="integ-codebox" data-lang="python"><pre data-code>requests.post(f"{BASE}/transcriptions/from-url", headers={**H, "Idempotency-Key": "pedido-42"}, json={"url": "https://…"})</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo Python">Copiar</button></div>
+<div class="integ-codebox" data-lang="js"><pre data-code>await fetch(`${BASE}/transcriptions/from-url`, { method: "POST", headers: { ...H, "Idempotency-Key": "pedido-42", "Content-Type": "application/json" }, body: JSON.stringify({ url: "https://…" }) });</pre><button type="button" class="integ-copy" onclick="copyIntegCode(this)" aria-label="Copiar exemplo JavaScript">Copiar</button></div>
+<h4>Erros</h4>
+<p>Todo erro da v1 vem assim: <code>{"error": {"code", "message", "status", "request_id"}}</code>, e o <code>request_id</code> também vai no cabeçalho <code>X-Request-Id</code>.</p>
+<div class="integ-table-wrap"><table class="integ-table"><thead><tr><th>Status</th><th>code</th><th>Quando</th></tr></thead><tbody><tr><td>400</td><td>invalid_request</td><td>parâmetro inválido (modelo, scope, webhook bloqueado…)</td></tr><tr><td>401</td><td>unauthenticated</td><td>chave ausente, inválida ou revogada</td></tr><tr><td>403</td><td>forbidden</td><td>rota que exige a sessão do navegador</td></tr><tr><td>404</td><td>not_found</td><td>id inexistente, ou resultado ainda não pronto</td></tr><tr><td>409</td><td>conflict, webhook_secret_missing, idempotency_mismatch</td><td>estado incompatível; webhook sem segredo gerado; chave de idempotência reutilizada</td></tr><tr><td>413</td><td>payload_too_large</td><td>arquivo acima do limite de envio</td></tr><tr><td>422</td><td>validation_error</td><td>campo mal formado (language, metadata…)</td></tr><tr><td>429</td><td>rate_limited, queue_full</td><td>limite de pedidos ou fila cheia; veja o cabeçalho Retry-After</td></tr><tr><td>503</td><td>unavailable</td><td>recurso indisponível no servidor (ex.: download por link)</td></tr></tbody></table></div>
+<h4>Limites</h4>
+<ul><li>Envio por arquivo: até o limite mostrado em <code>GET /api/v1/models</code> (campo <code>limits.max_upload_mb</code>).</li><li>300 pedidos por minuto por chave, e 30 criações por minuto (configuráveis no servidor).</li><li>No máximo 50 transcrições em andamento criadas pela API; acima disso, 429 <code>queue_full</code>.</li><li>Muitas chaves inválidas seguidas bloqueiam novas tentativas inválidas por alguns minutos; chaves válidas continuam funcionando.</li><li>O endereço de webhook precisa ser https e público. Há uma janela pequena entre a checagem do endereço e o envio (DNS rebinding), um risco aceito e conhecido.</li></ul>
 {% endraw %}

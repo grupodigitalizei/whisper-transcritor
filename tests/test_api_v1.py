@@ -404,3 +404,15 @@ def test_openapi_so_tem_v1_e_swagger(env):
     assert any(s.get("scheme") == "bearer" for s in spec["components"]["securitySchemes"].values())
     st, hd, c = get(env, "/api/v1/docs")
     assert st == 200 and b"swagger" in c.lower() and b"/api/v1/openapi.json" in c
+
+
+def test_guia_documenta_todas_as_rotas_v1():
+    guia = open(os.path.join(_ROOT, "templates", "partials", "integracoes_docs.html"), encoding="utf-8").read()
+    for r in wa.v1_router.routes:
+        if not getattr(r, "include_in_schema", True):
+            continue
+        caminho = r.path.replace("{item_id}", "{id}")
+        base = caminho.split("/{")[0]            # /api/v1/transcriptions/{id}/files/{fmt} -> prefixo
+        assert base in guia, f"rota sem documentação no guia: {r.path}"
+    assert "hmac.compare_digest" in guia and "timingSafeEqual" in guia
+    assert "wt_live_SUA_CHAVE" in guia and not __import__("re").search(r"wt_live_[0-9a-f]{8}_", guia)
