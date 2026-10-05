@@ -7016,6 +7016,144 @@ async def v1_docs():
     return get_swagger_ui_html(openapi_url="/api/v1/openapi.json",
                                title="Whisper Transcritor API — Swagger")
 
+# ── Integrações: gerenciamento (só sessão de admin) ────────────
+# O middleware já barra bearer (403) e equipe (403) em /api/integracoes/*; o
+# _require_admin é a segunda trava. Respostas que carregam segredo vão com no-store.
+_NO_STORE = {"Cache-Control": "no-store"}
+
+def _insecure_local_on() -> bool:
+    return os.environ.get("WHISPER_WEBHOOK_ALLOW_INSECURE_LOCAL", "") == "1"
+
+def _validar_base_publica(url: str) -> str:
+    url = (url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if len(url) > 300:
+        raise ValueError("URL pública longa demais.")
+    pu = urlparse(url)
+    if pu.scheme not in ("http", "https") or not pu.netloc or pu.username or pu.password \
+            or pu.query or pu.fragment:
+        raise ValueError("URL pública deve ser http(s)://host, sem usuário, query ou fragmento.")
+    return url
+
+@app.get("/api/integracoes/info")
+async def api_integracoes_info(request: Request):
+    _require_admin(request)
+    return {
+        "base": _v1_base(request),
+        "insecure_local": _insecure_local_on(),
+        "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+        "limits": {"requests_per_minute": apikeys.RATE_PER_MIN,
+                   "creations_per_minute": apikeys.CREATE_PER_MIN,
+                   "max_open_jobs": apikeys.MAX_QUEUE,
+                   "signature_tolerance_seconds": webhooks.SIGNATURE_TOLERANCE},
+        "yt_dlp": bool(YT_DLP_OK),
+    }
+
+@app.get("/api/integracoes/chaves")
+async def api_integracoes_chaves(request: Request):
+    _require_admin(request)
+    return JSONResponse(apikeys.list_keys(), headers=_NO_STORE)
+
+@app.post("/api/integracoes/chaves")
+async def api_integracoes_chaves_criar(request: Request, name: str = Form(...),
+                                       description: str = Form("")):
+    """Cria a chave. O texto dela só existe nesta resposta (mostrar uma vez)."""
+    _require_admin(request)
+    try:
+        rec, chave = apikeys.create_key(name, description)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return JSONResponse({"key": chave, "record": rec}, headers=_NO_STORE)
+
+@app.post("/api/integracoes/chaves/{kid}/revogar")
+async def api_integracoes_chaves_revogar(kid: str, request: Request):
+    _require_admin(request)
+    if not apikeys.revoke(kid):
+        raise HTTPException(404, "Chave não encontrada.")
+    return JSONResponse({"ok": True}, headers=_NO_STORE)
+
+@app.get("/api/integracoes/webhook")
+async def api_integracoes_webhook(request: Request):
+    _require_admin(request)
+    return JSONResponse({**webhooks.public_config(), "insecure_local": _insecure_local_on()},
+                        headers=_NO_STORE)
+
+@app.post("/api/integracoes/webhook")
+async def api_integracoes_webhook_salvar(request: Request):
+    """Salva só os campos enviados. Campo vazio limpa (por isso lê o form cru:
+    o FastAPI trocaria "" por None, que significaria "não mexer")."""
+    _require_admin(request)
+    form = await request.form()
+    kw = {}
+    try:
+        if "default_url" in form:
+            kw["default_url"] = str(form["default_url"])
+        if "include_text" in form:
+            kw["include_text_default"] = str(form["include_text"]).strip().lower() == "true"
+        if "public_base_url" in form:
+            kw["public_base_url"] = _validar_base_publica(str(form["public_base_url"]))
+        cfg = webhooks.set_config(**kw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return JSONResponse({**cfg, "insecure_local": _insecure_local_on()}, headers=_NO_STORE)
+
+@app.post("/api/integracoes/webhook/segredo")
+async def api_integracoes_webhook_segredo(request: Request):
+    """Gera (ou rotaciona) o segredo. Aparece uma única vez, nesta resposta."""
+    _require_admin(request)
+    segredo = webhooks.rotate_secret()
+    return JSONResponse({"secret": segredo, "hint": webhooks.secret_hint(segredo),
+                         **webhooks.public_config()}, headers=_NO_STORE)
+
+@app.post("/api/integracoes/webhook/teste")
+async def api_integracoes_webhook_teste(request: Request):
+    """Envia um `webhook.test` para a URL padrão e devolve o resultado (HTTP e tempo)."""
+    _require_admin(request)
+    cfg = webhooks.get_config()
+    if not cfg["default_url"]:
+        raise HTTPException(400, "Defina a URL padrão do webhook antes de testar.")
+    if not cfg["secret"]:
+        raise HTTPException(409, "Gere o segredo do webhook antes de testar.")
+    did = webhooks.enqueue("webhook.test", None,
+                           {"message": "Teste de webhook do Whisper Transcritor."},
+                           cfg["default_url"], max_attempts=1)
+    worker_vivo = webhooks._worker is not None and webhooks._worker.is_alive()
+    if not worker_vivo:
+        await asyncio.to_thread(webhooks.attempt_now, did)
+    for _ in range(300):      # até ~15 s: o worker envia, a gente só espera a 1ª tentativa
+        d = webhooks.get_delivery(did)
+        if d and (d["attempts"] or d["status"] != "pending"):
+            break
+        await asyncio.sleep(0.05)
+    d = webhooks.get_delivery(did) or {}
+    att = (d.get("attempts") or [{}])[-1]
+    return JSONResponse({"ok": d.get("status") == "delivered", "delivery_id": did,
+                         "http_status": att.get("http_status"), "ms": att.get("ms"),
+                         "error": att.get("error"), "response": att.get("response")},
+                        headers=_NO_STORE)
+
+@app.get("/api/integracoes/entregas")
+async def api_integracoes_entregas(request: Request):
+    _require_admin(request)
+    return JSONResponse(webhooks.list_deliveries(100), headers=_NO_STORE)
+
+@app.post("/api/integracoes/entregas/{delivery_id}/reenviar")
+async def api_integracoes_entregas_reenviar(delivery_id: str, request: Request):
+    _require_admin(request)
+    novo = webhooks.resend(delivery_id)
+    if not novo:
+        raise HTTPException(404, "Entrega não encontrada.")
+    return JSONResponse({"ok": True, "id": novo}, headers=_NO_STORE)
+
+@app.get("/api/integracoes/uso")
+async def api_integracoes_uso(request: Request):
+    """Últimas 50 chamadas feitas com chave (sem headers, query nem corpo)."""
+    _require_admin(request)
+    nomes = {k["id"]: k["name"] for k in apikeys.list_keys()}
+    uso = [{**u, "key_name": nomes.get(u["kid"], "?")} for u in apikeys.recent_usage(50)]
+    return JSONResponse(uso, headers=_NO_STORE)
+
 app.include_router(v1_router)
 
 

@@ -207,7 +207,7 @@ def build_payload(event: str, data: dict, *, text=None, include_text=False,
             "created_at": _iso(now), "data": d}
 
 def enqueue(event: str, job_id, data: dict, url: str, *, text=None,
-            include_text=False, event_id=None, resend_of=None) -> str:
+            include_text=False, event_id=None, resend_of=None, max_attempts=None) -> str:
     """Cria a entrega (status pending) e a põe na fila. Devolve o id da entrega."""
     now = clock()
     payload = build_payload(event, data, text=text, include_text=include_text,
@@ -227,6 +227,8 @@ def enqueue(event: str, job_id, data: dict, url: str, *, text=None,
            "url_host": host, "url": url, "status": "pending", "attempts": [],
            "next_at": now, "resend_of": resend_of, "payload": payload,
            "created_at": now}
+    if max_attempts:
+        reg["max_attempts"] = int(max_attempts)    # ex.: o teste da tela não retenta
     with _cond:
         _load_deliveries_locked()
         _deliveries[did] = reg
@@ -251,6 +253,8 @@ def resend(delivery_id: str):
                "url": orig["url"], "status": "pending", "attempts": [],
                "next_at": now, "resend_of": delivery_id, "payload": payload,
                "created_at": now}
+        if orig.get("max_attempts"):
+            reg["max_attempts"] = orig["max_attempts"]
         _deliveries[novo_id] = reg
         _persist_deliveries_locked()
     with _cond:
@@ -318,7 +322,7 @@ def _attempt(delivery_id: str, now: float) -> None:
         n = len(d["attempts"])
         if erro is None:
             d["status"], d["next_at"] = "delivered", None
-        elif retryavel and n < MAX_ATTEMPTS:
+        elif retryavel and n < min(MAX_ATTEMPTS, d.get("max_attempts") or MAX_ATTEMPTS):
             d["next_at"] = now + RETRY_DELAYS[n]
             heapq.heappush(_heap, (d["next_at"], delivery_id))
             _cond.notify_all()
