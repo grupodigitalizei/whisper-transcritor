@@ -63,6 +63,7 @@ except Exception:
     SOCIAL_COMMENTS_OK = False
 import auth
 import apikeys          # chaves de API (bearer) da API pública v1
+import webhooks         # webhooks da API: assinatura, fila e retentativas
 from fastapi import APIRouter, Depends, FastAPI, File, UploadFile, HTTPException, Form, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse, \
                               RedirectResponse
@@ -86,6 +87,7 @@ RESULTS_DIR  = os.path.join(DATA_DIR, "results")
 UPLOAD_DIR   = os.path.join(DATA_DIR, "uploads")
 HISTORY_FILE = os.path.join(DATA_DIR, "history.json")
 MEDIA_FILE   = os.path.join(DATA_DIR, "media.json")
+API_JOBS_FILE = os.path.join(DATA_DIR, "api_jobs.json")   # jobs criados pela API v1 (id público, webhook)
 KB_DIR       = os.environ.get("WHISPER_KB_DIR") or kb.DEFAULT_KB_DIR
 FOLDERS_FILE = os.path.join(DATA_DIR, "folders.json")
 # Pastas que um usuário público criou. Existem só para uma pasta recém-criada
@@ -1272,6 +1274,9 @@ def _set_task(task_id: str, **kw):
         _tasks.setdefault(task_id, {}).update(kw)
         if kw.get("status") in _TERMINAL_STATES:
             _prune_tasks_locked()
+    # Fora do lock: avisa o registro da API v1 (barato, nunca levanta).
+    if kw.get("status") in _TERMINAL_STATES:
+        _api_job_terminal(task_id)
 
 # Teto de URLs por envio em lote. O Download Avançado já tinha o seu
 # (_ADVANCED_MAX_TOTAL_ITEMS); este fluxo não herdou o cuidado.
@@ -1420,6 +1425,13 @@ def _reset_stale_on_boot():
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     _reset_stale_on_boot()
+    # API v1: fecha os jobs que ficaram sem aviso por causa do restart e sobe o
+    # worker de webhooks (que recoloca na fila as entregas pendentes).
+    try:
+        _api_jobs_reconcile_on_boot()
+        webhooks.start()
+    except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
+        print(f"[api] webhooks/reconcile não iniciaram: {exc}")
     # Cria auth.json na primeira execução e imprime as senhas geradas uma única
     # vez no terminal — não há como recuperá-las depois, só trocar.
     created = auth.ensure_initialized()
@@ -1440,6 +1452,11 @@ async def _lifespan(_app: FastAPI):
         print(f"[subs] poller não iniciou: {exc}")
     yield
     subscriptions.stop_poller()
+    try:
+        webhooks.stop()
+        apikeys.flush()
+    except Exception:   # noqa: BLE001
+        pass
 
 # Schema/Swagger internos desligados: a equipe (login público) veria o schema de
 # TODAS as rotas internas. A documentação pública da API é a /api/v1/docs.
@@ -5624,6 +5641,7 @@ def _compress_update_catalogs(old_file: str, new_file: str, new_size: int) -> No
                 touched = True
         if touched:
             _atomic_write_json(HISTORY_FILE, history)
+    _api_jobs_rename(old_file, new_file)
 
 def _run_compression(task_id: str, filename: str, preset: str,
                      replace: bool, prefer_hevc: bool) -> None:
@@ -6179,6 +6197,235 @@ async def api_subscriptions_check(request: Request, sub_id: str):
     return {"ok": True, "message": "Checagem iniciada — o resultado aparece aqui em instantes."}
 
 # ── Entry point ────────────────────────────────────────────────
+# ── API pública v1: registro de jobs e gancho de webhook ───────
+# O id público de um item da API é o UUID do task_id de criação. Ele é gravado
+# em api_jobs.json porque o task_id some num restart e o nome do arquivo pode
+# mudar (Google Drive, compressão). Formato do arquivo:
+#   {"jobs": {id: {file, task_id, key_id, created_at, base_url, webhook_url,
+#                  include_text, metadata, notified, finished_at}},
+#    "idem": {"{kid}:{chave}": {job_id, fingerprint, ts}}}
+# webhook_url None/include_text None = usar o padrão da configuração no fim.
+_API_JOBS_RETENTION_SECS = 90 * 24 * 3600
+_API_JOBS_MAX = 5000
+_API_IDEM_TTL_SECS = 24 * 3600
+
+_api_jobs_lock   = threading.RLock()
+_api_jobs_state: dict = {"jobs": {}, "idem": {}}
+_api_jobs_loaded = False
+_api_task_index: dict = {}      # task_id -> job_id (só jobs ainda não notificados)
+
+webhooks.url_validator = lambda u: _validate_webhook_url(u)
+
+def _api_jobs_load_locked() -> None:
+    global _api_jobs_loaded
+    if _api_jobs_loaded:
+        return
+    try:
+        with open(API_JOBS_FILE, encoding="utf-8") as f:
+            dados = json.load(f)
+    except (OSError, ValueError):
+        dados = {}
+    jobs = dados.get("jobs") if isinstance(dados, dict) else None
+    idem = dados.get("idem") if isinstance(dados, dict) else None
+    _api_jobs_state["jobs"] = jobs if isinstance(jobs, dict) else {}
+    _api_jobs_state["idem"] = idem if isinstance(idem, dict) else {}
+    _api_task_index.clear()
+    for jid, j in _api_jobs_state["jobs"].items():
+        if not j.get("notified") and j.get("task_id"):
+            _api_task_index[j["task_id"]] = jid
+    _api_jobs_loaded = True
+
+def _api_jobs_save_locked() -> None:
+    """Aplica a retenção (90 dias / 5.000) e grava."""
+    now = time.time()
+    jobs = _api_jobs_state["jobs"]
+    for jid in [i for i, j in jobs.items()
+                if j.get("notified") and now - (j.get("finished_at") or j.get("created_at") or now)
+                > _API_JOBS_RETENTION_SECS]:
+        jobs.pop(jid, None)
+    excesso = len(jobs) - _API_JOBS_MAX
+    if excesso > 0:
+        ordem = sorted(jobs, key=lambda i: (not jobs[i].get("notified"), jobs[i].get("created_at") or 0))
+        for jid in ordem[:excesso]:
+            jobs.pop(jid, None)
+    idem = _api_jobs_state["idem"]
+    for k in [k for k, v in idem.items() if now - (v.get("ts") or 0) > _API_IDEM_TTL_SECS]:
+        idem.pop(k, None)
+    _atomic_write_json(API_JOBS_FILE, _api_jobs_state)
+
+def _api_jobs_register(job_id: str, file: str, task_id: str, key_id, base_url: str = "",
+                       webhook_url=None, include_text=None, metadata=None) -> dict:
+    with _api_jobs_lock:
+        _api_jobs_load_locked()
+        job = {"file": file, "task_id": task_id, "key_id": key_id,
+               "created_at": time.time(), "base_url": base_url or "",
+               "webhook_url": webhook_url, "include_text": include_text,
+               "metadata": metadata, "notified": None, "finished_at": None}
+        _api_jobs_state["jobs"][job_id] = job
+        _api_task_index[task_id] = job_id
+        _api_jobs_save_locked()
+        return dict(job)
+
+def _api_jobs_get(job_id: str):
+    with _api_jobs_lock:
+        _api_jobs_load_locked()
+        j = _api_jobs_state["jobs"].get(job_id)
+        return dict(j) if j else None
+
+def _api_jobs_remove(job_id: str) -> None:
+    with _api_jobs_lock:
+        _api_jobs_load_locked()
+        j = _api_jobs_state["jobs"].pop(job_id, None)
+        if j:
+            _api_task_index.pop(j.get("task_id"), None)
+            _api_jobs_save_locked()
+
+def _api_jobs_rename(old_file: str, new_file: str) -> None:
+    """Compressão trocou o nome do arquivo: os jobs acompanham. Nunca levanta."""
+    try:
+        with _api_jobs_lock:
+            _api_jobs_load_locked()
+            mudou = False
+            for j in _api_jobs_state["jobs"].values():
+                if j.get("file") == old_file:
+                    j["file"] = new_file
+                    mudou = True
+            if mudou:
+                _api_jobs_save_locked()
+    except Exception as exc:   # noqa: BLE001
+        print(f"[api] rename do job falhou: {exc}")
+
+def _v1_iso(ts) -> "str | None":
+    if not ts:
+        return None
+    try:
+        return datetime.datetime.fromtimestamp(float(ts), datetime.timezone.utc) \
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+def _v1_error_obj(status: str, message, started: bool) -> "dict | None":
+    """{code, message} para status error/cancelled; None nos demais."""
+    if status == "cancelled":
+        return {"code": "cancelled", "message": message or "Transcrição cancelada."}
+    if status != "error":
+        return None
+    msg = message or "Falha ao processar."
+    if str(msg).startswith("Transcrição interrompida"):
+        code = "server_restarted"
+    else:
+        code = "transcription_failed" if started else "download_failed"
+    return {"code": code, "message": msg}
+
+def _v1_item(file: str, job: "dict | None" = None, task: "dict | None" = None,
+             base: str = "", item_id: "str | None" = None) -> dict:
+    """Representação estável de um item — usada pelo GET de status e pelo
+    payload do webhook. Task viva tem prioridade; senão, history + media."""
+    task = task or {}
+    entry = next((h for h in _load_history() if h.get("file") == file), {})
+    media = next((m for m in _load_media() if m.get("file") == file), {})
+    status = task.get("status") or entry.get("status") or "queued"
+    started_ts = task.get("started_at") or entry.get("started_at")
+    msg = task.get("error") if task else entry.get("error")
+    jid = item_id or entry.get("id") or file
+    self_url = f"{base}/api/v1/transcriptions/{jid}"
+    return {
+        "id": jid,
+        "file": file,
+        "name": entry.get("name") or media.get("name") or _result_base(file),
+        "status": status,
+        "phase": task.get("phase") or status,
+        "progress": task.get("progress", 100 if status == "done" else 0),
+        "error": _v1_error_obj(status, msg, bool(started_ts)),
+        "folder": entry.get("folder") or "",
+        "model": entry.get("mode") or task.get("model"),
+        "task": entry.get("task_type") or "transcribe",
+        "language": task.get("lang") or entry.get("lang"),
+        "duration": task.get("duration") or entry.get("duration"),
+        "duration_secs": entry.get("duration_secs") or 0,
+        "words": task.get("words") if task.get("words") is not None else entry.get("words", 0),
+        "source": entry.get("source"),
+        "source_url": media.get("url"),
+        "created_at": _v1_iso(entry.get("queued_at") or (job or {}).get("created_at")),
+        "started_at": _v1_iso(started_ts),
+        "completed_at": _v1_iso(task.get("completed_at") or entry.get("completed_at")),
+        "metadata": (job or {}).get("metadata"),
+        "links": {"self": self_url, "result": f"{self_url}/result",
+                  **{f: f"{self_url}/files/{f}" for f in ("txt", "srt", "json", "md", "timestamps")}},
+    }
+
+def _api_job_terminal(task_id: str) -> None:
+    """Chamado pelo _set_task quando uma task chega a um estado final. Barato
+    (lookup em memória) e nunca levanta; o trabalho vai para uma thread."""
+    try:
+        job_id = _api_task_index.get(task_id)
+        if job_id:
+            threading.Thread(target=_api_job_finalize, args=(job_id,), daemon=True).start()
+    except Exception:   # noqa: BLE001
+        pass
+
+def _api_webhook_base(job: dict) -> str:
+    try:
+        pub = (webhooks.get_config().get("public_base_url") or "").rstrip("/")
+    except Exception:   # noqa: BLE001
+        pub = ""
+    return pub or (job.get("base_url") or "").rstrip("/")
+
+def _api_job_finalize(job_id: str, from_boot: bool = False) -> None:
+    """Fecha o job e enfileira o webhook. Idempotente: o flag `notified` é
+    reivindicado sob lock, então chamar duas vezes (ou em corrida) não duplica."""
+    try:
+        with _api_jobs_lock:
+            _api_jobs_load_locked()
+            job = _api_jobs_state["jobs"].get(job_id)
+            if not job or job.get("notified"):
+                return
+            task = _get_task(job["task_id"])
+            if task and task.get("status") not in _TERMINAL_STATES and not from_boot:
+                return   # ainda não terminou (chamada adiantada)
+            job["notified"] = time.time()
+            if task.get("filename"):
+                job["file"] = task["filename"]   # Google Drive: nome definitivo
+            job["finished_at"] = task.get("completed_at") or job["notified"]
+            _api_task_index.pop(job["task_id"], None)
+            _api_jobs_save_locked()
+            snap = dict(job)
+        file = snap["file"]
+        existe = bool(task) or any(h.get("file") == file for h in _load_history())
+        item = _v1_item(file, snap, task, base=_api_webhook_base(snap), item_id=job_id)
+        if not existe:
+            item["status"] = "error"
+            item["error"] = {"code": "deleted", "message": "O item foi apagado antes de terminar."}
+        elif from_boot and item["status"] in ("queued", "processing", "paused"):
+            item["status"] = "error"
+            item["error"] = {"code": "server_restarted",
+                             "message": "O servidor foi reiniciado durante o processamento."}
+        evento = "transcription.completed" if item["status"] == "done" else "transcription.failed"
+        cfg = webhooks.get_config()
+        url = snap.get("webhook_url")
+        if url is None:
+            url = cfg.get("default_url") or ""
+        if not url:
+            return
+        incluir = snap.get("include_text")
+        if incluir is None:
+            incluir = bool(cfg.get("include_text_default"))
+        texto = None
+        if incluir and evento == "transcription.completed":
+            texto = (_load_result_files(file) or {}).get("text")
+        webhooks.enqueue(evento, job_id, item, url, text=texto, include_text=bool(incluir))
+    except Exception as exc:   # noqa: BLE001 — o gancho nunca derruba a transcrição
+        print(f"[api] finalize do job {job_id} falhou: {exc}")
+
+def _api_jobs_reconcile_on_boot() -> None:
+    """Jobs sem aviso por causa de um restart viram completed/failed conforme o
+    history (já normalizado por _reset_stale_on_boot)."""
+    with _api_jobs_lock:
+        _api_jobs_load_locked()
+        pendentes = [i for i, j in _api_jobs_state["jobs"].items() if not j.get("notified")]
+    for jid in pendentes:
+        _api_job_finalize(jid, from_boot=True)
+
 # ── API pública v1 ─────────────────────────────────────────────
 # Rotas finas, contrato estável. A autenticação (bearer) e o envelope de erro
 # são do middleware/handlers acima; o HTTPBearer abaixo só declara o
