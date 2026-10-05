@@ -154,6 +154,7 @@ _EXTRAIDAS = {
     "download": ("/download", "card-advanced", "js/pages/download.js", [], "advanced"),
     "biblioteca": ("/biblioteca", "card-media", "js/pages/biblioteca.js", [], "media"),
     "integracoes": ("/integracoes", "card-api", "js/pages/integracoes.js", ["integ-secret-overlay"], "api"),
+    "carrosseis": ("/carrosseis", "card-carousel", "js/pages/carrosseis.js", [], "carousel"),
 }
 _IDS_EXTRAIDAS = sorted(_EXTRAIDAS)
 
