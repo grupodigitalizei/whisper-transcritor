@@ -78,6 +78,12 @@ def test_equipe_recebe_403_em_todas_as_rotas(base):
     assert kb.load_kb_folders(base.data) == []
 
 
+def test_pagina_enviar_e_so_do_admin():
+    assert app._PAGES["enviar"][0] == "/enviar" and app._PAGES["enviar"][2] is True
+    assert app._page_redirect_for("/enviar", app.auth.ROLE_PUBLIC) == "/transcricoes"
+    assert app._page_redirect_for("/enviar", app.auth.ROLE_ADMIN) is None
+
+
 # ── listar e ativar ──────────────────────────────────────────────────────────
 def test_lista_vazia_no_inicio(base):
     assert _run(app.api_kb_folders(ADMIN())) == []

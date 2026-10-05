@@ -141,6 +141,7 @@ def test_equipe_nao_recebe_marcador_de_admin_no_body():
 # _ABERTAS: páginas que a equipe também acessa (as outras são admin-only).
 _ABERTAS = {"transcricoes", "download", "biblioteca"}
 _EXTRAIDAS = {
+    "enviar": ("/enviar", "card-send", "js/pages/enviar.js", [], "send"),
     "transcricoes": ("/transcricoes", "card-transcriptions", "js/pages/transcricoes.js",
                      ["viewer-overlay"], "transcriptions"),
     "publicas": ("/publicas", "card-transcriptions", "js/pages/transcricoes.js",

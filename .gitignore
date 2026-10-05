@@ -43,3 +43,6 @@ downloads/
 .env
 .env.*
 !.env.example
+
+# Base de conhecimento de teste (run-test-server.sh)
+.kb-teste/

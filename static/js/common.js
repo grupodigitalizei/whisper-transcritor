@@ -2582,20 +2582,22 @@ async function sendFile(file, model, language, taskType, filterFillers, folder =
       try { const errData = await res.json(); msg = errData.detail || ''; } catch {}
       hideProgress();
       showToast(`Erro ao enviar "${file.name}"${msg ? ': ' + msg : ''}.`, 'error');
-      return;
+      return false;
     }
     const data = await res.json();
     if (!data.task_id) {
       hideProgress();
       showToast(`Erro ao enviar "${file.name}": resposta inválida do servidor.`, 'error');
-      return;
+      return false;
     }
     // Reload history immediately so item appears in table as "Aguardando"
     await loadHistory();
     pollProgressForRow(data.task_id, data.filename || file.name);
+    return true;
   } catch {
     hideProgress();
     showToast(`Erro ao enviar "${file.name}".`, 'error');
+    return false;
   } finally {
     _uploadEnd();
   }

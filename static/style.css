@@ -2669,3 +2669,32 @@ body[data-role="public"] .nav-group-label.group-empty-for-public { display: none
 .preview-aviso { font-size:13px; color:var(--slate-500); text-align:center; padding:24px 0; }
 .preview-acoes { display:flex; justify-content:flex-end; margin-top:14px;
                  padding-top:14px; border-top:1px solid var(--slate-100); }
+
+/* ── /enviar: uma coluna, alvos de toque >= 44px, sem rolagem horizontal ── */
+.send-body { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.send-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.send-urls { height: auto; min-height: 96px; padding: 10px 12px; resize: vertical; line-height: 1.5;
+             font-family: ui-monospace, monospace; font-size: 13px; }
+.send-file { width: 100%; min-height: 44px; font-size: 14px; max-width: 100%; }
+.send-check { display: flex; align-items: center; gap: 12px; min-height: 44px; font-size: 14px;
+              color: var(--slate-800); cursor: pointer; }
+.send-check input { width: 22px; height: 22px; flex: none; }
+.send-two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.send-submit { min-height: 48px; width: 100%; font-size: 15px; }
+.send-list { padding: 8px 16px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.send-empty { font-size: 13px; color: var(--slate-500); padding: 8px 0; }
+.send-item { border: 1px solid var(--slate-200); border-radius: var(--r-md); padding: 12px; min-width: 0;
+             display: flex; flex-direction: column; gap: 8px; }
+.send-item-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.send-item-name { font-weight: 600; font-size: 14px; overflow-wrap: anywhere; min-width: 0; flex: 1 1 160px; }
+.send-item-meta { font-size: 12px; color: var(--slate-500); overflow-wrap: anywhere; }
+.send-item-path { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.send-item-path code { overflow-wrap: anywhere; word-break: break-all; min-width: 0; flex: 1 1 180px; }
+.send-item-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.send-item-actions .btn, .send-item-path .btn { min-height: 44px; min-width: 44px; text-decoration: none;
+  display: inline-flex; align-items: center; justify-content: center; }
+@media (max-width: 480px) {
+  .send-two { grid-template-columns: 1fr; }
+  .send-item-actions .btn { flex: 1 1 100%; }
+  .send-body { padding-left: 16px; padding-right: 16px; }
+}

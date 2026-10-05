@@ -1398,6 +1398,7 @@ app = FastAPI(title="Whisper Transcritor", lifespan=_lifespan)
 # /publicas usa o mesmo template e o mesmo script de /transcricoes: a visibilidade
 # é a rota.
 _PAGES = {
+    "enviar": ("/enviar", "Enviar", True, "enviar"),
     "transcricoes": ("/transcricoes", "Transcrições", False, "transcricoes"),
     "publicas": ("/publicas", "Transcrições Públicas", True, "transcricoes"),
     "armazenamento": ("/armazenamento", "Armazenamento", True, "armazenamento"),
@@ -1409,7 +1410,7 @@ _PAGES = {
 }
 # Aba do antigo SPA -> página que a substituiu. O nav usa a rota limpa e o
 # "/?aba=<tab>" antigo (links e favoritos) redireciona para ela.
-_TAB_TO_PAGE = {"transcriptions": "transcricoes", "public": "publicas",
+_TAB_TO_PAGE = {"send": "enviar", "transcriptions": "transcricoes", "public": "publicas",
                 "storage": "armazenamento", "compress": "comprimir",
                 "subs": "assinaturas", "social": "redes-sociais",
                 "advanced": "download", "media": "biblioteca"}
@@ -1421,6 +1422,8 @@ _PAGES_WITH_SEARCH = {"transcricoes", "publicas"}
 
 # Ícones do menu lateral (mesmos SVGs de antes, agora escritos uma vez só).
 _NAV_ICONS = {
+    'send': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>'),
     'transcriptions': (
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>'),
     'public': (
@@ -1447,6 +1450,7 @@ def _nav_item(tab, label, card, admin_only=False):
 
 _NAV = [
     {"label": "Meu acervo", "empty_for_public": False, "items": [
+        _nav_item("send", "Enviar", "card-send", True),
         _nav_item("transcriptions", "Transcrições", "card-transcriptions"),
         _nav_item("public", "Transcrições Públicas", "card-transcriptions", True),
         _nav_item("media", "Biblioteca de Mídia", "card-media"),
