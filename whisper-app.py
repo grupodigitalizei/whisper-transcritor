@@ -237,40 +237,49 @@ def _safe_remove(path: str) -> None:
     try: os.remove(path)
     except OSError: pass
 
-def _validate_media_url(url: str) -> str:
-    """Validate a user-supplied media URL before handing it to yt-dlp.
-    Only http/https, must have a hostname, and blocks obvious SSRF targets
-    (localhost, link-local, private ranges) — audit finding #10. Returns the
-    trimmed URL or raises HTTPException(400)."""
+def _ip_interno(ip_txt: str) -> bool:
+    """True se o IP não é roteável na internet pública."""
+    try:
+        ip = ipaddress.ip_address(ip_txt)
+    except ValueError:
+        return False
+    # is_global cobre o que os testes soltos abaixo cobriam e mais: CGNAT,
+    # 0.0.0.0/8, 6to4/Teredo mapeando para privado, etc. Nega tudo que não
+    # é roteável na internet pública.
+    return (not ip.is_global) or ip.is_loopback or ip.is_private \
+        or ip.is_link_local or ip.is_reserved or ip.is_multicast
+
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+def _checar_url_publica(url: str, *, esquemas=("http", "https"),
+                        permitir_loopback: bool = False) -> str:
+    """Núcleo anti-SSRF (audit finding #10), compartilhado por mídia e webhook.
+    Só aceita os `esquemas` dados, exige hostname e nega localhost, .local,
+    .internal, IPs internos e hostnames que resolvem para endereço interno.
+    `permitir_loopback` deixa passar localhost/127.0.0.1/::1 (só desenvolvimento).
+    Devolve a URL sem espaços ou levanta ValueError com a mensagem para o usuário."""
     url = (url or "").strip()
     parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise HTTPException(400, "URL inválida: use http:// ou https://")
+    if parsed.scheme not in esquemas:
+        raise ValueError("URL inválida: use " + " ou ".join(f"{e}://" for e in esquemas))
     host = parsed.hostname
     if not host:
-        raise HTTPException(400, "URL inválida: host ausente")
+        raise ValueError("URL inválida: host ausente")
     low = host.lower()
+    if permitir_loopback and low in _LOOPBACK_HOSTS:
+        return url
     if low == "localhost" or low.endswith(".local") or low.endswith(".internal"):
-        raise HTTPException(400, "URL não permitida (host interno)")
-
-    def _interno(ip_txt: str) -> bool:
-        try:
-            ip = ipaddress.ip_address(ip_txt)
-        except ValueError:
-            return False
-        # is_global cobre o que os testes soltos abaixo cobriam e mais: CGNAT,
-        # 0.0.0.0/8, 6to4/Teredo mapeando para privado, etc. Nega tudo que não
-        # é roteável na internet pública.
-        return (not ip.is_global) or ip.is_loopback or ip.is_private \
-            or ip.is_link_local or ip.is_reserved or ip.is_multicast
+        raise ValueError("URL não permitida (host interno)")
 
     # 1. IP escrito na própria URL (http://169.254.169.254/...): decide na hora.
     try:
-        if _interno(low):
-            raise HTTPException(400, "URL não permitida (endereço interno)")
-        return url  # era um IP literal público — nada a resolver
+        ipaddress.ip_address(low)
     except ValueError:
         pass  # não é IP literal; é um hostname → resolve abaixo
+    else:
+        if _ip_interno(low):
+            raise ValueError("URL não permitida (endereço interno)")
+        return url  # era um IP literal público — nada a resolver
 
     # 2. Hostname: RESOLVE e nega se QUALQUER registro apontar para dentro.
     # Sem isto, `evil.com` com um A record para 169.254.169.254 (metadados da
@@ -281,11 +290,45 @@ def _validate_media_url(url: str) -> str:
     try:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror:
-        raise HTTPException(400, "URL não permitida (host não resolve)")
+        raise ValueError("URL não permitida (host não resolve)")
     for fam, _t, _p, _c, sockaddr in infos:
-        if _interno(sockaddr[0]):
-            raise HTTPException(400, "URL não permitida (host resolve para endereço interno)")
+        if _ip_interno(sockaddr[0]):
+            raise ValueError("URL não permitida (host resolve para endereço interno)")
     return url
+
+def _validate_media_url(url: str) -> str:
+    """Validate a user-supplied media URL before handing it to yt-dlp.
+    Only http/https, must have a hostname, and blocks obvious SSRF targets
+    (localhost, link-local, private ranges) — audit finding #10. Returns the
+    trimmed URL or raises HTTPException(400)."""
+    try:
+        return _checar_url_publica(url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+WEBHOOK_URL_MAX = 2048
+
+def _webhook_insecure_local() -> bool:
+    """Flag de desenvolvimento: permite http:// só para loopback."""
+    return os.environ.get("WHISPER_WEBHOOK_ALLOW_INSECURE_LOCAL", "").strip() == "1"
+
+def _validate_webhook_url(url: str) -> str:
+    """URL de destino de webhook: https, sem credenciais embutidas, até 2048
+    caracteres e sem apontar para rede interna (nem depois de resolver o DNS).
+    Com WHISPER_WEBHOOK_ALLOW_INSECURE_LOCAL=1, http:// vale apenas para
+    127.0.0.1/localhost/[::1]. Levanta ValueError (quem chama decide o HTTP)."""
+    url = (url or "").strip()
+    if len(url) > WEBHOOK_URL_MAX:
+        raise ValueError(f"URL muito longa (máximo {WEBHOOK_URL_MAX} caracteres)")
+    parsed = urlparse(url)
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise ValueError("URL inválida: não use usuário/senha na URL")
+    if _webhook_insecure_local():
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme == "http" and host not in _LOOPBACK_HOSTS:
+            raise ValueError("URL inválida: use https://")
+        return _checar_url_publica(url, esquemas=("https", "http"), permitir_loopback=True)
+    return _checar_url_publica(url, esquemas=("https",))
 
 def _host_allows_cookies(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
