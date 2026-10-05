@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Harness do desenhista de slides</title>
+<style>
+  body{margin:0;padding:16px;background:#e5e7eb;font:14px system-ui,sans-serif;color:#111}
+  h2{margin:18px 0 8px;font-size:15px}
+  .grid{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}
+  .cell small{display:block;margin-bottom:4px}
+</style>
+</head>
+<body>
+<div id="status">carregando…</div>
+<h2>7 estilos × 3 formatos</h2><div id="styles" class="grid"></div>
+<h2>Modos de imagem (estilo dark, 4:5)</h2><div id="modes" class="grid"></div>
+<h2>Editável (título selecionado), colab, destaque</h2><div id="edit" class="grid"></div>
+<script src="../../static/carousel-slide.js"></script>
+<script>
+(function () {
+  var errors = [];
+  window.addEventListener('error', function (e) { errors.push(String(e.message)); });
+  // imagem de exemplo: gradiente desenhado em canvas
+  var cv = document.createElement('canvas'); cv.width = 900; cv.height = 900;
+  var g = cv.getContext('2d'), gr = g.createLinearGradient(0, 0, 900, 900);
+  gr.addColorStop(0, '#2563eb'); gr.addColorStop(.5, '#f59e0b'); gr.addColorStop(1, '#db2777');
+  g.fillStyle = gr; g.fillRect(0, 0, 900, 900);
+  g.fillStyle = 'rgba(255,255,255,.35)'; g.beginPath(); g.arc(450, 380, 220, 0, 7); g.fill();
+  var IMG = cv.toDataURL('image/png');
+  var CS = window.CarouselSlide, ST = CS.STYLES_FALLBACK;
+  var slide = {
+    id: 'a1b2c3d4', kind: 'capa', highlight: 'segredo',
+    title: 'O segredo que ninguém conta sobre ler mais',
+    body: 'Três hábitos simples mudaram minha rotina.\nComece hoje com 10 minutos #leitura #hábitos',
+    image: 'foto.png', design: { bodyHighlights: ['10 minutos'] }
+  };
+  var ident = { name: 'Maria Souza', handle: 'mariasouza', avatar: null };
+  function ctx(style, fmt, extra) {
+    var o = { style: ST[style], styleName: style, format: fmt, index: 1, total: 7, identity: ident,
+      collab: { enabled: false }, assetUrl: function () { return IMG; }, editable: false };
+    for (var k in (extra || {})) o[k] = extra[k];
+    return o;
+  }
+  function cell(parent, label, s, c, w) {
+    var d = document.createElement('div'); d.className = 'cell';
+    var l = document.createElement('small'); l.textContent = label; d.appendChild(l);
+    parent.appendChild(d); CS.mountScaled(d, s, c, w);
+    // mountScaled limpa o container: recoloca o rótulo
+    d.insertBefore(l, d.firstChild);
+  }
+  Object.keys(ST).forEach(function (n) {
+    ['4:5', '1:1', '9:16'].forEach(function (f) { cell(document.getElementById('styles'), n + ' ' + f, slide, ctx(n, f), 200); });
+  });
+  ['half', 'bottom', 'full', 'square', 'card', 'none'].forEach(function (m) {
+    var s = Object.assign({}, slide, { design: { imageMode: m } });
+    cell(document.getElementById('modes'), m, s, ctx('dark', '4:5'), 220);
+  });
+  cell(document.getElementById('edit'), 'editável: título selecionado', slide,
+    ctx('editorial', '4:5', { editable: { selected: 'title', onSelect: function () {}, onCommit: function () {} } }), 300);
+  cell(document.getElementById('edit'), 'colab two_names + titleTextStyles', Object.assign({}, slide, { design: { titleTextStyles: [{ start: 0, end: 9, scale: 1.3 }], align: 'center' } }),
+    ctx('moderno', '4:5', { collab: { enabled: true, name: 'João Lima', handle: 'joaol', mode: 'two_names', scope: 'all' } }), 300);
+  cell(document.getElementById('edit'), 'corpo selecionado (alça)', slide,
+    ctx('minimalista', '4:5', { editable: { selected: 'body', onSelect: function () {}, onCommit: function () {} } }), 300);
+  document.getElementById('status').textContent = 'ok slides=' + document.querySelectorAll('[data-carousel-slide]').length + ' erros=' + errors.length;
+  window.__harness = { errors: errors };
+})();
+</script>
+</body>
+</html>

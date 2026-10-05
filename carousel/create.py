@@ -1,0 +1,315 @@
+"""Orquestra a criação de um carrossel (§3 do plano): ler -> preparar -> roteiro -> salvar -> abrir.
+
+run_create(job, req) roda dentro de um job (carousel.jobs). Nunca loga texto do
+usuário em nível info e nunca inclui chaves em mensagens.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import tempfile
+
+from . import frames, images, jobs, store
+from .jobs import Cancelled
+from .source import (MAX_PHOTOS, MSG_LINK_FALHOU, CreateRequest, SourceError, build_text,
+                     check_enough, fetch_link, load_library_transcript, prepare_photos,
+                     transcribe_media)
+from .styles import distribute
+from .writer import gerar_ou_manual, montar_documento, roteiro_manual
+
+__all__ = ["CreateRequest", "run_create"]
+
+log = logging.getLogger("carousel.create")
+
+
+def _clean(e: Exception) -> str:
+    msg = re.sub(r"sk-ant-[\w-]+", "***", str(e) or type(e).__name__)
+    return msg[:500]
+
+
+def _put(src: str, dest: str) -> None:
+    """Hardlink quando possível, senão cópia."""
+    try:
+        os.link(src, dest)
+    except OSError:
+        shutil.copy2(src, dest)
+
+
+def _add_warning(cid: str, msg: str) -> None:
+    def fn(d):
+        src = d.setdefault("source", {})
+        src.setdefault("warnings", []).append(msg)
+    store.patch_server(cid, fn)
+
+
+def run_create(job, req: CreateRequest) -> str:
+    tmp = tempfile.mkdtemp(prefix="carousel-src-")
+    try:
+        return _run(job, req, tmp, lambda c: _set_cid(job, c))
+    except Cancelled:
+        if job.carousel_id:
+            try:
+                store.delete(job.carousel_id)
+            except Exception:  # noqa: BLE001
+                log.warning("não consegui apagar o carrossel cancelado")
+        raise
+    except Exception as e:  # noqa: BLE001
+        cid = job.carousel_id
+        if cid:
+            msg = _clean(e)
+            try:
+                def fn(d):
+                    d["status"] = "erro"
+                    d["error"] = msg
+                store.patch_server(cid, fn)
+            except Exception:  # noqa: BLE001
+                log.warning("não consegui marcar o carrossel com erro")
+        raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _set_cid(job, cid):
+    job.carousel_id = cid
+
+
+def _run(job, req, tmp, set_cid) -> str:
+    avisos: list[str] = []
+
+    def aviso(msg):
+        avisos.append(msg)
+        job.warn(msg)
+
+    # ── 1. ler ────────────────────────────────────────────────────────────
+    job.step("ler")
+    req.validate()
+    texto_colado = (req.text or "").strip()
+    video = req.video_path or None
+    audio = req.audio_path or None
+    fotos = [p for p in (req.photo_paths or []) if p]
+    legenda, titulo_link = "", ""
+    tem_midia_enviada = bool(video or audio)
+    outro_conteudo = bool(texto_colado or fotos or req.transcript_from)
+
+    if (req.reel_url or "").strip() and not tem_midia_enviada:
+        try:
+            r = fetch_link(req.reel_url.strip(), os.path.join(tmp, "dl"))
+            video = r["videos"][0] if r["videos"] else None
+            audio = r["audios"][0] if (r["audios"] and not video) else None
+            fotos = (fotos + r["photos"]) if not video else fotos
+            legenda, titulo_link = r["caption"], r["title"]
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if not outro_conteudo:
+                raise SourceError(_clean(e)) from e
+            aviso(MSG_LINK_FALHOU if texto_colado else
+                  "Não consegui baixar o link; usei o restante do conteúdo.")
+    if len(fotos) > MAX_PHOTOS:
+        aviso(f"Usei só as primeiras {MAX_PHOTOS} fotos.")
+        fotos = fotos[:MAX_PHOTOS]
+
+    biblioteca = ""
+    if req.transcript_from:
+        biblioteca = load_library_transcript(req.transcript_from)
+    job.check_cancel()
+
+    # ── 2. preparar ───────────────────────────────────────────────────────
+    job.step("preparar")
+    transcrito = ""
+    alvo = video or audio
+    if alvo:
+        try:
+            transcrito = transcribe_media(alvo, req.whisper_model, req.whisper_language, job)
+        except Exception as e:  # noqa: BLE001
+            if not (texto_colado or fotos or biblioteca or legenda):
+                raise SourceError(f"Não consegui transcrever: {_clean(e)}") from e
+            aviso("Não consegui transcrever o vídeo/áudio; usei o restante do conteúdo.")
+        job.check_cancel()   # a transcrição não é interrompida; o resultado é descartado aqui
+    transcricao = "\n\n".join(t for t in (biblioteca, transcrito) if t)
+    imgs_b64, av = prepare_photos(fotos, os.path.join(tmp, "llm")) if fotos else ([], [])
+    for m in av:
+        aviso(m)
+    texto = build_text(transcricao, legenda, texto_colado)
+    check_enough(texto, imgs_b64)
+    job.check_cancel()
+
+    # ── 3. roteiro ────────────────────────────────────────────────────────
+    job.step("roteiro")
+    roteiro, usage, w_writer, manual = gerar_ou_manual(texto, imgs_b64, req.language)
+    if manual:   # modo manual divide o texto cru: sem os rótulos das seções
+        plano = "\n\n".join(t for t in (transcricao, legenda, texto_colado) if t.strip())
+        if plano.strip():
+            roteiro = roteiro_manual(plano, req.language)
+    for w in w_writer:
+        job.warn(w)
+    avisos.extend(w_writer)
+
+    # ── 4. salvar ─────────────────────────────────────────────────────────
+    job.step("salvar")
+    modo = req.image_source
+    provider = None
+    if modo == "print" and not video:
+        aviso("Sem vídeo, não há quadros para usar; o carrossel ficou sem imagens.")
+        modo = "none"
+    elif modo == "manual" and not fotos:
+        aviso("Nenhuma foto enviada; o carrossel ficou sem imagens.")
+        modo = "none"
+    elif modo == "ai":
+        provider = images.get_provider()
+        if not provider.available():
+            aviso("A geração de imagens por IA não está configurada; o carrossel ficou sem imagens.")
+            modo, provider = "none", None
+
+    kinds = [k for k, ok in (("link", bool(req.reel_url and not tem_midia_enviada and
+                                           (legenda or titulo_link or video or audio or fotos))),
+                             ("video", bool(video)), ("audio", bool(audio and not video)),
+                             ("photos", bool(fotos)), ("transcript", bool(biblioteca)),
+                             ("text", bool(texto_colado))) if ok]
+    doc = montar_documento(
+        roteiro, style=req.style, fmt=req.format, image_source=modo, language=req.language,
+        identity={"name": req.name, "handle": req.handle},
+        source={"kinds": kinds, "transcript_chars": len(transcricao)},
+        usage=usage, warnings=avisos, manual=manual, reel_url=(req.reel_url or None))
+    cid = store.create(doc)
+    set_cid(cid)
+    job.check_cancel()
+
+    _save_inputs(cid, video, audio, fotos, transcricao, texto_colado, legenda)
+
+    n = len(doc["slides"])
+    mapa: dict[int, str] = {}   # índice do slide -> nome do asset
+    post_warns: list[str] = []
+    if modo == "print":
+        try:
+            frs = frames.extract_best(video, store.assets_dir(cid), k=3)
+            for i, fr in zip(distribute(n, len(frs)), frs):
+                mapa[i] = fr["name"]
+        except Exception as e:  # noqa: BLE001
+            log.warning("quadros não extraídos: %s", type(e).__name__)
+            post_warns.append("Não consegui extrair quadros do vídeo; o carrossel ficou sem imagens.")
+            modo = "none"
+    elif modo == "manual":
+        mapa.update(_save_photos(cid, fotos[:n], tmp, post_warns))
+    avatar_nome = _save_avatar(cid, req.avatar_path, post_warns)
+    job.check_cancel()
+
+    for w in post_warns:
+        job.warn(w)
+
+    def aplicar(d):
+        slides = d.get("slides") or []
+        for i, sl in enumerate(slides):
+            if modo in ("print", "manual"):
+                if i in mapa:
+                    sl["image"] = mapa[i]
+                    if modo == "print":
+                        sl.setdefault("design", {})["imageOffsetY"] = 50
+                else:
+                    sl.setdefault("design", {})["imageMode"] = "none"
+        d["image_source"] = modo
+        if avatar_nome:
+            d.setdefault("identity", {})["avatar"] = avatar_nome
+        if post_warns:
+            d.setdefault("source", {}).setdefault("warnings", []).extend(post_warns)
+        if modo == "ai":
+            d["status"] = "gerando_imagens"
+            d["image_progress"] = {"done": 0, "total": len(slides), "errors": 0}
+    store.patch_server(cid, aplicar)
+
+    # ── 5. abrir ──────────────────────────────────────────────────────────
+    job.step("abrir")
+    result = {"carousel_id": cid}
+    if modo == "ai":
+        result["images_job"] = _start_ai(cid, provider)
+    else:
+        store.patch_server(cid, lambda d: d.update(status="pronto", error=None))
+    job.result = result
+    return cid
+
+
+def _save_inputs(cid, video, audio, fotos, transcricao, texto, legenda):
+    d = store.inputs_dir(cid)
+    for src, base in ((video, "video"), (audio, "audio")):
+        if src and os.path.isfile(src):
+            _put(src, os.path.join(d, base + os.path.splitext(src)[1].lower()))
+    for i, p in enumerate(fotos, 1):
+        if os.path.isfile(p):
+            _put(p, os.path.join(d, f"photo-{i:02d}{os.path.splitext(p)[1].lower()}"))
+    for nome, corpo in (("transcript.txt", transcricao), ("texto.txt", texto), ("legenda.txt", legenda)):
+        if corpo:
+            with open(os.path.join(d, nome), "w", encoding="utf-8") as fh:
+                fh.write(corpo)
+
+
+def _asset_bytes(path, tmp, i):
+    """(bytes, ext) da imagem; converte para JPEG se o formato não for aceito."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    ext = store.sniff_image(data)
+    if ext is None:
+        dest = frames.downscale_image(path, os.path.join(tmp, f"conv-{i:02d}.jpg"))
+        with open(dest, "rb") as fh:
+            data = fh.read()
+        ext = "jpg"
+    return data, ext
+
+
+def _save_photos(cid, fotos, tmp, warns) -> dict:
+    mapa = {}
+    for i, p in enumerate(fotos):
+        try:
+            data, ext = _asset_bytes(p, tmp, i)
+            mapa[i] = store.save_asset(cid, data, "up", ext)
+        except Exception as e:  # noqa: BLE001
+            log.warning("foto %d não salva: %s", i + 1, type(e).__name__)
+            warns.append(f"Não consegui usar a foto {i + 1}.")
+    return mapa
+
+
+def _save_avatar(cid, path, warns):
+    if not path:
+        return None
+    try:
+        data, ext = _avatar_bytes(path)
+        return store.save_asset(cid, data, "avatar", ext)
+    except Exception as e:  # noqa: BLE001
+        log.warning("avatar não salvo: %s", type(e).__name__)
+        warns.append("Não consegui usar a foto de perfil.")
+        return None
+
+
+def _avatar_bytes(path):
+    with open(path, "rb") as fh:
+        data = fh.read()
+    ext = store.sniff_image(data)
+    if ext is None:
+        raise ValueError("avatar não é uma imagem aceita")
+    return data, ext
+
+
+def _start_ai(cid, provider) -> str:
+    def target(j):
+        try:
+            images.generate_missing(
+                j, cid, get_doc=store.get, patch=store.patch_server,
+                save_asset=lambda c, data, ext: store.save_asset(c, data, "ai", ext),
+                provider=provider)
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            msg = _clean(e)
+
+            def fn(d):
+                d["status"] = "pronto"
+                p = dict(d.get("image_progress") or {})
+                p["error"] = msg
+                d["image_progress"] = p
+            try:
+                store.patch_server(cid, fn)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+    return jobs.start("images", target, carousel_id=cid)
