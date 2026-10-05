@@ -62,11 +62,19 @@ except Exception:
     SOCIAL_MULTI_OK = False
     SOCIAL_COMMENTS_OK = False
 import auth
-from fastapi import FastAPI, File, UploadFile, HTTPException, Form, BackgroundTasks, Request
+import apikeys          # chaves de API (bearer) da API pública v1
+from fastapi import APIRouter, Depends, FastAPI, File, UploadFile, HTTPException, Form, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse, \
                               RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.security import HTTPBearer
 from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import (
+    http_exception_handler as fastapi_http_exception_handler,
+    request_validation_exception_handler as fastapi_validation_exception_handler,
+)
 import uvicorn
 import tqdm
 import jinja2
@@ -1390,7 +1398,10 @@ async def _lifespan(_app: FastAPI):
     yield
     subscriptions.stop_poller()
 
-app = FastAPI(title="Whisper Transcritor", lifespan=_lifespan)
+# Schema/Swagger internos desligados: a equipe (login público) veria o schema de
+# TODAS as rotas internas. A documentação pública da API é a /api/v1/docs.
+app = FastAPI(title="Whisper Transcritor", lifespan=_lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
 
 # Rotas que funcionam sem sessão — só o necessário para conseguir logar.
 # ── Páginas (templates Jinja2) ─────────────────────────────────
@@ -1511,20 +1522,131 @@ _OPEN_PATHS = {"/login", "/api/auth/login", "/api/auth/state", "/favicon.ico"}
 def _is_open_path(path: str) -> bool:
     return path in _OPEN_PATHS or path.startswith("/static/")
 
+# ── Envelope de erro da API v1 ─────────────────────────────────
+_V1_ERROR_CODES = {
+    400: "invalid_request", 401: "unauthenticated", 403: "forbidden",
+    404: "not_found", 405: "method_not_allowed", 409: "conflict",
+    413: "payload_too_large", 422: "validation_error", 429: "rate_limited",
+    500: "internal_error", 503: "unavailable",
+}
+
+def _is_v1_path(path: str) -> bool:
+    return path.startswith("/api/v1/")
+
+def _v1_error(status: int, code: "str | None", message: str,
+              headers: "dict | None" = None, request_id: "str | None" = None) -> JSONResponse:
+    """Resposta de erro no formato estável da v1:
+    {"error": {"code", "message", "status", "request_id"}} + X-Request-Id."""
+    rid = request_id or uuid.uuid4().hex
+    h = dict(headers or {})
+    h["X-Request-Id"] = rid
+    return JSONResponse(
+        {"error": {"code": code or _V1_ERROR_CODES.get(status, "error"),
+                   "message": message, "status": status, "request_id": rid}},
+        status_code=status, headers=h)
+
+def _guard_error(path: str, status: int, message: str, code: "str | None" = None,
+                 headers: "dict | None" = None) -> JSONResponse:
+    """Erro do middleware: envelope v1 em /api/v1/*, {"detail"} no resto."""
+    if _is_v1_path(path):
+        return _v1_error(status, code, message, headers)
+    return JSONResponse({"detail": message}, status_code=status, headers=headers)
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_exception_handler(request: Request, exc: StarletteHTTPException):
+    if _is_v1_path(request.url.path):
+        return _v1_error(exc.status_code, None, str(exc.detail), exc.headers)
+    return await fastapi_http_exception_handler(request, exc)
+
+@app.exception_handler(RequestValidationError)
+async def _validation_exception_handler(request: Request, exc: RequestValidationError):
+    if _is_v1_path(request.url.path):
+        erros = exc.errors()
+        resumo = "; ".join(
+            f"{'.'.join(str(x) for x in e.get('loc', ()) if x != 'body')}: {e.get('msg', '')}"
+            for e in erros[:5]) or "Requisição inválida"
+        return _v1_error(422, "validation_error", resumo)
+    return await fastapi_validation_exception_handler(request, exc)
+
+# ── Middleware: bearer (API) + cookie (navegador) ──────────────
+_QUERY_KEY_NAMES = ("api_key", "access_token", "token", "key")
+_V1_CREATE_PATHS = {"/api/v1/transcriptions", "/api/v1/transcriptions/from-url"}
+_BEARER_FORBIDDEN_PREFIXES = ("/api/auth/", "/api/integracoes/")
+_COOKIE_ADMIN_ONLY_PREFIXES = ("/api/v1/", "/api/integracoes/")
+
+def _query_tem_chave(params) -> bool:
+    """Chave de API na query string é recusada: vazaria em log/histórico/proxy."""
+    for nome in _QUERY_KEY_NAMES:
+        for v in params.getlist(nome):
+            if (v or "").startswith("wt_"):
+                return True
+    return False
+
+def _eh_criacao(request: Request) -> bool:
+    if request.method != "POST":
+        return False
+    p = request.url.path.rstrip("/")
+    return p in _V1_CREATE_PATHS or p in ("/api/transcribe", "/api/transcribe-url",
+                                          "/api/transcribe-existing")
+
 @app.middleware("http")
 async def _auth_and_csrf_guard(request: Request, call_next):
-    """Porteiro único: CSRF + autenticação por sessão.
+    """Porteiro único: bearer (API) ou cookie de sessão (navegador).
 
-    CSRF (audit finding #3): em métodos que mudam estado, o Origin/Referer tem
-    que apontar para o próprio host da requisição. O host vem do header Host —
-    o navegador não deixa uma página em evil.com falsificar isso — então o app
-    continua protegido depois de publicado num domínio/túnel, sem precisar
-    manter uma lista fixa de domínios.
+    Bearer: qualquer header Authorization leva SÓ pelo caminho da chave — o
+    cookie é ignorado, sem fallback, então um bearer inválido nunca vira sessão.
+    Dispensar o CSRF aqui é seguro: o navegador não envia Authorization
+    cross-site sem preflight CORS, e o app não tem CORS.
 
-    Autenticação: sem cookie de sessão válido, nada é servido além de /login e
-    dos estáticos. Não existe liberação por IP de propósito — atrás de um túnel
+    Cookie — CSRF (audit finding #3): em métodos que mudam estado, o
+    Origin/Referer tem que apontar para o próprio host da requisição. O host vem
+    do header Host — o navegador não deixa uma página em evil.com falsificar
+    isso — então o app continua protegido depois de publicado num
+    domínio/túnel, sem precisar manter uma lista fixa de domínios.
+
+    Autenticação: sem credencial válida, nada é servido além de /login e dos
+    estáticos. Não existe liberação por IP de propósito — atrás de um túnel
     (Tailscale Funnel) TODO request chega como 127.0.0.1, então confiar no IP
     daria acesso de administrador para a internet inteira."""
+    path = request.url.path
+    request.state.api_key_id = None
+
+    if _query_tem_chave(request.query_params):
+        return _guard_error(path, 400, "Chave de API na URL não é aceita; "
+                            "envie no header Authorization: Bearer.", "invalid_request")
+
+    authz = request.headers.get("authorization")
+    if authz is not None:
+        bearer_hdr = {"WWW-Authenticate": "Bearer"}
+        if not path.startswith("/api/"):
+            return _guard_error(path, 401, "Credencial inválida.", None, bearer_hdr)
+        scheme, _, cred = authz.partition(" ")
+        if scheme.lower() != "bearer":
+            return _guard_error(path, 401, "Use Authorization: Bearer <chave>.", None, bearer_hdr)
+        kid = apikeys.verify(cred.strip())
+        if kid is None:
+            espera = apikeys.invalid_locked_for()
+            if espera:
+                return _guard_error(path, 429, "Muitas chaves inválidas. Aguarde e tente de novo.",
+                                    "rate_limited", {"Retry-After": str(espera)})
+            apikeys.record_invalid()
+            return _guard_error(path, 401, "Chave de API inválida ou revogada.", None, bearer_hdr)
+        if path.startswith(_BEARER_FORBIDDEN_PREFIXES):
+            return _guard_error(path, 403, "Esta rota exige a sessão do navegador, não chave de API.")
+        ok, retry = apikeys.check_rate(kid, is_create=_eh_criacao(request))
+        if not ok:
+            return _guard_error(path, 429, "Limite de requisições excedido.",
+                                "rate_limited", {"Retry-After": str(retry)})
+        request.state.role = auth.ROLE_ADMIN
+        request.state.api_key_id = kid
+        resp = await call_next(request)
+        try:
+            apikeys.touch(kid, request.method, path, resp.status_code)
+        except Exception:
+            pass
+        return resp
+
+    # ── fluxo por cookie ──
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
         src = request.headers.get("origin") or request.headers.get("referer")
         if src:
@@ -1533,15 +1655,14 @@ async def _auth_and_csrf_guard(request: Request, call_next):
             if own_host:
                 allowed.add(own_host)
             if urlparse(src).netloc not in allowed:
-                return JSONResponse({"detail": "Origem não permitida (CSRF)"}, status_code=403)
+                return _guard_error(path, 403, "Origem não permitida (CSRF)")
 
     role = auth.role_for_token(request.cookies.get(auth.COOKIE_NAME))
     request.state.role = role
-    path = request.url.path
 
     if role is None and not _is_open_path(path):
         if path.startswith("/api/"):
-            return JSONResponse({"detail": "Não autenticado"}, status_code=401)
+            return _guard_error(path, 401, "Não autenticado")
         return RedirectResponse("/login", status_code=303)
 
     # A aba Redes Sociais é ferramenta de administração (usa a sessão logada do
@@ -1551,6 +1672,10 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     if role != auth.ROLE_ADMIN and path.startswith("/api/social/"):
         return JSONResponse({"detail": "Apenas o administrador pode fazer isso."},
                             status_code=403)
+
+    # API v1 e gerenciamento de integrações: só admin (a equipe nunca).
+    if role != auth.ROLE_ADMIN and path.startswith(_COOKIE_ADMIN_ONLY_PREFIXES):
+        return _guard_error(path, 403, "Apenas o administrador pode fazer isso.")
 
     dest = _page_redirect_for(path, role)
     if dest:
@@ -6011,6 +6136,22 @@ async def api_subscriptions_check(request: Request, sub_id: str):
     return {"ok": True, "message": "Checagem iniciada — o resultado aparece aqui em instantes."}
 
 # ── Entry point ────────────────────────────────────────────────
+# ── API pública v1 ─────────────────────────────────────────────
+# Rotas finas, contrato estável. A autenticação (bearer) e o envelope de erro
+# são do middleware/handlers acima; o HTTPBearer abaixo só declara o
+# securityScheme no OpenAPI (botão "Authorize").
+v1_router = APIRouter(prefix="/api/v1", dependencies=[Depends(HTTPBearer(auto_error=False))])
+
+@v1_router.get("/me")
+async def v1_me(request: Request):
+    """Testa a chave: devolve a identidade dela."""
+    kid = getattr(request.state, "api_key_id", None)
+    nome = next((k.get("name") for k in apikeys.list_keys() if k.get("id") == kid), None)
+    return {"key": {"id": kid, "name": nome}, "version": "1"}
+
+app.include_router(v1_router)
+
+
 def _reexec_into_venv_if_needed() -> None:
     """Garante que o app rode SEMPRE no Python do venv do projeto.
 

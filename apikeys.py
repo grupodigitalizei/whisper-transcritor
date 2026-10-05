@@ -178,11 +178,10 @@ def verify(token: str):
     kid = m.group(1)
     with _lock:
         _ensure_loaded_locked()
-        rec = _keys.get(kid)
-        if rec is None and _mtime() != _file_mtime:
-            # chave criada por outro processo depois do boot
+        if _mtime() != _file_mtime:
+            # outro processo (ex.: script) criou/revogou chave depois do boot
             _merge_from_disk_locked()
-            rec = _keys.get(kid)
+        rec = _keys.get(kid)
         if rec is None or rec.get("revoked_at"):
             return None
         esperado = rec.get("hash", "")

@@ -170,3 +170,13 @@ def test_chave_criada_por_outro_processo_e_vista_sem_reiniciar(ak):
     ak.touch(ak.verify(k1), "GET", "/x", 200)
     ak.flush()
     assert "abcdef12" in json.load(open(ak.KEYS_FILE))
+
+
+def test_revogacao_feita_por_outro_processo_vale_sem_reiniciar(ak):
+    rec, chave = ak.create_key("a")
+    assert ak.verify(chave)
+    dados = json.load(open(ak.KEYS_FILE))
+    dados[rec["id"]]["revoked_at"] = time.time()
+    ak.auth._atomic_write_json(ak.KEYS_FILE, dados)
+    os.utime(ak.KEYS_FILE, (time.time() + 5, time.time() + 5))
+    assert ak.verify(chave) is None
