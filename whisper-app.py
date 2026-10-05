@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Whisper Transcritor — FastAPI + HTML frontend"""
 from __future__ import annotations
-import asyncio, os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools
+import asyncio, hashlib, os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools
 from urllib.parse import urlparse, quote, urljoin, urlencode
 from html.parser import HTMLParser
 from html import unescape as html_unescape
@@ -64,11 +64,14 @@ except Exception:
 import auth
 import apikeys          # chaves de API (bearer) da API pública v1
 import webhooks         # webhooks da API: assinatura, fila e retentativas
-from fastapi import APIRouter, Depends, FastAPI, File, UploadFile, HTTPException, Form, BackgroundTasks, Request
+from fastapi import APIRouter, Depends, FastAPI, File, Header, Query, UploadFile, HTTPException, Form, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse, \
                               RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer
+from fastapi.openapi.utils import get_openapi
+from fastapi.openapi.docs import get_swagger_ui_html
+from pydantic import BaseModel, ConfigDict
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.exceptions import RequestValidationError
@@ -1615,7 +1618,7 @@ def _guard_error(path: str, status: int, message: str, code: "str | None" = None
 @app.exception_handler(StarletteHTTPException)
 async def _http_exception_handler(request: Request, exc: StarletteHTTPException):
     if _is_v1_path(request.url.path):
-        return _v1_error(exc.status_code, None, str(exc.detail), exc.headers)
+        return _v1_error(exc.status_code, getattr(exc, "code", None), str(exc.detail), exc.headers)
     return await fastapi_http_exception_handler(request, exc)
 
 @app.exception_handler(RequestValidationError)
@@ -1641,6 +1644,20 @@ def _query_tem_chave(params) -> bool:
             if (v or "").startswith("wt_"):
                 return True
     return False
+
+def _v1_upload_grande(request: Request) -> "JSONResponse | None":
+    """413 cedo, pelo Content-Length, ANTES de o multipart ser lido e gravado."""
+    if request.method != "POST" or request.url.path.rstrip("/") != "/api/v1/transcriptions":
+        return None
+    try:
+        cl = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        return None
+    if cl > MAX_UPLOAD_BYTES + 1024 * 1024:
+        return _v1_error(413, "payload_too_large",
+                         f"O envio excede o limite de {MAX_UPLOAD_BYTES // (1024 * 1024)} MB. "
+                         "Para arquivos grandes use POST /api/v1/transcriptions/from-url.")
+    return None
 
 def _eh_criacao(request: Request) -> bool:
     if request.method != "POST":
@@ -1699,6 +1716,9 @@ async def _auth_and_csrf_guard(request: Request, call_next):
                                 "rate_limited", {"Retry-After": str(retry)})
         request.state.role = auth.ROLE_ADMIN
         request.state.api_key_id = kid
+        grande = _v1_upload_grande(request)
+        if grande is not None:
+            return grande
         resp = await call_next(request)
         try:
             apikeys.touch(kid, request.method, path, resp.status_code)
@@ -1741,6 +1761,9 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     if dest:
         return RedirectResponse(dest, status_code=303)
 
+    grande = _v1_upload_grande(request)
+    if grande is not None:
+        return grande
     return await call_next(request)
 
 def _cookie_is_secure(request: Request) -> bool:
@@ -4256,6 +4279,17 @@ async def api_transcribe_batch(
 _AUDIO_EXT_SET = {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".wma", ".flac"}
 
 def _retry_item(filename: str) -> dict:
+    """Re-enfileira e mantém o job da API (se houver) apontando para a task nova,
+    para o webhook continuar valendo depois do retry."""
+    res = _retry_item_core(filename)
+    try:
+        if res.get("kind") == "transcribe" and res.get("task_id"):
+            _api_jobs_retask(_safe_filename(filename), res["task_id"])
+    except Exception as exc:   # noqa: BLE001
+        print(f"[api] retask do job falhou: {exc}")
+    return res
+
+def _retry_item_core(filename: str) -> dict:
     filename = _safe_filename(filename)
     # Dois retries no mesmo arquivo lançavam DUAS threads gravando no mesmo
     # destino: _save_result_files usa open(...,"w") sem lock, então o resultado
@@ -6280,6 +6314,37 @@ def _api_jobs_remove(job_id: str) -> None:
             _api_task_index.pop(j.get("task_id"), None)
             _api_jobs_save_locked()
 
+def _api_jobs_remove_file(file: str) -> None:
+    """O item foi apagado: tira do registro todo job que apontava para ele."""
+    with _api_jobs_lock:
+        _api_jobs_load_locked()
+        ids = [i for i, j in _api_jobs_state["jobs"].items() if j.get("file") == file]
+        for i in ids:
+            j = _api_jobs_state["jobs"].pop(i)
+            _api_task_index.pop(j.get("task_id"), None)
+        if ids:
+            _api_jobs_save_locked()
+
+def _api_jobs_retask(file: str, new_task_id: str) -> None:
+    """Retry criou um task_id novo: o(s) job(s) do arquivo passam a segui-lo e
+    voltam a poder avisar (notified zerado). Se a task nova já terminou antes
+    do registro, dispara o aviso (idempotente pelo flag `notified`)."""
+    achou = False
+    with _api_jobs_lock:
+        _api_jobs_load_locked()
+        for jid, j in _api_jobs_state["jobs"].items():
+            if j.get("file") == file:
+                _api_task_index.pop(j.get("task_id"), None)
+                j["task_id"] = new_task_id
+                j["notified"] = None
+                j["finished_at"] = None
+                _api_task_index[new_task_id] = jid
+                achou = True
+        if achou:
+            _api_jobs_save_locked()
+    if achou and _get_task(new_task_id).get("status") in _TERMINAL_STATES:
+        _api_job_terminal(new_task_id)
+
 def _api_jobs_rename(old_file: str, new_file: str) -> None:
     """Compressão trocou o nome do arquivo: os jobs acompanham. Nunca levanta."""
     try:
@@ -6318,17 +6383,21 @@ def _v1_error_obj(status: str, message, started: bool) -> "dict | None":
     return {"code": code, "message": msg}
 
 def _v1_item(file: str, job: "dict | None" = None, task: "dict | None" = None,
-             base: str = "", item_id: "str | None" = None) -> dict:
+             base: str = "", item_id: "str | None" = None,
+             entry: "dict | None" = None, media: "dict | None" = None) -> dict:
     """Representação estável de um item — usada pelo GET de status e pelo
-    payload do webhook. Task viva tem prioridade; senão, history + media."""
+    payload do webhook. Task viva tem prioridade; senão, history + media.
+    `entry`/`media` pré-carregados evitam reler o catálogo a cada item (listagem)."""
     task = task or {}
-    entry = next((h for h in _load_history() if h.get("file") == file), {})
-    media = next((m for m in _load_media() if m.get("file") == file), {})
+    if entry is None:
+        entry = next((h for h in _load_history() if h.get("file") == file), {})
+    if media is None:
+        media = next((m for m in _load_media() if m.get("file") == file), {})
     status = task.get("status") or entry.get("status") or "queued"
     started_ts = task.get("started_at") or entry.get("started_at")
     msg = task.get("error") if task else entry.get("error")
     jid = item_id or entry.get("id") or file
-    self_url = f"{base}/api/v1/transcriptions/{jid}"
+    self_url = f"{base}/api/v1/transcriptions/{quote(str(jid), safe='')}"
     return {
         "id": jid,
         "file": file,
@@ -6430,14 +6499,522 @@ def _api_jobs_reconcile_on_boot() -> None:
 # Rotas finas, contrato estável. A autenticação (bearer) e o envelope de erro
 # são do middleware/handlers acima; o HTTPBearer abaixo só declara o
 # securityScheme no OpenAPI (botão "Authorize").
-v1_router = APIRouter(prefix="/api/v1", dependencies=[Depends(HTTPBearer(auto_error=False))])
+v1_router = APIRouter(
+    prefix="/api/v1",
+    dependencies=[Depends(HTTPBearer(auto_error=False, scheme_name="bearerAuth",
+                                     description="Chave de API: wt_live_…"))])
 
-@v1_router.get("/me")
+class _V1HTTPError(HTTPException):
+    """HTTPException com `code` próprio no envelope de erro da v1."""
+    def __init__(self, status_code: int, code: str, message: str, headers: "dict | None" = None):
+        super().__init__(status_code, message, headers=headers)
+        self.code = code
+
+# Modelos só documentam o contrato no OpenAPI; campos de valor livre são Any.
+class V1ErrorBody(BaseModel):
+    code: str
+    message: str
+    status: int
+    request_id: str
+
+class V1ErrorOut(BaseModel):
+    error: V1ErrorBody
+
+class V1ItemError(BaseModel):
+    code: str
+    message: str
+
+class V1Item(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str
+    file: str
+    name: "str | None" = None
+    status: str
+    phase: "str | None" = None
+    progress: "float | int | None" = None
+    error: "V1ItemError | None" = None
+    folder: str = ""
+    model: "str | None" = None
+    task: "str | None" = None
+    language: "str | None" = None
+    duration: "str | None" = None
+    duration_secs: "float | int | None" = None
+    words: "int | None" = None
+    source: "str | None" = None
+    source_url: "str | None" = None
+    created_at: "str | None" = None
+    started_at: "str | None" = None
+    completed_at: "str | None" = None
+    metadata: "dict | None" = None
+    links: "dict[str, str]"
+
+class V1List(BaseModel):
+    data: "list[V1Item]"
+    total: int
+    limit: int
+    offset: int
+    next_offset: "int | None" = None
+
+class V1UrlIn(BaseModel):
+    url: str
+    model: str = "turbo"
+    language: str = "pt"
+    task: str = "transcribe"
+    folder: str = ""
+    filter_fillers: bool = False
+    webhook_url: "str | None" = None
+    webhook_include_text: "bool | None" = None
+    metadata: "dict | None" = None
+
+class V1FolderIn(BaseModel):
+    path: str
+
+class V1KbFolderIn(BaseModel):
+    folder: str
+    active: bool = True
+
+# O app é carregado por spec_from_file_location (fora de sys.modules): o pydantic
+# não acha os nomes das anotações em string sozinho — resolve com os globals daqui.
+for _m in (V1ErrorBody, V1ErrorOut, V1ItemError, V1Item, V1List, V1UrlIn, V1FolderIn, V1KbFolderIn):
+    _m.model_rebuild(_types_namespace=globals())
+
+_V1_ERRORS = {c: {"model": V1ErrorOut} for c in (400, 401, 403, 404, 409, 413, 422, 429)}
+_V1_STATUSES = ("queued", "processing", "paused", "done", "error", "cancelled")
+_V1_FORMATS = ("txt", "srt", "json", "md", "timestamps")
+_V1_LANG_RE = re.compile(r"^(auto|[a-z]{2,3})$")
+_V1_METADATA_MAX = 8 * 1024
+_V1_IDEM_KEY_RE = re.compile(r"^[\x21-\x7e]{1,255}$")
+
+def _v1_base(request: Request) -> str:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower() \
+            or request.url.scheme
+    host = request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}"
+
+def _v1_check_language(language: str) -> str:
+    language = (language or "").strip().lower()
+    if not _V1_LANG_RE.match(language):
+        raise _V1HTTPError(422, "validation_error",
+                           "language deve ser 'auto' ou um código de 2 a 3 letras (ex.: pt, en).")
+    return language
+
+def _v1_parse_metadata(raw) -> "dict | None":
+    """metadata: objeto JSON de até 8 KB (no multipart chega como string)."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise _V1HTTPError(422, "validation_error", "metadata não é um JSON válido.")
+    if not isinstance(raw, dict):
+        raise _V1HTTPError(422, "validation_error", "metadata deve ser um objeto JSON.")
+    if len(json.dumps(raw, ensure_ascii=False).encode("utf-8")) > _V1_METADATA_MAX:
+        raise _V1HTTPError(422, "validation_error", "metadata excede 8 KB.")
+    return raw
+
+def _v1_webhook_plan(webhook_url, include_text) -> tuple:
+    """(url_para_gravar, include_text). None = usar a URL padrão; "" = sem webhook."""
+    if webhook_url is not None:
+        webhook_url = webhook_url.strip()
+    efetiva = webhook_url
+    if webhook_url:
+        try:
+            webhook_url = _validate_webhook_url(webhook_url)
+        except ValueError as exc:
+            raise _V1HTTPError(400, "invalid_request", f"webhook_url inválida: {exc}")
+        efetiva = webhook_url
+    elif webhook_url is None:
+        efetiva = webhooks.get_config().get("default_url") or ""
+    if efetiva and not webhooks.has_secret():
+        raise _V1HTTPError(409, "webhook_secret_missing",
+                           "Há um webhook configurado, mas nenhum segredo foi gerado. "
+                           "Gere o segredo na tela API e Integrações.")
+    return webhook_url, include_text
+
+def _v1_validate_common(model: str, task: str, language: str, folder: str) -> tuple:
+    _validate_transcribe_params(model, task)
+    language = _v1_check_language(language)
+    folder = _validate_folder_name(folder) if folder else ""
+    return language, folder
+
+def _v1_queue_check() -> None:
+    with _api_jobs_lock:
+        _api_jobs_load_locked()
+        abertos = sum(1 for j in _api_jobs_state["jobs"].values() if not j.get("notified"))
+    if abertos >= apikeys.MAX_QUEUE:
+        raise _V1HTTPError(429, "queue_full",
+                           f"Fila cheia: já há {abertos} transcrições em andamento criadas pela API.",
+                           {"Retry-After": "30"})
+
+# ── Idempotency-Key ──
+def _v1_idem_key(request: Request, header) -> "str | None":
+    if header is None:
+        return None
+    if not _V1_IDEM_KEY_RE.match(header):
+        raise _V1HTTPError(400, "invalid_request",
+                           "Idempotency-Key deve ter de 1 a 255 caracteres ASCII visíveis.")
+    return f"{getattr(request.state, 'api_key_id', None) or 'cookie'}:{header}"
+
+def _v1_fingerprint(*campos) -> str:
+    return hashlib.sha256(json.dumps(campos, ensure_ascii=False, sort_keys=True,
+                                     default=str).encode("utf-8")).hexdigest()
+
+def _v1_idem_begin(k: str, fp: str) -> "str | None":
+    """None = criar; id = repetição legítima (devolve o job existente).
+    Reserva a chave antes de criar, para duas chamadas simultâneas não duplicarem."""
+    now = time.time()
+    with _api_jobs_lock:
+        _api_jobs_load_locked()
+        idem = _api_jobs_state["idem"]
+        rec = idem.get(k)
+        if rec and now - (rec.get("ts") or 0) <= _API_IDEM_TTL_SECS:
+            if rec.get("pending"):
+                if now - rec["ts"] < 60:
+                    raise _V1HTTPError(409, "conflict",
+                                       "Já existe uma requisição em andamento com esta Idempotency-Key.")
+            elif rec.get("fingerprint") != fp:
+                raise _V1HTTPError(409, "idempotency_mismatch",
+                                   "Esta Idempotency-Key já foi usada com um conteúdo diferente.")
+            elif rec.get("job_id") in _api_jobs_state["jobs"]:
+                return rec["job_id"]
+        idem[k] = {"job_id": None, "fingerprint": fp, "ts": now, "pending": True}
+    return None
+
+def _v1_idem_commit(k: str, fp: str, job_id: str) -> None:
+    with _api_jobs_lock:
+        _api_jobs_state["idem"][k] = {"job_id": job_id, "fingerprint": fp, "ts": time.time()}
+        _api_jobs_save_locked()
+
+def _v1_idem_abort(k: "str | None") -> None:
+    if not k:
+        return
+    with _api_jobs_lock:
+        rec = _api_jobs_state["idem"].get(k)
+        if rec and rec.get("pending"):
+            _api_jobs_state["idem"].pop(k, None)
+
+# ── resolução e montagem de itens ──
+def _v1_task_for_file(file: str) -> dict:
+    """Task mais relevante do arquivo: a ativa, senão a mais recente."""
+    with _tasks_lock:
+        achadas = [dict(t) for t in _tasks.values() if t.get("filename") == file]
+    ativas = [t for t in achadas if t.get("status") in _ACTIVE_STATES]
+    return (ativas or achadas or [{}])[-1]
+
+def _api_job_by_file(file: str) -> "tuple[str | None, dict | None]":
+    with _api_jobs_lock:
+        _api_jobs_load_locked()
+        achados = [(i, j) for i, j in _api_jobs_state["jobs"].items() if j.get("file") == file]
+    if not achados:
+        return None, None
+    jid, job = max(achados, key=lambda x: x[1].get("created_at") or 0)
+    return jid, dict(job)
+
+def _v1_resolve(item_id: str) -> tuple:
+    """id público -> (file, job, task). 1) job registrado; 2) UUID de task viva;
+    3) filename de item do history (os criados pela tela também ficam acessíveis).
+    404 se nada bater."""
+    item_id = (item_id or "").strip()
+    nao_achou = _V1HTTPError(404, "not_found", "Transcrição não encontrada.")
+    if not item_id:
+        raise nao_achou
+    job = _api_jobs_get(item_id)
+    if job:
+        task = _get_task(job["task_id"])
+        file = task.get("filename") or job["file"]
+        if not task and not any(h.get("file") == file for h in _load_history()):
+            raise nao_achou
+        return file, job, (task or None)
+    task = _get_task(item_id)
+    if task.get("filename") and (task.get("status") in _ACTIVE_STATES
+                                 or any(h.get("file") == task["filename"] for h in _load_history())):
+        return task["filename"], None, task
+    try:
+        file = _safe_filename(item_id)
+    except HTTPException:
+        raise nao_achou
+    if not any(h.get("file") == file for h in _load_history()):
+        raise nao_achou
+    _jid, job = _api_job_by_file(file)
+    return file, job, (_v1_task_for_file(file) or None)
+
+def _v1_item_for(item_id: str, request: Request) -> dict:
+    file, job, task = _v1_resolve(item_id)
+    return _v1_item(file, job, task, base=_v1_base(request), item_id=item_id)
+
+def _v1_created(request: Request, task_id: str, filename: str, wh_url, wh_inc,
+                metadata, idem_k: "str | None", fp: str, replayed: bool = False) -> JSONResponse:
+    base = _v1_base(request)
+    if not replayed:
+        _api_jobs_register(task_id, filename, task_id, getattr(request.state, "api_key_id", None),
+                           base, wh_url, wh_inc, metadata)
+        if idem_k:
+            _v1_idem_commit(idem_k, fp, task_id)
+        # Corrida: o pipeline pode ter terminado antes do registro existir (o
+        # gancho do _set_task não achou o job). Idempotente pelo flag `notified`.
+        if _get_task(task_id).get("status") in _TERMINAL_STATES:
+            _api_job_terminal(task_id)
+    item = _v1_item_for(task_id, request)
+    headers = {"Location": item["links"]["self"]}
+    if replayed:
+        headers["Idempotent-Replayed"] = "true"
+    return JSONResponse(item, status_code=202, headers=headers)
+
+# ── rotas ──
+@v1_router.get("/me", tags=["Conta"], summary="Testa a chave de API",
+               responses=_V1_ERRORS)
 async def v1_me(request: Request):
-    """Testa a chave: devolve a identidade dela."""
+    """Devolve a identidade da chave usada. Serve para testar a autenticação."""
     kid = getattr(request.state, "api_key_id", None)
     nome = next((k.get("name") for k in apikeys.list_keys() if k.get("id") == kid), None)
     return {"key": {"id": kid, "name": nome}, "version": "1"}
+
+@v1_router.get("/models", tags=["Conta"], summary="Modelos, idiomas e limites",
+               responses=_V1_ERRORS)
+async def v1_models(request: Request):
+    return {
+        "models": sorted(_VALID_MODELS),
+        "tasks": sorted(_VALID_TASKS),
+        "default_model": "turbo",
+        "default_language": "pt",
+        "languages": "auto ou código de 2 a 3 letras (ex.: pt, en, es)",
+        "url_download": bool(YT_DLP_OK),
+        "limits": {
+            "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+            "requests_per_minute": apikeys.RATE_PER_MIN,
+            "creations_per_minute": apikeys.CREATE_PER_MIN,
+            "max_open_jobs": apikeys.MAX_QUEUE,
+            "metadata_max_bytes": _V1_METADATA_MAX,
+        },
+    }
+
+@v1_router.post("/transcriptions", status_code=202, response_model=V1Item,
+                responses=_V1_ERRORS, tags=["Transcrições"],
+                summary="Cria uma transcrição enviando um arquivo")
+async def v1_create_transcription(
+    request: Request,
+    file: UploadFile = File(...),
+    model: str = Form("turbo"),
+    language: str = Form("pt"),
+    task: str = Form("transcribe"),
+    folder: str = Form(""),
+    filter_fillers: bool = Form(False),
+    webhook_url: "str | None" = Form(None),
+    webhook_include_text: "bool | None" = Form(None),
+    metadata: "str | None" = Form(None),
+    idempotency_key: "str | None" = Header(None),
+):
+    """Envia áudio/vídeo (multipart) e enfileira a transcrição. Responde 202 com o
+    item (`id`, `status`, `links`). Acompanhe por polling (5 a 10 s) ou webhook."""
+    language, folder = _v1_validate_common(model, task, language, folder)
+    meta = _v1_parse_metadata(metadata)
+    # O FastAPI troca campo de formulário vazio por None; aqui "" significa
+    # "sem webhook nesta requisição", então lê o valor cru (o form já está em cache).
+    cru = await request.form()
+    if "webhook_url" in cru:
+        webhook_url = str(cru["webhook_url"])
+    wh_url, wh_inc = _v1_webhook_plan(webhook_url, webhook_include_text)
+    idem_k = _v1_idem_key(request, idempotency_key)
+    fp = _v1_fingerprint("upload", file.filename, getattr(file, "size", None), model, language,
+                         task, folder, filter_fillers, wh_url, wh_inc, meta)
+    if idem_k:
+        existente = _v1_idem_begin(idem_k, fp)
+        if existente:
+            return _v1_created(request, existente, "", None, None, None, None, fp, replayed=True)
+    try:
+        _v1_queue_check()
+        res = await api_transcribe(request, BackgroundTasks(), file=file, model=model,
+                                   language=language, task=task,
+                                   filter_fillers="true" if filter_fillers else "false",
+                                   folder=folder)
+    except BaseException:
+        _v1_idem_abort(idem_k)
+        raise
+    return _v1_created(request, res["task_id"], res["filename"], wh_url, wh_inc, meta, idem_k, fp)
+
+@v1_router.post("/transcriptions/from-url", status_code=202, response_model=V1Item,
+                responses=_V1_ERRORS, tags=["Transcrições"],
+                summary="Cria uma transcrição a partir de um link")
+async def v1_create_from_url(
+    request: Request, body: V1UrlIn,
+    idempotency_key: "str | None" = Header(None),
+):
+    """Baixa o áudio de um link (YouTube, Instagram, Google Drive etc.) e transcreve.
+    Para arquivos grandes, prefira este caminho ao upload."""
+    if not YT_DLP_OK:
+        raise _V1HTTPError(503, "unavailable", "O download por link está indisponível neste servidor.")
+    url = _validate_media_url(body.url)     # SSRF; pelo atributo do módulo (monkeypatch nos testes)
+    language, folder = _v1_validate_common(body.model, body.task, body.language, body.folder)
+    meta = _v1_parse_metadata(body.metadata)
+    wh_url, wh_inc = _v1_webhook_plan(body.webhook_url, body.webhook_include_text)
+    idem_k = _v1_idem_key(request, idempotency_key)
+    fp = _v1_fingerprint("url", url, body.model, language, body.task, folder,
+                         body.filter_fillers, wh_url, wh_inc, meta)
+    if idem_k:
+        existente = _v1_idem_begin(idem_k, fp)
+        if existente:
+            return _v1_created(request, existente, "", None, None, None, None, fp, replayed=True)
+    try:
+        _v1_queue_check()
+        _ensure_folder_tree(folder)
+        res = _kickoff_url_transcription(url, body.model, language, body.task,
+                                         body.filter_fillers, folder, visibility=VIS_PRIVATE)
+    except BaseException:
+        _v1_idem_abort(idem_k)
+        raise
+    return _v1_created(request, res["task_id"], res["filename"], wh_url, wh_inc, meta, idem_k, fp)
+
+@v1_router.get("/transcriptions", response_model=V1List, responses=_V1_ERRORS,
+               tags=["Transcrições"], summary="Lista transcrições")
+async def v1_list_transcriptions(
+    request: Request,
+    status: "str | None" = None,
+    folder: "str | None" = None,
+    q: "str | None" = None,
+    created_after: "float | None" = None,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    """Mais recentes primeiro. `folder` inclui as subpastas; `q` busca no nome;
+    `created_after` é um epoch em segundos."""
+    if status is not None and status not in _V1_STATUSES:
+        raise _V1HTTPError(400, "invalid_request", f"status deve ser um de: {', '.join(_V1_STATUSES)}.")
+    pasta = _validate_folder_name(folder) if folder else ""
+    hist = _load_history()
+    media_por_file = {m.get("file"): m for m in _load_media()}
+    with _tasks_lock:
+        tasks_por_file: dict = {}
+        for t in _tasks.values():
+            if t.get("filename"):
+                tasks_por_file[t["filename"]] = dict(t)
+    with _api_jobs_lock:
+        _api_jobs_load_locked()
+        jobs_por_file: dict = {}
+        for jid, j in sorted(_api_jobs_state["jobs"].items(), key=lambda x: x[1].get("created_at") or 0):
+            jobs_por_file[j.get("file")] = (jid, dict(j))
+    termo = (q or "").strip().lower()
+    achados = []
+    for h in hist:
+        f = h.get("file")
+        if not f:
+            continue
+        t = tasks_por_file.get(f)
+        st = (t or {}).get("status") or h.get("status") or "queued"
+        if status and st != status:
+            continue
+        if pasta:
+            hf = h.get("folder") or ""
+            if hf != pasta and not hf.startswith(pasta + "/"):
+                continue
+        if termo and termo not in (h.get("name") or f).lower():
+            continue
+        if created_after is not None and (h.get("queued_at") or 0) < created_after:
+            continue
+        achados.append(h)
+    achados.sort(key=lambda h: h.get("queued_at") or 0, reverse=True)
+    total = len(achados)
+    base = _v1_base(request)
+    pagina = achados[offset:offset + limit]
+    data = []
+    for h in pagina:
+        f = h["file"]
+        jid, job = jobs_por_file.get(f, (None, None))
+        data.append(_v1_item(f, job, tasks_por_file.get(f), base=base, item_id=jid or f,
+                             entry=h, media=media_por_file.get(f) or {}))
+    nxt = offset + len(pagina)
+    return {"data": data, "total": total, "limit": limit, "offset": offset,
+            "next_offset": nxt if nxt < total else None}
+
+@v1_router.get("/transcriptions/{item_id}", response_model=V1Item, responses=_V1_ERRORS,
+               tags=["Transcrições"], summary="Consulta uma transcrição")
+async def v1_get_transcription(item_id: str, request: Request):
+    return _v1_item_for(item_id, request)
+
+@v1_router.get("/transcriptions/{item_id}/result", responses=_V1_ERRORS,
+               tags=["Transcrições"], summary="Texto, texto com tempos e SRT")
+async def v1_get_result(item_id: str, request: Request):
+    file, job, task = _v1_resolve(item_id)
+    item = _v1_item(file, job, task, item_id=item_id)
+    if item["status"] != "done":
+        raise _V1HTTPError(404, "not_found", "O resultado ainda não está pronto.")
+    res = _load_result_files(file)
+    if res is None:
+        raise _V1HTTPError(404, "not_found", "Resultado não encontrado.")
+    return res
+
+@v1_router.get("/transcriptions/{item_id}/files/{fmt}", responses=_V1_ERRORS,
+               tags=["Transcrições"], summary="Baixa um arquivo (txt, srt, json, md, timestamps)")
+async def v1_get_file(item_id: str, fmt: str, request: Request):
+    if fmt not in _V1_FORMATS:
+        raise _V1HTTPError(400, "invalid_request", f"fmt deve ser um de: {', '.join(_V1_FORMATS)}.")
+    file, _job, _task = _v1_resolve(item_id)
+    return await api_download(file, fmt, request)
+
+@v1_router.post("/transcriptions/{item_id}/cancel", response_model=V1Item,
+                responses=_V1_ERRORS, tags=["Transcrições"], summary="Cancela uma transcrição em andamento")
+async def v1_cancel(item_id: str, request: Request):
+    file, job, task = _v1_resolve(item_id)
+    tid = None
+    if job and (task or {}).get("status") in _ACTIVE_STATES:
+        tid = job["task_id"]
+    if not tid:
+        tid = _active_task_for(file)
+    if not tid:
+        raise _V1HTTPError(409, "conflict", "Esta transcrição não está em andamento.")
+    await api_cancel_transcribe(tid, request)
+    return _v1_item_for(item_id, request)
+
+@v1_router.delete("/transcriptions/{item_id}", responses=_V1_ERRORS,
+                  tags=["Transcrições"], summary="Apaga uma transcrição")
+async def v1_delete(item_id: str, request: Request, scope: str = "both"):
+    """`scope`: both (padrão), transcription (mantém a mídia) ou media (só o original)."""
+    if scope not in ("both", "transcription", "media"):
+        raise _V1HTTPError(400, "invalid_request", "scope deve ser both, transcription ou media.")
+    file, job, _task = _v1_resolve(item_id)
+    await api_delete(file, request, scope=scope)
+    if scope in ("both", "transcription"):
+        _api_jobs_remove_file(file)
+        if job:
+            _api_jobs_remove(item_id)
+    return {"ok": True, "id": item_id, "scope": scope}
+
+@v1_router.get("/folders", responses=_V1_ERRORS, tags=["Pastas"], summary="Lista as pastas")
+async def v1_folders(request: Request):
+    return {"data": await api_folders(request)}
+
+@v1_router.post("/folders", responses=_V1_ERRORS, tags=["Pastas"], summary="Cria uma pasta")
+async def v1_folders_create(body: V1FolderIn, request: Request):
+    return await api_folders_create(request, path=body.path)
+
+@v1_router.get("/knowledge-base", responses=_V1_ERRORS, tags=["Base de conhecimento"],
+               summary="Estado da base de conhecimento")
+async def v1_kb(request: Request):
+    return await asyncio.to_thread(kb.status, DATA_DIR, KB_DIR)
+
+@v1_router.post("/knowledge-base/folders", responses=_V1_ERRORS, tags=["Base de conhecimento"],
+                summary="Liga ou desliga uma pasta na base")
+async def v1_kb_folder(body: V1KbFolderIn, request: Request):
+    return await api_kb_set_folder(request, folder=body.folder,
+                                   ativo="true" if body.active else "false")
+
+# ── OpenAPI e Swagger (só rotas v1; o schema interno fica desligado) ──
+_v1_openapi_cache: dict = {}
+
+@v1_router.get("/openapi.json", include_in_schema=False)
+async def v1_openapi():
+    if not _v1_openapi_cache:
+        _v1_openapi_cache.update(get_openapi(
+            title="Whisper Transcritor API", version="1.0.0",
+            description="API pública do Whisper Transcritor. Autenticação: "
+                        "`Authorization: Bearer wt_live_…`.",
+            routes=v1_router.routes))
+    return JSONResponse(_v1_openapi_cache)
+
+@v1_router.get("/docs", include_in_schema=False)
+async def v1_docs():
+    return get_swagger_ui_html(openapi_url="/api/v1/openapi.json",
+                               title="Whisper Transcritor API — Swagger")
 
 app.include_router(v1_router)
 
