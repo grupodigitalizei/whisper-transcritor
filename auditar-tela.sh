@@ -11,6 +11,7 @@
 #     ./auditar-tela.sh                  # aba padrão (Transcrições)
 #     ./auditar-tela.sh social           # aba Redes Sociais (carrega o último dataset)
 #     ./auditar-tela.sh media            # Biblioteca de Mídia
+#     ./auditar-tela.sh carousel         # Carrosséis
 #
 #  Saída em ./auditoria-render/ :
 #     tela-<aba>-<largura>.png    screenshots de página inteira
@@ -59,7 +60,7 @@ if (String(url).indexOf('/login') === 0) {
 // Abre a aba pedida e, no caso de social, carrega o dataset mais recente para
 // medir com CONTEÚDO REAL — tela vazia nunca mostra bug de overflow.
 await js(String.raw\`(async () => {
-  const map = { transcriptions:'transcriptions', social:'social', media:'media', advanced:'advanced' };
+  const map = { transcriptions:'transcriptions', social:'social', media:'media', advanced:'advanced', carousel:'carousel' };
   switchMainTab(map['\${ABA}'] || 'transcriptions');
   if ('\${ABA}' === 'social') {
     const pick = document.getElementById('social-dataset-picker');

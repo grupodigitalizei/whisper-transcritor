@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Telas de Carrosséis — índice</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f1f5f9; --fg:#0f172a; --muted:#64748b; --card:#fff; --line:#e2e8f0; --blue:#2563eb; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0d1117; --fg:#f0f6fc; --muted:#9198a1; --card:#161b22; --line:#30363d; --blue:#5b8def; } }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:32px 16px 64px; }
+  h1 { margin:0 0 4px; font-size:28px; }
+  p.lead { margin:0 0 24px; color:var(--muted); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(260px, 1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
+  .card h2 { margin:0 0 4px; font-size:17px; }
+  .card p { margin:0 0 12px; color:var(--muted); font-size:14px; }
+  .links a { display:inline-block; min-height:44px; line-height:44px; padding:0 14px; margin:0 6px 6px 0; border:1px solid var(--line); border-radius:10px; color:var(--blue); text-decoration:none; font-weight:600; }
+  .links a:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Telas de Carrosséis</h1>
+  <p class="lead">Cada arquivo é uma tela completa em HTML estático (CSS, fonte e imagens embutidos, sem JavaScript). Abra no navegador ou envie ao Claude Design.</p>
+  <div class="grid">
+    <section class="card"><h2>1. Meus carrosséis</h2><p>Grade de cartões, busca, ordenação e menu ⋮.</p>
+      <div class="links"><a href="01-lista-light.html">Claro</a><a href="01-lista-dark.html">Escuro</a></div></section>
+    <section class="card"><h2>2. Novo carrossel</h2><p>Formulário de criação: link, vídeo, áudio, fotos, texto, identidade, estilo.</p>
+      <div class="links"><a href="02-criar-light.html">Claro</a><a href="02-criar-dark.html">Escuro</a></div></section>
+    <section class="card"><h2>3. Editor — Conteúdo</h2><p>Lista de slides, palco e painel de conteúdo.</p>
+      <div class="links"><a href="03-editor-conteudo-light.html">Claro</a><a href="03-editor-conteudo-dark.html">Escuro</a></div></section>
+    <section class="card"><h2>4. Editor — Design</h2><p>Cores, alinhamento, tamanhos, formato da foto.</p>
+      <div class="links"><a href="04-editor-design-light.html">Claro</a><a href="04-editor-design-dark.html">Escuro</a></div></section>
+    <section class="card"><h2>5. Editor — IA</h2><p>Ações rápidas, tons, instrução livre, capas, otimizar.</p>
+      <div class="links"><a href="05-editor-ia-light.html">Claro</a><a href="05-editor-ia-dark.html">Escuro</a></div></section>
+    <section class="card"><h2>6. Editor — Legenda</h2><p>Legenda, hashtags e cópia.</p>
+      <div class="links"><a href="06-editor-legenda-light.html">Claro</a><a href="06-editor-legenda-dark.html">Escuro</a></div></section>
+    <section class="card"><h2>7. Vista compartilhada</h2><p>Leitura, download e “Duplicar para mim”.</p>
+      <div class="links"><a href="07-compartilhado-light.html">Claro</a><a href="07-compartilhado-dark.html">Escuro</a></div></section>
+  </div>
+</main>
+</body>
+</html>

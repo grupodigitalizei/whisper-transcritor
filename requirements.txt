@@ -41,5 +41,16 @@ yt-dlp-ejs
 openpyxl>=3.1
 # Pillow>=10.0   # opcional: miniaturas no Excel
 
+# Aba Carrosséis: geração de texto com Claude (anthropic). A exportação das
+# imagens dos slides usa o Ego Browser (já exigido pela aba Redes Sociais), sem
+# Chromium próprio. As linhas abaixo do pacote principal são os transitivos novos.
+anthropic==1.11.0
+docstring_parser==0.18.0
+httpcore2==2.13.1
+httpx2==2.13.1
+jiter==0.17.0
+sniffio==1.3.1
+truststore==0.10.4
+
 # Dev/test only
 pytest>=8.0
