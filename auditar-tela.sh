@@ -11,6 +11,7 @@
 #     ./auditar-tela.sh                  # aba padrão (Transcrições)
 #     ./auditar-tela.sh social           # aba Redes Sociais (carrega o último dataset)
 #     ./auditar-tela.sh media            # Biblioteca de Mídia
+#     ./auditar-tela.sh carousel         # Carrosséis
 #
 #  Saída em ./auditoria-render/ :
 #     tela-<aba>-<largura>.png    screenshots de página inteira
@@ -35,7 +36,8 @@ case "$ABA" in
   compress)       ROTA="comprimir" ;;
   subs)           ROTA="assinaturas" ;;
   public)         ROTA="publicas" ;;
-  *) echo "erro: aba desconhecida '$ABA' (transcriptions, social, media, advanced, storage, compress, subs, public)"; exit 1 ;;
+  carousel)       ROTA="carrosseis" ;;
+  *) echo "erro: aba desconhecida '$ABA' (transcriptions, social, media, advanced, storage, compress, subs, public, carousel)"; exit 1 ;;
 esac
 OUT_DIR="$PWD/auditoria-render"
 LARGURAS="${LARGURAS:-1440,1024,768,390,320}"

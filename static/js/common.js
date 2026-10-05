@@ -76,6 +76,7 @@ const PAGE_URLS = {
   'comprimir':     '/comprimir',
   'enviar':        '/enviar',
   'integracoes':   '/integracoes',
+  'carrosseis':    '/carrosseis',
 };
 // Cada página define window.PAGE_INIT = async () => {...} no seu próprio .js;
 // o bootCommon chama depois de sessão, histórico, pastas e polls.
@@ -1157,6 +1158,7 @@ async function openSettings() {
     }
   } catch { /* defaults already selected in DOM */ }
   if (_me.is_admin) _refreshPublicPanel();
+  if (_me.is_admin) carouselSettingsStatus();
   document.getElementById('settings-overlay').classList.add('open');
   document.body.style.overflow = 'hidden';
   attachFocusTrap('settings-overlay');
@@ -1998,6 +2000,9 @@ const _TABLIST_GROUPS = {
   modal: ['tab-file', 'tab-url', 'tab-batch'],
   'adv-type':    ['adv-type-auto', 'adv-type-video', 'adv-type-audio', 'adv-type-image'],
   'adv-urlmode': ['adv-urlmode-single', 'adv-urlmode-batch'],
+  // Abas do painel do editor de carrosséis (Conteúdo / Design / IA / Legenda).
+  // Os ids são criados por static/carousel-editor-panels.js.
+  'car-panel': ['car-ptab-conteudo', 'car-ptab-design', 'car-ptab-ia', 'car-ptab-legenda'],
 };
 function onTablistKey(e, group) {
   // Abas escondidas (ex.: "Transcrições Públicas" para um funcionário) saem da
@@ -3376,3 +3381,47 @@ function toggleTheme() {
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', _updateThemeIcon);
 else _updateThemeIcon();
+
+// ── Carrosséis (IA): status em Configurações (SÓ leitura: as chaves ficam no .env) ──
+async function carouselSettingsStatus() {
+  const box = document.getElementById('car-settings-status');
+  if (!box) return;
+  const linha = (ok, texto) => {
+    const row = document.createElement('div');
+    row.className = 'car-status-row ' + (ok ? 'is-ok' : 'is-off');
+    const mark = document.createElement('span');
+    mark.className = 'car-status-mark';
+    mark.setAttribute('aria-hidden', 'true');
+    mark.textContent = ok ? '✓' : '!';
+    const t = document.createElement('span');
+    t.textContent = texto;
+    row.append(mark, t);
+    return row;
+  };
+  let cfg;
+  try {
+    const r = await fetch('/api/carousel/config');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    cfg = await r.json();
+  } catch (e) {
+    const p = document.createElement('p');
+    p.className = 'car-error';
+    p.textContent = 'Não consegui consultar o status: ' + (e && e.message ? e.message : 'erro desconhecido');
+    box.replaceChildren(p);
+    return;
+  }
+  const env = ' — adicione %K% ao arquivo .env na pasta do app e reinicie';
+  const rows = [
+    linha(!!cfg.anthropic, 'Anthropic: ' + (cfg.anthropic ? 'configurada' : 'não configurada' + env.replace('%K%', 'ANTHROPIC_API_KEY'))),
+    linha(!!cfg.gamma, 'Gamma (fotos por IA): ' + (cfg.gamma ? 'configurada' : 'não configurada' + env.replace('%K%', 'GAMMA_API_KEY'))),
+  ];
+  const renderOk = !!(cfg.render && cfg.render.ok);
+  const rr = linha(renderOk, 'Exportação de imagens: ' + (renderOk ? 'disponível' : 'indisponível (abra o ego lite)'));
+  if (!renderOk && cfg.render && cfg.render.reason) rr.title = String(cfg.render.reason);
+  rows.push(rr);
+  const dica = document.createElement('p');
+  dica.className = 'car-hint';
+  dica.textContent = 'As chaves ficam só no arquivo .env — esta tela apenas mostra o status.';
+  rows.push(dica);
+  box.replaceChildren(...rows);
+}

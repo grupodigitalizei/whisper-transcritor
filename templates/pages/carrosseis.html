@@ -1,0 +1,31 @@
+{% extends "layout.html" %}
+{% block head %}
+  <link rel="stylesheet" href="{{ asset('carousel.css') }}" />
+{% endblock %}
+{% block content %}
+    <!-- Carrosséis: lista, criação, editor e vista compartilhada (somente leitura) -->
+    <div class="card" id="card-carousel" role="region" aria-labelledby="page-title">
+      <section id="car-view-lista" class="car-view" aria-label="Meus carrosséis">
+        <div id="car-lista-root"></div>
+      </section>
+      <section id="car-view-criar" class="car-view" aria-label="Novo carrossel" hidden>
+        <div id="car-criar-root"></div>
+      </section>
+      <section id="car-view-editor" class="car-view" aria-label="Editor de carrossel" hidden>
+        <div id="car-editor-root"></div>
+      </section>
+      <section id="car-view-share" class="car-view" aria-label="Carrossel compartilhado" hidden>
+        <div id="car-share-root"></div>
+      </section>
+    </div><!-- /#card-carousel -->
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('carousel-slide.js') }}" defer></script>
+<script src="{{ asset('carousel.js') }}" defer></script>
+<script src="{{ asset('carousel-lista.js') }}" defer></script>
+<script src="{{ asset('carousel-criar.js') }}" defer></script>
+<script src="{{ asset('carousel-editor.js') }}" defer></script>
+<script src="{{ asset('carousel-editor-panels.js') }}" defer></script>
+<script src="{{ asset('js/pages/carrosseis.js') }}" defer></script>
+{% endblock %}

@@ -16,6 +16,7 @@
     })();
   </script>
   <link rel="stylesheet" href="{{ asset('style.css') }}" />
+{% block head %}{% endblock %}
 </head>
 <body data-page="{{ page }}" data-role="{{ role }}">
 
@@ -593,6 +594,15 @@
       </div><!-- /settings-col -->
 
       <div class="settings-col">
+      <!-- ── CARROSSÉIS (IA) ── só status; as chaves ficam no .env ── -->
+      <div class="pub-section admin-only" id="car-settings-section">
+        <div class="pub-section-title">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          Carrosséis (IA)
+        </div>
+        <div id="car-settings-status" class="car-settings-status" role="status" aria-live="polite">Verificando…</div>
+      </div>
+
       <!-- ── ÁREA PÚBLICA ── só o admin enxerga este bloco ── -->
       <div class="pub-section admin-only">
         <div class="pub-section-title">
