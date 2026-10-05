@@ -227,7 +227,7 @@ function _historyToFiles(data) {
 }
 
 function _makeFingerprint(data) {
-  return data.map(h => `${h.file}|${h.status}|${h.words}|${h.duration}|${h.visibility || ''}`).join('\n');
+  return data.map(h => `${h.file}|${h.status}|${h.words}|${h.duration}|${h.visibility || ''}|${h.name || ''}`).join('\n');
 }
 
 // Estados de carga da lista: 'loading' | 'ready' | 'error'.

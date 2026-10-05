@@ -254,6 +254,11 @@ async function promptRenameFile(id) {
       showToast(msg, 'error');
       return;
     }
+    // O auto-sync pode ter trocado `files` por uma lista nova enquanto o diálogo
+    // estava aberto: `f` seria um objeto órfão e o nome novo sumiria da tela.
+    // Por isso o item é buscado de novo, depois do prompt e do fetch.
+    const atual = files.find(x => x.id === id);
+    if (atual) atual.name = clean;
     f.name = clean;
     renderFiles();
     // Se o visualizador estiver aberto para este mesmo arquivo, atualiza o título ali também
