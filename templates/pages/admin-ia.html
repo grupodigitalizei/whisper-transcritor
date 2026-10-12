@@ -1,0 +1,19 @@
+{% extends "layout.html" %}
+{% block head %}
+  <link rel="stylesheet" href="{{ asset('car-tokens.css') }}" />
+  <link rel="stylesheet" href="{{ asset('car-admin.css') }}" />
+{% endblock %}
+{% block content %}
+    <!-- Configurações de IA (admin): /admin/ia = Conexões e prompts · /admin/ia/uso = Relatório de uso.
+         A tela inteira é montada por static/car-admin.js dentro de #car-admin-root. -->
+    <div class="cv cva-page" id="card-admin-ia" role="region" aria-labelledby="cva-title">
+      <div id="car-admin-root" class="cva">
+        <p class="cva-boot" role="status">Carregando configurações de IA…</p>
+      </div>
+    </div><!-- /#card-admin-ia -->
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('car-admin.js') }}" defer></script>
+<script src="{{ asset('js/pages/admin-ia.js') }}" defer></script>
+{% endblock %}

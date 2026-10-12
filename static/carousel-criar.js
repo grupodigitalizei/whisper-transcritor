@@ -1,41 +1,92 @@
 /*
- * carousel-criar.js — tela "Criar" (E3): formulário, gravação de áudio, fotos,
- * progresso por etapas (polling de /api/carousel/job/{id}) e cancelamento.
+ * carousel-criar.js — tela "Novo carrossel" (bloco D, handoff §4.2).
  *
- * As funções puras (formatação, validação, montagem do FormData, máquina de estados
- * da gravação) ficam em CarCriarPure e são exportadas por module.exports para os testes Node.
- * Texto de usuário só entra por textContent; nada de innerHTML com dado.
+ * Duas colunas: formulário em 3 seções (De onde vem a história? · Como deve ficar? ·
+ * Quem assina) + prévia fixa de 300 px (some abaixo de 1100 px). Rodapé com o aviso de
+ * privacidade (nome real do provedor, de ai_status) e "Criar carrossel". Ao criar, modal
+ * "Montando seu carrossel…" em 4 passos acompanhando /api/carousel/job/{id}, com cancelar.
+ *
+ * Funções puras exportadas por module.exports para os testes Node.
+ * Texto de usuário só entra por textContent / value; nada de innerHTML com dado.
  */
 (function () {
   'use strict';
 
-  var IDENTITY_KEY = 'car-identity';
-  var PHOTO_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+  var PHOTO_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+  var PHOTO_EXT = /\.(png|jpe?g|webp)$/i;
+  var VIDEO_TYPES = ['video/mp4', 'video/quicktime', 'video/webm'];
+  var VIDEO_EXT = /\.(mp4|mov|webm)$/i;
   var PHOTO_MAX_BYTES = 25 * 1024 * 1024;
+  var MAX_PHOTOS = 10;
   var POLL_MS = 1000;
-  var MSG_SEM_ENTRADA = 'Envie ao menos um: link, vídeo, áudio, texto ou fotos.';
-  var MSG_SEM_IA = 'IA não configurada — o carrossel será montado sem IA (modo manual).';
-  var MSG_PRIVACIDADE = 'O conteúdo é enviado à Anthropic (e, em fotos por IA, o prompt à Gamma).';
-  var LANGS = [
-    { value: 'pt', label: 'Português', language: 'pt-BR', whisper: 'pt' },
-    { value: 'en', label: 'English', language: 'en', whisper: 'en' },
-    { value: 'es', label: 'Español', language: 'es', whisper: 'es' },
-    { value: 'auto', label: 'Detectar automaticamente', language: 'pt-BR', whisper: 'auto' }
+  var LINK_RE = /^https?:\/\/\S+$/i;
+
+  var SOURCES = [
+    { key: 'link',   label: 'Link',  sub: 'Reel ou post' },
+    { key: 'video',  label: 'Vídeo', sub: 'Arquivo do Reel' },
+    { key: 'audio',  label: 'Áudio', sub: 'Gravar agora' },
+    { key: 'text',   label: 'Texto', sub: 'Roteiro ou notas' },
+    { key: 'photos', label: 'Fotos', sub: 'Até 10' }
   ];
+  var IMAGES = [
+    { key: 'print',  label: 'Quadros do vídeo' },
+    { key: 'ai',     label: 'Fotos por IA' },
+    { key: 'manual', label: 'Minhas fotos' },
+    { key: 'none',   label: 'Só texto' }
+  ];
+  var FORMATS = [
+    { key: '4:5',  label: 'Feed',     sub: '1080 × 1350', iw: 16, ih: 20, ratio: 1.25 },
+    { key: '1:1',  label: 'Quadrado', sub: '1080 × 1080', iw: 18, ih: 18, ratio: 1 },
+    { key: '9:16', label: 'Stories',  sub: '1080 × 1920', iw: 13, ih: 23, ratio: 16 / 9 }
+  ];
+  var FORMAT_NAMES = { '4:5': 'Feed 4:5', '1:1': 'Quadrado 1:1', '9:16': 'Stories 9:16' };
+  var STYLE_ORDER = ['editorial', 'dark', 'moderno', 'minimalista', 'viral', 'storytelling', 'twitter'];
+  var STYLE_NAMES = { editorial: 'Editorial', dark: 'Dark', moderno: 'Moderno', minimalista: 'Minimalista',
+                      viral: 'Viral', storytelling: 'Story', twitter: 'Twitter / X' };
+  var WHISPER = [
+    { value: 'turbo', label: 'turbo (recomendado)' },
+    { value: 'large-v3', label: 'large-v3 (mais preciso)' },
+    { value: 'medium', label: 'medium' },
+    { value: 'small', label: 'small' },
+    { value: 'base', label: 'base (mais rápido)' }
+  ];
+  var LANGS = [
+    { value: 'pt', label: 'Português', short: 'Português' },
+    { value: 'en', label: 'English', short: 'English' },
+    { value: 'es', label: 'Español', short: 'Español' },
+    { value: 'auto', label: 'Detectar automaticamente', short: 'Detectar' }
+  ];
+  // Etapas do servidor → 4 passos do modal (handoff §4.2).
+  var STEP_GROUPS = [
+    { label: 'Lendo o conteúdo', keys: ['ler', 'preparar'] },
+    { label: 'Escrevendo os slides', keys: ['roteiro'] },
+    { label: 'Montando as imagens', keys: ['salvar'] },
+    { label: 'Revisando o texto', keys: ['abrir'] }
+  ];
+  var SAMPLE = { kind: 'capa', title: 'Sua história vira carrossel', highlight: 'carrossel', body: 'Cada ideia em um slide.' };
+
+  var MSG = {
+    link: 'Cole um link do Instagram ou escolha outra fonte.',
+    video: 'Escolha o vídeo do Reel (MP4, MOV ou WEBM).',
+    audio: 'Grave o áudio da história antes de criar.',
+    text: 'Escreva pelo menos uma frase.',
+    photos: 'Escolha pelo menos uma foto.'
+  };
 
   /* ------------------------------------------------------------------ */
   /* Funções puras                                                      */
   /* ------------------------------------------------------------------ */
 
-  /** 75 -> '1:15'; 3725 -> '1:02:05'. */
+  function _p2(n) { return n < 10 ? '0' + n : String(n); }
+
+  /** Cronômetro: 75 → '01:15'; 3725 → '1:02:05'. */
   function formatClock(sec) {
     var s = Math.max(0, Math.floor(Number(sec) || 0));
     var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
-    var p = function (n) { return n < 10 ? '0' + n : String(n); };
-    return h > 0 ? h + ':' + p(m) + ':' + p(r) : m + ':' + p(r);
+    return h > 0 ? h + ':' + _p2(m) + ':' + _p2(r) : _p2(m) + ':' + _p2(r);
   }
 
-  /** 1536 -> '1,5 KB'. */
+  /** 1536 → '1,5 KB'. */
   function formatSize(bytes) {
     var b = Number(bytes) || 0;
     var un = ['B', 'KB', 'MB', 'GB'];
@@ -45,39 +96,41 @@
     return txt + ' ' + un[i];
   }
 
-  function formatElapsed(sec) { return Math.max(0, Math.floor(Number(sec) || 0)) + 's decorridos'; }
-
-  function hasInput(st) {
-    return !!((st.url || '').trim() || (st.text || '').trim() || st.video || st.audio ||
-      (st.photos && st.photos.length));
-  }
-
-  /** {ok, error?} — precisa de ao menos uma entrada. */
+  /** Valida a fonte escolhida. {ok:true} ou {ok:false, field, error}. */
   function validate(st) {
-    if (!hasInput(st)) return { ok: false, error: MSG_SEM_ENTRADA };
-    return { ok: true };
+    var src = st && st.source;
+    if (src === 'link') {
+      return LINK_RE.test(String(st.url || '').trim()) ? { ok: true } : { ok: false, field: 'link', error: MSG.link };
+    }
+    if (src === 'video') return st.video ? { ok: true } : { ok: false, field: 'video', error: MSG.video };
+    if (src === 'audio') return st.audio ? { ok: true } : { ok: false, field: 'audio', error: MSG.audio };
+    if (src === 'text') return String(st.text || '').trim() ? { ok: true } : { ok: false, field: 'text', error: MSG.text };
+    if (src === 'photos') return (st.photos && st.photos.length) ? { ok: true } : { ok: false, field: 'photos', error: MSG.photos };
+    return { ok: false, field: 'source', error: 'Escolha de onde vem a história.' };
   }
 
-  /** Confere um arquivo de foto. {ok} ou {ok:false, error}. */
+  /** Confere uma foto. {ok} ou {ok:false, error}. */
   function validatePhoto(file, currentCount, maxPhotos) {
-    var max = maxPhotos || 10;
+    var max = maxPhotos || MAX_PHOTOS;
     if (currentCount >= max) return { ok: false, error: 'No máximo ' + max + ' fotos.' };
-    var t = (file && file.type || '').toLowerCase();
-    if (PHOTO_TYPES.indexOf(t) === -1) {
-      return { ok: false, error: '"' + (file && file.name || 'arquivo') + '" não é PNG, JPEG, WebP ou GIF.' };
+    var t = String(file && file.type || '').toLowerCase();
+    var n = String(file && file.name || 'arquivo');
+    if (PHOTO_TYPES.indexOf(t) === -1 && !(t === '' && PHOTO_EXT.test(n))) {
+      return { ok: false, error: '"' + n + '" não é PNG, JPG ou WEBP.' };
     }
-    if (file.size > PHOTO_MAX_BYTES) {
-      return { ok: false, error: '"' + file.name + '" passa de ' + formatSize(PHOTO_MAX_BYTES) + '.' };
-    }
+    if (file.size > PHOTO_MAX_BYTES) return { ok: false, error: '"' + n + '" passa de ' + formatSize(PHOTO_MAX_BYTES) + '.' };
     return { ok: true };
   }
 
-  function langOf(value) {
-    for (var i = 0; i < LANGS.length; i++) if (LANGS[i].value === value) return LANGS[i];
-    return LANGS[0];
+  /** Vídeo aceito: MP4, MOV ou WEBM (pelo tipo ou pela extensão). */
+  function validateVideo(file) {
+    var t = String(file && file.type || '').toLowerCase();
+    var n = String(file && file.name || 'arquivo');
+    if (VIDEO_TYPES.indexOf(t) !== -1 || VIDEO_EXT.test(n)) return { ok: true };
+    return { ok: false, error: '"' + n + '" não é MP4, MOV ou WEBM.' };
   }
 
-  /** Extensão do arquivo de áudio gravado, conforme o mime do MediaRecorder. */
+  /** Extensão do áudio gravado, conforme o mime do MediaRecorder. */
   function audioFilename(mime) {
     var m = String(mime || '').toLowerCase();
     if (m.indexOf('mp4') !== -1 || m.indexOf('aac') !== -1) return 'audio.m4a';
@@ -85,34 +138,86 @@
     return 'audio.webm';
   }
 
+  function langOf(value) {
+    for (var i = 0; i < LANGS.length; i++) if (LANGS[i].value === value) return LANGS[i];
+    return LANGS[0];
+  }
+
+  /** IA ok? Sem `ai_status` (servidor antigo) = considera ok. */
+  function aiOk(cfg, key) {
+    var st = cfg && cfg.ai_status && cfg.ai_status[key];
+    if (!st || typeof st !== 'object' || st.ok === undefined) return true;
+    return !!st.ok;
+  }
+
+  /** Nome do provedor para o aviso de privacidade. */
+  function providerLabel(cfg, key) {
+    var st = cfg && cfg.ai_status && cfg.ai_status[key];
+    var l = st && (st.provider_label || st.provider);
+    if (l) return String(l);
+    return key === 'image' ? 'IA de imagens configurada' : 'IA de texto configurada';
+  }
+
+  /** "O conteúdo é enviado à X para escrever os slides[ e a descrição das fotos à Y]." */
+  function privacyText(cfg, imageSource) {
+    var t = 'O conteúdo é enviado à ' + providerLabel(cfg, 'text') + ' para escrever os slides';
+    if (imageSource === 'ai') t += ' e a descrição das fotos à ' + providerLabel(cfg, 'image');
+    return t + '.';
+  }
+
+  /** Opção de imagem disponível? Quadros só com link/vídeo; IA só com a IA de imagens ativa. */
+  function imageAllowed(key, source, aiImageOk) {
+    if (key === 'print') return source === 'link' || source === 'video';
+    if (key === 'ai') return aiImageOk !== false;
+    return true;
+  }
+
+  /** Motivo de uma opção de imagem indisponível (title + texto de ajuda). */
+  function imageDisabledReason(key, isAdmin) {
+    if (key === 'print') return 'Disponível quando a fonte é link ou vídeo';
+    if (key === 'ai') {
+      return isAdmin ? 'A IA de imagens não está configurada. Configure em Configurar IA.'
+                     : 'A geração de imagens ainda não foi ativada pelo administrador.';
+    }
+    return '';
+  }
+
+  /** Imagem padrão ao trocar de fonte (protótipo): fotos→Minhas fotos; link/vídeo→Quadros; resto mantém. */
+  function imageForSource(source, current, aiImageOk) {
+    if (source === 'photos') return 'manual';
+    if (source === 'link' || source === 'video') return 'print';
+    if (current === 'print') return aiImageOk === false ? 'none' : 'ai';
+    if (current === 'ai' && aiImageOk === false) return 'none';
+    return current || 'none';
+  }
+
   /**
-   * Monta o FormData do POST /api/carousel. Só envia o que tem valor, exceto os campos
-   * de configuração (sempre presentes). `Fd` permite injetar outro FormData nos testes.
+   * FormData do POST /api/carousel. Envia só o campo da fonte escolhida + configuração.
+   * `Fd` permite injetar outro FormData nos testes.
    */
   function buildFormData(st, Fd) {
     var F = Fd || FormData;
     var fd = new F();
-    var url = (st.url || '').trim();
-    var text = (st.text || '').trim();
-    if (url) fd.append('reel_url', url);
-    if (text) fd.append('text', st.text);
-    if (st.video) fd.append('video', st.video, st.video.name);
-    if (st.audio) fd.append('audio', st.audio, audioFilename(st.audio.type));
-    (st.photos || []).forEach(function (p) { fd.append('photos', p.file, p.file.name); });
-    if (st.avatar) fd.append('avatar', st.avatar, st.avatar.name);
-    if ((st.name || '').trim()) fd.append('name', st.name.trim());
-    if ((st.handle || '').trim()) fd.append('handle', st.handle.trim());
-    var lg = langOf(st.lang);
+    var src = st.source || 'link';
+    fd.append('source_type', src);
+    if (src === 'link') fd.append('reel_url', String(st.url || '').trim());
+    if (src === 'video' && st.video) fd.append('video', st.video, st.video.name);
+    if (src === 'audio' && st.audio) fd.append('audio', st.audio, audioFilename(st.audio.type));
+    if (src === 'text') fd.append('text', st.text);
+    if (src === 'photos') (st.photos || []).forEach(function (p) { fd.append('photos', p.file, p.file.name); });
+    var notes = String(st.notes || '').trim();
+    if (src !== 'text' && notes) fd.append('notes', notes);
     fd.append('style', st.style || 'editorial');
     fd.append('format', st.format || '4:5');
-    fd.append('image_source', st.imageSource || 'print');
-    fd.append('language', lg.language);
+    fd.append('image_source', st.imageSource || 'none');
+    if (st.identityId) fd.append('identity_id', st.identityId);
     fd.append('whisper_model', st.whisperModel || 'turbo');
-    fd.append('whisper_language', lg.whisper);
+    fd.append('whisper_language', langOf(st.lang).value);
+    fd.append('language', 'pt-BR');
     return fd;
   }
 
-  /** Máquina de estados da gravação: idle -> requesting -> recording -> recorded (-> idle). */
+  /** Máquina de estados da gravação: idle → requesting → recording → recorded (→ idle). */
   function recNext(state, event) {
     var T = {
       idle:       { start: 'requesting' },
@@ -133,19 +238,58 @@
     return 'Não consegui gravar o áudio: ' + ((err && err.message) || 'erro desconhecido') + '.';
   }
 
-  /** Estado visual de uma etapa do job (state do servidor -> classe + marca). */
-  function stepMark(state, idx) {
-    if (state === 'done') return '✓';
-    if (state === 'error' || state === 'cancelled') return '!';
-    if (state === 'active') return '•';
-    return String(idx + 1);
+  /** Textos do gravador (protótipo). */
+  function recTexts(state, secs) {
+    var t = formatClock(secs);
+    if (state === 'recording') return { title: 'Gravando… ' + t, sub: 'Toque no quadrado para parar', aria: 'Parar gravação' };
+    if (state === 'requesting') return { title: 'Pedindo acesso ao microfone…', sub: 'Permita o microfone no aviso do navegador', aria: 'Aguardando o microfone' };
+    if (state === 'recorded') return { title: 'Áudio gravado · ' + t, sub: 'Toque para gravar de novo', aria: 'Gravar de novo' };
+    return { title: 'Gravar áudio da história', sub: 'Fale como se contasse para um amigo. 1–3 minutos bastam.', aria: 'Começar a gravar' };
+  }
+
+  /**
+   * Etapas do servidor → 4 passos do modal: [{label, state: pending|active|done|error}].
+   * jobStatus 'done' marca tudo como concluído.
+   */
+  function mapSteps(steps, jobStatus) {
+    var by = {};
+    (Array.isArray(steps) ? steps : []).forEach(function (s) { if (s && s.key) by[s.key] = s.state; });
+    var out = STEP_GROUPS.map(function (g) {
+      var sts = g.keys.map(function (k) { return by[k] || 'pending'; });
+      var state;
+      if (jobStatus === 'done') state = 'done';
+      else if (sts.some(function (x) { return x === 'error' || x === 'cancelled'; })) state = 'error';
+      else if (sts.every(function (x) { return x === 'done' || x === 'skipped'; })) state = 'done';
+      else if (sts.some(function (x) { return x === 'active' || x === 'done'; })) state = 'active';
+      else state = 'pending';
+      return { label: g.label, state: state };
+    });
+    // Nenhum ativo ainda e nada com erro: o primeiro passo pendente vira o atual.
+    if (jobStatus === 'running' && !out.some(function (s) { return s.state === 'active' || s.state === 'error'; })) {
+      for (var i = 0; i < out.length; i++) if (out[i].state === 'pending') { out[i].state = 'active'; break; }
+    }
+    return out;
+  }
+
+  /** Resumo do "Transcrição (avançado)": 'turbo · Português'. */
+  function advSummary(model, lang) { return (model || 'turbo') + ' · ' + langOf(lang).short; }
+
+  /** Modelos do Whisper oferecidos: os do protótipo que o servidor aceita (ou todos do protótipo). */
+  function whisperOptions(available) {
+    var av = Array.isArray(available) ? available : [];
+    var list = WHISPER.filter(function (w) { return !av.length || av.indexOf(w.value) !== -1; });
+    return list.length ? list : WHISPER.slice();
   }
 
   var pure = {
-    formatClock: formatClock, formatSize: formatSize, formatElapsed: formatElapsed,
-    hasInput: hasInput, validate: validate, validatePhoto: validatePhoto, buildFormData: buildFormData,
-    audioFilename: audioFilename, recNext: recNext, recErrorMessage: recErrorMessage,
-    stepMark: stepMark, langOf: langOf, LANGS: LANGS, MSG_SEM_ENTRADA: MSG_SEM_ENTRADA, MSG_SEM_IA: MSG_SEM_IA
+    formatClock: formatClock, formatSize: formatSize, validate: validate, validatePhoto: validatePhoto,
+    validateVideo: validateVideo, audioFilename: audioFilename, langOf: langOf, aiOk: aiOk,
+    providerLabel: providerLabel, privacyText: privacyText, imageAllowed: imageAllowed,
+    imageDisabledReason: imageDisabledReason, imageForSource: imageForSource, buildFormData: buildFormData,
+    recNext: recNext, recErrorMessage: recErrorMessage, recTexts: recTexts, mapSteps: mapSteps,
+    advSummary: advSummary, whisperOptions: whisperOptions,
+    SOURCES: SOURCES, IMAGES: IMAGES, FORMATS: FORMATS, LANGS: LANGS, STEP_GROUPS: STEP_GROUPS, MSG: MSG,
+    POLL_MS: POLL_MS
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = pure;
   if (typeof window === 'undefined') return;
@@ -162,68 +306,83 @@
     if (parent) parent.appendChild(e);
     return e;
   }
-  function attr(e, o) { Object.keys(o).forEach(function (k) { e.setAttribute(k, o[k]); }); return e; }
-
+  function btn(cls, parent, text) { var b = el('button', cls, parent, text); b.type = 'button'; return b; }
   var uid = 0;
-  function nextId(p) { uid += 1; return 'car-criar-' + p + '-' + uid; }
+  function nextId(p) { uid += 1; return 'cvc-' + p + '-' + uid; }
+  function slideLib() { return window.CarouselSlide || window.CarSlide || null; }
 
-  function field(parent, labelText, control, helpText) {
-    var wrap = el('div', 'car-field', parent);
-    var id = nextId('f');
-    control.id = id;
-    var lab = el('label', 'car-label', wrap, labelText);
-    lab.htmlFor = id;
-    wrap.appendChild(control);
-    if (helpText) {
-      var hid = id + '-help';
-      el('p', 'car-help', wrap, helpText).id = hid;
-      control.setAttribute('aria-describedby', hid);
+  /**
+   * Grupo de opções com role=radio: um Tab entra, setas mudam (roving tabindex).
+   * opts: [{key, disabled, title, build(btnEl)}]; onPick(key).
+   */
+  function radioGroup(parent, cls, label, opts, current, onPick) {
+    var g = el('div', cls, parent);
+    g.setAttribute('role', 'radiogroup');
+    g.setAttribute('aria-label', label);
+    var buttons = [];
+    opts.forEach(function (o) {
+      var b = btn('', g);
+      b.setAttribute('role', 'radio');
+      b.setAttribute('data-key', o.key);
+      if (o.disabled) { b.disabled = true; b.setAttribute('aria-disabled', 'true'); }
+      if (o.title) b.title = o.title;
+      o.build(b);
+      b.addEventListener('click', function () { if (!b.disabled) onPick(o.key); });
+      buttons.push(b);
+    });
+    function sync(cur) {
+      var any = false;
+      buttons.forEach(function (b) {
+        var on = b.getAttribute('data-key') === cur;
+        b.setAttribute('aria-checked', on ? 'true' : 'false');
+        b.tabIndex = on ? 0 : -1;
+        if (on) any = true;
+      });
+      if (!any) { var f = buttons.find(function (b) { return !b.disabled; }); if (f) f.tabIndex = 0; }
     }
-    return wrap;
-  }
-
-  function loadIdentity() {
-    try {
-      var o = JSON.parse(localStorage.getItem(IDENTITY_KEY) || 'null');
-      if (o && typeof o === 'object') return { name: String(o.name || ''), handle: String(o.handle || '') };
-    } catch (e) { /* storage bloqueado */ }
-    return { name: '', handle: '' };
-  }
-  function saveIdentity(st) {
-    try { localStorage.setItem(IDENTITY_KEY, JSON.stringify({ name: st.name, handle: st.handle })); } catch (e) { /* ok */ }
+    g.addEventListener('keydown', function (e) {
+      var keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+      if (!(e.key in keys) && e.key !== 'Home' && e.key !== 'End') return;
+      var en = buttons.filter(function (b) { return !b.disabled; });
+      if (!en.length) return;
+      e.preventDefault();
+      var i = en.indexOf(document.activeElement);
+      var n = e.key === 'Home' ? 0 : e.key === 'End' ? en.length - 1 : (i + keys[e.key] + en.length) % en.length;
+      en[n].focus();
+      onPick(en[n].getAttribute('data-key'));
+    });
+    sync(current);
+    return { el: g, sync: sync, buttons: buttons };
   }
 
   /* ------------------------------------------------------------------ */
   /* Módulo                                                             */
   /* ------------------------------------------------------------------ */
 
-  var S = null;            // estado do formulário (sobrevive à tela de progresso)
+  var S = null;            // estado do formulário (sobrevive a voltar à tela)
   var ctrl = null;         // controlador do mount atual
 
   function freshState(cfg) {
-    var id = loadIdentity();
-    var models = (cfg && cfg.whisper_models) || [];
+    var models = whisperOptions(cfg && cfg.whisper_models);
     return {
-      url: '', text: '', video: null, audio: null, photos: [], avatar: null,
-      name: id.name, handle: id.handle,
-      style: 'editorial', imageSource: 'print', format: '4:5',
-      whisperModel: models.indexOf('turbo') !== -1 ? 'turbo' : (models[0] || 'turbo'),
-      lang: 'pt'
+      source: 'link', url: '', text: '', notes: '', video: null, audio: null, audioSecs: 0, photos: [],
+      style: 'editorial', format: '4:5', imageSource: 'print', identityId: null,
+      whisperModel: models[0].value, lang: 'pt'
     };
   }
 
-  function mount(root, params, core) {
+  function mount(root) {
     return carConfig().then(function (cfg) {
       ctrl = makeController(root, cfg);
-      ctrl.showForm();
+      ctrl.render();
     }, function (e) {
-      var box = el('div', 'car-empty');
-      el('p', 'car-error', box, 'Não consegui carregar as opções: ' + (e && e.message ? e.message : 'erro desconhecido'));
-      var b = el('button', 'car-btn car-btn-primary', box, 'Tentar de novo');
-      b.type = 'button';
+      var page = el('div', 'cv-page');
+      var box = el('div', 'cv-error-box', page);
+      box.setAttribute('role', 'alert');
+      el('span', '', box, 'Não consegui carregar as opções: ' + (e && e.message ? e.message : 'erro desconhecido'));
+      var b = btn('cv-btn cv-btn--sm', box, 'Tentar de novo');
       b.addEventListener('click', function () { switchCarouselView('criar', {}); });
-      box.querySelector('p').setAttribute('role', 'alert');
-      root.replaceChildren(box);
+      root.replaceChildren(page);
     });
   }
 
@@ -233,237 +392,299 @@
 
   function canLeave() {
     if (ctrl && ctrl.busy()) {
-      return window.confirm('O carrossel ainda está sendo criado. Se você sair, a criação continua no servidor, mas você não verá o resultado aqui. Sair mesmo assim?');
+      return carConfirm({
+        title: 'Sair enquanto cria?',
+        message: 'O carrossel continua sendo criado no servidor e aparece em Meus carrosséis quando ficar pronto.',
+        confirmLabel: 'Sair mesmo assim', cancelLabel: 'Ficar aqui'
+      });
     }
     return true;
   }
 
   function makeController(root, cfg) {
     if (!S) S = freshState(cfg);
+    var role = (cfg && cfg.role) || CarCore.role;
+    var isAdmin = role === 'admin';
+    var aiImage = aiOk(cfg, 'image');
+    if (S.imageSource === 'ai' && !aiImage) S.imageSource = imageForSource(S.source, 'ai', false);
     var objectUrls = [];
-    var rec = { state: 'idle', recorder: null, stream: null, chunks: [], t0: 0, timer: null };
-    var job = { id: null, timer: null, clock: null, t0: 0, active: false, cancelling: false, failures: 0, token: 0 };
+    var rec = { state: S.audio ? 'recorded' : 'idle', recorder: null, stream: null, chunks: [], t0: 0, timer: null };
+    var job = { id: null, timer: null, active: false, cancelling: false, failures: 0, token: 0, modal: null, bg: false };
     var disposed = false;
     var refs = {};
+    var ids = { items: null, error: null };
+    var mq = window.matchMedia ? window.matchMedia('(max-width: 1099px)') : null;
 
     function track(url) { objectUrls.push(url); return url; }
     function freeUrls() { objectUrls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) { /* ok */ } }); objectUrls = []; }
 
-    /* ---------- formulário ---------- */
-    function showForm(notice) {
-      stopPolling();
+    /* ---------- página ---------- */
+    function render() {
       freeUrls();
+      S.photos.forEach(function (p) { p.url = null; });
+      S.audioUrl = null;
       refs = {};
-      var wrap = el('div', 'car-form-wrap');
-      var head = el('header', 'car-header', wrap);
-      var ht = el('div', 'car-header-text', head);
-      var h = el('h2', 'car-title', ht, 'Novo carrossel');
+      var page = el('div', 'cvc');
+      var main = el('div', 'cvc-main', page);
+      var aside = el('aside', 'cvc-aside', page);
+      aside.setAttribute('aria-label', 'Prévia');
+      refs.aside = aside;
+
+      var head = el('div', 'cvc-head', main);
+      var back = btn('cv-crumb', head);
+      back.appendChild(svgChevron());
+      back.appendChild(document.createTextNode('Meus carrosséis'));
+      back.addEventListener('click', function () { switchCarouselView('lista'); });
+      var h = el('h1', 'cv-h1 cvc-h1', head, 'Novo carrossel');
       h.setAttribute('data-car-focus', '1');
       h.tabIndex = -1;
-      el('p', 'car-subtitle', ht, 'Conte uma história por link, vídeo, áudio, fotos ou texto — eu monto os slides.');
+      el('p', 'cvc-sub', head, 'Conte a história de um jeito — a IA escreve e monta os slides.');
 
-      var form = el('form', 'car-form', wrap);
-      form.noValidate = true;
-      refs.form = form;
-      form.addEventListener('submit', function (ev) { ev.preventDefault(); submit(); });
-
-      if (notice) {
-        var nb = el('div', 'car-banner ' + (notice.kind === 'error' ? 'is-error' : 'is-info'), form);
-        nb.setAttribute('role', notice.kind === 'error' ? 'alert' : 'status');
-        el('span', '', nb, notice.text);
-      }
-      if (!cfg.anthropic) {
-        var b1 = el('div', 'car-banner', form);
-        b1.setAttribute('role', 'status');
-        el('span', '', b1, MSG_SEM_IA);
-      } else {
-        var b2 = el('div', 'car-banner is-info', form);
-        el('span', '', b2, MSG_PRIVACIDADE);
+      refs.formBanner = el('div', 'cvc-banner-slot', main);
+      if (!aiOk(cfg, 'text')) {
+        var b = el('div', 'cv-banner', refs.formBanner);
+        b.setAttribute('role', 'status');
+        el('span', '', b, isAdmin
+          ? 'Falta configurar a API de textos. Até lá, a criação fica indisponível.'
+          : 'A geração de textos ainda não foi ativada pelo administrador.');
+        if (isAdmin) {
+          var cb = btn('cvl-banner-btn', b, 'Configurar agora');
+          cb.addEventListener('click', function () { location.href = '/admin/ia'; });
+        }
       }
 
-      buildInputs(form);
-      buildIdentity(form);
-      buildLook(form);
+      buildSource(main);
+      buildLook(main);
+      buildSigner(main);
 
-      var act = el('div', 'car-field', form);
-      var btn = el('button', 'car-btn car-btn-primary car-btn-block', act, 'Criar meu carrossel');
-      btn.type = 'submit';
-      refs.submit = btn;
+      var foot = el('div', 'cvc-foot', main);
+      refs.privacy = el('p', 'cvc-privacy', foot, privacyText(cfg, S.imageSource));
+      refs.submit = btn('cv-btn cv-btn--primary cv-btn--lg cvc-submit', foot, 'Criar carrossel');
+      refs.submit.addEventListener('click', submit);
 
-      root.replaceChildren(wrap);
-      var t = wrap.querySelector('[data-car-focus]');
-      if (notice && t) { try { t.focus(); } catch (e) { /* ok */ } }
+      buildPreview(aside);
+      root.replaceChildren(page);
+      loadIdentities();
     }
 
-    function buildInputs(form) {
-      // 3. Link
-      var url = el('input', 'car-input', null);
-      url.type = 'url'; url.inputMode = 'url'; url.autocomplete = 'off';
-      url.placeholder = 'https://www.instagram.com/reel/…';
-      url.value = S.url;
-      url.addEventListener('input', function () { S.url = url.value; clearError(); });
-      field(form, 'Link do Reel ou carrossel (opcional)', url);
-      refs.url = url;
-
-      // 4. Botões de áudio e fotos
-      var row = el('div', 'car-row', form);
-      var recBtn = el('button', 'car-btn car-btn-ghost', row);
-      recBtn.type = 'button';
-      refs.recBtn = recBtn;
-      recBtn.addEventListener('click', onRecClick);
-      var photoBtn = el('button', 'car-btn car-btn-ghost', row, 'Escolher até ' + (cfg.max_photos || 10) + ' fotos');
-      photoBtn.type = 'button';
-      refs.photoBtn = photoBtn;
-      var photoIn = el('input', 'car-sr-only', form);
-      photoIn.type = 'file'; photoIn.multiple = true; photoIn.accept = PHOTO_TYPES.join(',');
-      photoIn.setAttribute('aria-label', 'Escolher fotos');
-      photoIn.tabIndex = -1;
-      refs.photoIn = photoIn;
-      photoBtn.addEventListener('click', function () { photoIn.click(); });
-      photoIn.addEventListener('change', function () { addPhotos(photoIn.files); photoIn.value = ''; });
-
-      var recInfo = el('div', 'car-rec', form);
-      recInfo.setAttribute('role', 'status');
-      refs.recInfo = recInfo;
-      var recMsg = el('p', 'car-error car-rec-error', form);
-      recMsg.hidden = true;
-      refs.recMsg = recMsg;
-      var photoMsg = el('p', 'car-error', form);
-      photoMsg.hidden = true;
-      photoMsg.setAttribute('role', 'alert');
-      refs.photoMsg = photoMsg;
-      var thumbs = el('ul', 'car-photos', form);
-      thumbs.setAttribute('aria-label', 'Fotos escolhidas');
-      refs.thumbs = thumbs;
-      renderRec();
-      renderPhotos();
-
-      // 5. Vídeo
-      buildVideo(form);
-
-      // 6. Texto
-      var ta = el('textarea', 'car-textarea', null);
-      ta.rows = 5;
-      ta.placeholder = 'Cole aqui a transcrição, o roteiro ou suas anotações…';
-      ta.value = S.text;
-      ta.addEventListener('input', function () { S.text = ta.value; clearError(); });
-      var tf = field(form, 'Conteúdo falado / anotações', ta);
-      refs.text = ta;
-      var err = el('p', 'car-field-error', tf);
-      err.id = nextId('err');
-      err.setAttribute('role', 'alert');
-      err.hidden = true;
-      refs.err = err;
+    function svgChevron() {
+      var ns = 'http://www.w3.org/2000/svg';
+      var s = document.createElementNS(ns, 'svg');
+      s.setAttribute('width', '16'); s.setAttribute('height', '16'); s.setAttribute('viewBox', '0 0 24 24');
+      s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '2.2');
+      s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round'); s.setAttribute('aria-hidden', 'true');
+      var p = document.createElementNS(ns, 'path'); p.setAttribute('d', 'M15 18l-6-6 6-6'); s.appendChild(p);
+      return s;
     }
 
-    function buildVideo(form) {
-      var wrap = el('div', 'car-field', form);
-      var lid = nextId('vl');
-      el('span', 'car-label', wrap, 'Vídeo do Reel').id = lid;
-      var inp = el('input', 'car-sr-only', wrap);
-      inp.type = 'file'; inp.accept = 'video/*,.mp4,.mov,.m4v,.webm,.mkv';
-      inp.tabIndex = -1;
-      inp.setAttribute('aria-label', 'Escolher vídeo do Reel');
-      refs.videoIn = inp;
-      var drop = el('div', 'car-drop', wrap);
-      drop.tabIndex = 0;
-      drop.setAttribute('role', 'button');
-      drop.setAttribute('aria-labelledby', lid);
-      refs.drop = drop;
-      var info = el('span', '', drop);
-      refs.dropInfo = info;
-      var rm = el('button', 'car-btn car-btn-ghost', wrap, 'Remover vídeo');
-      rm.type = 'button';
-      rm.addEventListener('click', function () { S.video = null; renderVideo(); clearError(); });
-      refs.videoRm = rm;
-      var msg = el('p', 'car-error', wrap);
-      msg.hidden = true;
-      msg.setAttribute('role', 'alert');
-      refs.videoMsg = msg;
+    function section(parent, n, title) {
+      var s = el('section', 'cvc-card', parent);
+      var hid = nextId('h');
+      s.setAttribute('aria-labelledby', hid);
+      var hd = el('div', 'cvc-card-head', s);
+      el('span', 'cvc-num', hd, String(n)).setAttribute('aria-hidden', 'true');
+      el('h2', 'cv-h2', hd, title).id = hid;
+      return s;
+    }
 
-      function open() { inp.click(); }
-      drop.addEventListener('click', open);
-      drop.addEventListener('keydown', function (ev) {
-        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
-      });
+    /* ---------- 1. De onde vem a história? ---------- */
+    function buildSource(main) {
+      var sec = section(main, 1, 'De onde vem a história?');
+      refs.srcGroup = radioGroup(sec, 'cvc-sources', 'Fonte do conteúdo', SOURCES.map(function (o) {
+        return { key: o.key, build: function (b) { el('strong', '', b, o.label); el('span', '', b, o.sub); } };
+      }), S.source, pickSource);
+      refs.srcBody = el('div', 'cvc-src-body', sec);
+      var det = el('details', 'cvc-details', sec);
+      if (String(S.notes || '').trim()) det.open = true;
+      el('summary', '', det, 'Adicionar anotações (opcional)');
+      var ta = el('textarea', 'cv-textarea cvc-sunk', det);
+      ta.rows = 4; ta.placeholder = 'Pontos que não podem faltar, público, tom…';
+      ta.setAttribute('aria-label', 'Anotações'); ta.maxLength = 4000;
+      ta.value = S.notes || '';
+      ta.addEventListener('input', function () { S.notes = ta.value; });
+      refs.notes = det;
+      renderSourceBody();
+    }
+
+    function pickSource(key) {
+      if (key === S.source) return;
+      if (rec.state === 'recording') stopRec();
+      S.source = key;
+      S.imageSource = imageForSource(key, S.imageSource, aiImage);
+      refs.srcGroup.sync(key);
+      renderSourceBody();
+      syncImages();
+    }
+
+    function fieldError(parent, id) {
+      var p = el('p', 'cv-error-text', parent);
+      p.id = id; p.setAttribute('role', 'alert'); p.hidden = true;
+      return p;
+    }
+
+    function renderSourceBody() {
+      var body = refs.srcBody;
+      body.replaceChildren();
+      refs.err = null; refs.errTarget = null;
+      refs.notes.hidden = S.source === 'text';
+      var src = S.source;
+      if (src === 'link') {
+        var f = el('div', 'cv-field', body);
+        var id = nextId('link');
+        var lb = el('label', 'cv-label', f, 'Link do Reel ou carrossel'); lb.htmlFor = id;
+        var inp = el('input', 'cv-input cvc-sunk cvc-tall', f);
+        inp.id = id; inp.type = 'url'; inp.inputMode = 'url'; inp.autocomplete = 'off';
+        inp.placeholder = 'https://www.instagram.com/reel/…'; inp.value = S.url;
+        inp.addEventListener('input', function () { S.url = inp.value; clearError(); });
+        refs.err = fieldError(f, id + '-err'); refs.errTarget = inp;
+      } else if (src === 'video') {
+        buildDrop(body, 'video');
+      } else if (src === 'photos') {
+        buildDrop(body, 'photos');
+      } else if (src === 'audio') {
+        buildRecorder(body);
+      } else if (src === 'text') {
+        var ft = el('div', 'cv-field', body);
+        var tid = nextId('text');
+        var lt = el('label', 'cv-label', ft, 'Roteiro, transcrição ou anotações'); lt.htmlFor = tid;
+        var ta = el('textarea', 'cv-textarea cvc-sunk', ft);
+        ta.id = tid; ta.rows = 7; ta.placeholder = 'Cole aqui o texto que vai virar carrossel…'; ta.value = S.text;
+        ta.addEventListener('input', function () { S.text = ta.value; clearError(); });
+        refs.err = fieldError(ft, tid + '-err'); refs.errTarget = ta;
+      }
+    }
+
+    /* ---------- vídeo e fotos (área de soltar) ---------- */
+    function buildDrop(body, kind) {
+      var isVideo = kind === 'video';
+      var inp = el('input', 'cv-sr-only', body);
+      inp.type = 'file'; inp.tabIndex = -1; inp.setAttribute('aria-hidden', 'true');
+      inp.accept = isVideo ? 'video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm' : PHOTO_TYPES.join(',') + ',.png,.jpg,.jpeg,.webp';
+      if (!isVideo) inp.multiple = true;
+      var drop = btn('cvc-drop', body);
+      var did = nextId('drop');
+      drop.id = did;
+      var title = el('strong', '', drop);
+      el('span', 'cvc-drop-sub', drop, isVideo ? 'MP4, MOV ou WEBM · clique ou arraste até aqui'
+                                              : 'PNG, JPG ou WEBP · até 10 fotos, uma por slide');
+      var msg = fieldError(body, did + '-err');
+      refs.err = msg; refs.errTarget = drop;
+      var list = null;
+      if (!isVideo) { list = el('ul', 'cvc-photos', body); list.setAttribute('aria-label', 'Fotos escolhidas'); }
+
+      function paint() {
+        if (isVideo) {
+          title.textContent = S.video ? S.video.name + ' · ' + formatSize(S.video.size) + ' — trocar' : 'Escolher vídeo do Reel';
+          drop.classList.toggle('has-file', !!S.video);
+          return;
+        }
+        var n = S.photos.length;
+        title.textContent = n ? n + (n === 1 ? ' foto escolhida' : ' fotos escolhidas') + (n < MAX_PHOTOS ? ' — adicionar mais' : '') : 'Escolher fotos';
+        drop.classList.toggle('has-file', n > 0);
+        drop.disabled = n >= MAX_PHOTOS;
+        list.replaceChildren();
+        list.hidden = !n;
+        S.photos.forEach(function (p, i) {
+          if (!p.url) p.url = track(URL.createObjectURL(p.file));
+          var li = el('li', 'cvc-photo', list);
+          var img = el('img', '', li);
+          img.src = p.url; img.alt = 'Foto ' + (i + 1) + ': ' + p.file.name;
+          var rm = btn('cvc-photo-rm', li, '×');
+          rm.setAttribute('aria-label', 'Remover foto ' + (i + 1) + ': ' + p.file.name);
+          rm.addEventListener('click', function () {
+            S.photos.splice(i, 1);
+            paint();
+            var next = list.querySelectorAll('.cvc-photo-rm')[Math.min(i, S.photos.length - 1)];
+            (next || drop).focus();
+          });
+        });
+      }
+      function take(files) {
+        var errs = [];
+        if (isVideo) {
+          var f = files && files[0];
+          if (!f) return;
+          var v = validateVideo(f);
+          if (!v.ok) errs.push(v.error); else S.video = f;
+        } else {
+          Array.prototype.forEach.call(files || [], function (f) {
+            var r = validatePhoto(f, S.photos.length, cfg.max_photos || MAX_PHOTOS);
+            if (!r.ok) { if (errs.indexOf(r.error) === -1) errs.push(r.error); return; }
+            S.photos.push({ file: f, url: null });
+          });
+        }
+        paint();
+        if (errs.length) showError(errs.join(' '), false); else clearError();
+      }
+      drop.addEventListener('click', function () { inp.click(); });
+      inp.addEventListener('change', function () { take(inp.files); inp.value = ''; });
       ['dragenter', 'dragover'].forEach(function (n) {
         drop.addEventListener(n, function (ev) { ev.preventDefault(); drop.classList.add('is-over'); });
       });
       ['dragleave', 'drop'].forEach(function (n) {
         drop.addEventListener(n, function (ev) { ev.preventDefault(); drop.classList.remove('is-over'); });
       });
-      drop.addEventListener('drop', function (ev) {
-        var f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
-        if (f) setVideo(f);
-      });
-      inp.addEventListener('change', function () { if (inp.files[0]) setVideo(inp.files[0]); inp.value = ''; });
-      renderVideo();
-    }
-
-    function setVideo(f) {
-      var okType = /^video\//.test(f.type) || /\.(mp4|mov|m4v|webm|mkv)$/i.test(f.name);
-      if (!okType) {
-        refs.videoMsg.textContent = '"' + f.name + '" não parece ser um vídeo.';
-        refs.videoMsg.hidden = false;
-        return;
-      }
-      refs.videoMsg.hidden = true;
-      S.video = f;
-      renderVideo();
-      clearError();
-    }
-    function renderVideo() {
-      refs.dropInfo.textContent = S.video
-        ? S.video.name + ' — ' + formatSize(S.video.size)
-        : 'Clique ou arraste o vídeo do Reel até aqui';
-      refs.videoRm.hidden = !S.video;
-    }
-
-    /* ---------- fotos ---------- */
-    function addPhotos(fileList) {
-      var errs = [];
-      Array.prototype.forEach.call(fileList || [], function (f) {
-        var v = validatePhoto(f, S.photos.length, cfg.max_photos);
-        if (!v.ok) { errs.push(v.error); return; }
-        S.photos.push({ file: f, url: track(URL.createObjectURL(f)) });
-      });
-      if (S.photos.length && S.imageSource === 'print') {
-        S.imageSource = 'manual';
-        if (refs.imgSel) refs.imgSel.value = 'manual';
-      }
-      refs.photoMsg.textContent = errs.join(' ');
-      refs.photoMsg.hidden = !errs.length;
-      renderPhotos();
-      clearError();
-    }
-    function renderPhotos() {
-      refs.thumbs.replaceChildren();
-      refs.thumbs.hidden = !S.photos.length;
-      S.photos.forEach(function (p, i) {
-        if (!p.url) p.url = track(URL.createObjectURL(p.file));
-        var li = el('li', 'car-photo', refs.thumbs);
-        var img = el('img', '', li);
-        img.src = p.url; img.alt = 'Foto ' + (i + 1) + ': ' + p.file.name;
-        var b = el('button', 'car-photo-rm', li, '×');
-        b.type = 'button';
-        b.setAttribute('aria-label', 'Remover foto ' + (i + 1) + ': ' + p.file.name);
-        b.addEventListener('click', function () {
-          S.photos.splice(i, 1);
-          renderPhotos();
-          refs.photoBtn.focus();
-        });
-      });
-      refs.photoBtn.disabled = S.photos.length >= (cfg.max_photos || 10);
+      drop.addEventListener('drop', function (ev) { take(ev.dataTransfer && ev.dataTransfer.files); });
+      paint();
     }
 
     /* ---------- gravação ---------- */
+    function buildRecorder(body) {
+      var box = el('div', 'cvc-rec', body);
+      var b = btn('cvc-rec-btn', box);
+      el('span', 'cvc-rec-dot', b).setAttribute('aria-hidden', 'true');
+      var txt = el('div', 'cvc-rec-text', box);
+      var t = el('strong', '', txt);
+      var s = el('span', '', txt);
+      t.setAttribute('aria-live', 'off');
+      var live = el('span', 'cv-sr-only', box);
+      live.setAttribute('role', 'status');
+      var player = el('div', 'cvc-rec-player', body);
+      var err = fieldError(body, nextId('rec-err'));
+      refs.err = err; refs.errTarget = b;
+      refs.rec = { btn: b, title: t, sub: s, live: live, player: player };
+      b.addEventListener('click', onRecClick);
+      paintRec();
+    }
+
+    function recSecs() {
+      if (rec.state === 'recording') return (Date.now() - rec.t0) / 1000;
+      return S.audioSecs || 0;
+    }
+
+    function paintRec(announce) {
+      var r = refs.rec;
+      if (!r || !r.btn.isConnected) return;
+      var tx = recTexts(rec.state, recSecs());
+      r.title.textContent = tx.title;
+      r.sub.textContent = tx.sub;
+      r.btn.setAttribute('aria-label', tx.aria);
+      r.btn.setAttribute('aria-pressed', rec.state === 'recording' ? 'true' : 'false');
+      r.btn.classList.toggle('is-recording', rec.state === 'recording');
+      r.btn.disabled = rec.state === 'requesting';
+      if (announce) r.live.textContent = announce;
+      r.player.replaceChildren();
+      if (rec.state === 'recorded' && S.audio) {
+        var au = el('audio', '', r.player);
+        au.controls = true;
+        au.setAttribute('aria-label', 'Ouvir o áudio gravado');
+        if (!S.audioUrl) S.audioUrl = track(URL.createObjectURL(S.audio));
+        au.src = S.audioUrl;
+        var rm = btn('cv-btn cv-btn--sm cv-btn--ghost cv-btn--danger', r.player, 'Remover áudio');
+        rm.addEventListener('click', function () {
+          S.audio = null; S.audioSecs = 0; S.audioUrl = null;
+          rec.state = recNext(rec.state, 'remove'); paintRec('Áudio removido'); r.btn.focus();
+        });
+      }
+    }
+
     function pickMime() {
       if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) return '';
       var c = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
       for (var i = 0; i < c.length; i++) if (MediaRecorder.isTypeSupported(c[i])) return c[i];
       return '';
     }
-    function setRec(ev) { rec.state = recNext(rec.state, ev); renderRec(); }
+    function setRec(ev, announce) { rec.state = recNext(rec.state, ev); paintRec(announce); }
 
     function onRecClick() {
       if (rec.state === 'recording') { stopRec(); return; }
@@ -471,10 +692,9 @@
       startRec();
     }
     function startRec() {
-      refs.recMsg.hidden = true;
+      clearError();
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
-        refs.recMsg.textContent = 'Este navegador não permite gravar áudio. Envie um arquivo de vídeo ou áudio.';
-        refs.recMsg.hidden = false;
+        showError('Este navegador não permite gravar áudio. Escolha Vídeo ou Texto.', false);
         return;
       }
       setRec('start');
@@ -493,256 +713,320 @@
           if (disposed) return;
           var type = (r.mimeType || mime || 'audio/webm').split(';')[0];
           var blob = new Blob(rec.chunks, { type: type });
-          if (!blob.size) { setRec('error'); showRecError('A gravação ficou vazia. Tente de novo.'); return; }
-          S.audio = blob;
+          if (!blob.size) { setRec('error'); showError('A gravação ficou vazia. Tente de novo.', false); return; }
+          S.audio = blob; S.audioUrl = null;
           S.audioSecs = Math.round((Date.now() - rec.t0) / 1000);
-          setRec('stop');
+          setRec('stop', 'Gravação concluída: ' + formatClock(S.audioSecs));
           clearError();
         };
         r.start(1000);
         rec.t0 = Date.now();
-        rec.timer = setInterval(renderRecTime, 500);
-        setRec('granted');
-        refs.recBtn.focus();
+        rec.timer = setInterval(function () { paintRec(); }, 500);
+        setRec('granted', 'Gravando');
+        if (refs.rec) refs.rec.btn.focus();
       }).catch(function (e) {
         setRec(e && (e.name === 'NotAllowedError' || e.name === 'SecurityError') ? 'denied' : 'error');
-        showRecError(recErrorMessage(e));
+        showError(recErrorMessage(e), false);
       });
     }
-    function showRecError(m) { refs.recMsg.textContent = m; refs.recMsg.hidden = false; refs.recMsg.setAttribute('role', 'alert'); }
     function stopRec() {
       try { if (rec.recorder && rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch (e) { /* ok */ }
     }
-    function removeAudio() { S.audio = null; S.audioSecs = 0; setRec('remove'); clearError(); refs.recBtn.focus(); }
 
-    function renderRecTime() {
-      var t = document.getElementById('car-rec-time');
-      if (t) t.textContent = formatClock((Date.now() - rec.t0) / 1000);
+    /* ---------- 2. Como deve ficar? ---------- */
+    function styleKeys() {
+      var have = cfg && cfg.styles ? Object.keys(cfg.styles) : STYLE_ORDER;
+      var ord = STYLE_ORDER.filter(function (k) { return have.indexOf(k) !== -1; });
+      have.forEach(function (k) { if (ord.indexOf(k) === -1) ord.push(k); });
+      return ord;
     }
-    function renderRec() {
-      if (!refs.recBtn) return;
-      if (rec.state === 'idle' && S.audio) rec.state = 'recorded';
-      var st = rec.state;
-      var label = st === 'recording' ? 'Parar gravação'
-        : st === 'recorded' ? 'Gravar de novo' : 'Gravar áudio da história';
-      refs.recBtn.textContent = label;
-      refs.recBtn.classList.toggle('is-recording', st === 'recording');
-      refs.recBtn.setAttribute('aria-pressed', st === 'recording' ? 'true' : 'false');
-      refs.recBtn.disabled = st === 'requesting';
-      refs.recInfo.replaceChildren();
-      refs.recInfo.hidden = st === 'idle' || st === 'requesting';
-      if (st === 'recording') {
-        el('span', 'car-rec-dot', refs.recInfo).setAttribute('aria-hidden', 'true');
-        el('span', '', refs.recInfo, 'Gravando… ');
-        var t = el('strong', '', refs.recInfo, '0:00');
-        t.id = 'car-rec-time';
-      } else if (st === 'recorded' && S.audio) {
-        el('span', '', refs.recInfo, 'Áudio gravado (' + formatClock(S.audioSecs || 0) + ', ' + formatSize(S.audio.size) + ')');
-        var au = el('audio', 'car-rec-audio', refs.recInfo);
-        au.controls = true;
-        if (!S.audioUrl) S.audioUrl = track(URL.createObjectURL(S.audio));
-        au.src = S.audioUrl;
-        var rm = el('button', 'car-btn car-btn-ghost', refs.recInfo, 'Remover áudio');
-        rm.type = 'button';
-        rm.addEventListener('click', removeAudio);
+    function styleObj(k) { return (cfg && cfg.styles && cfg.styles[k]) || k; }
+    function styleName(k) {
+      return (cfg && cfg.labels && cfg.labels.styles && cfg.labels.styles[k]) ||
+        (cfg && cfg.styles && cfg.styles[k] && cfg.styles[k].label) || STYLE_NAMES[k] || k;
+    }
+
+    function buildLook(main) {
+      var sec = section(main, 2, 'Como deve ficar?');
+      var f1 = el('div', 'cvc-group', sec);
+      var l1 = el('span', 'cvc-group-label', f1, 'Estilo visual');
+      l1.id = nextId('lbl');
+      var lib = slideLib();
+      refs.styleGroup = radioGroup(f1, 'cvc-styles', 'Estilo visual', styleKeys().map(function (k) {
+        return {
+          key: k, build: function (b) {
+            var th = el('span', 'cvc-style-thumb', b);
+            th.setAttribute('aria-hidden', 'true');
+            if (lib && lib.mountScaled) {
+              try {
+                lib.mountScaled(th, SAMPLE, { style: styleObj(k), styleName: k, format: '4:5', index: 0, total: 5,
+                                              look: { showAuthor: false } }, 80);
+              } catch (e) { console.error('miniatura do estilo', k, e); }
+            }
+            el('span', 'cvc-style-name', b, styleName(k));
+          }
+        };
+      }), S.style, function (k) { S.style = k; refs.styleGroup.sync(k); renderPreview(); });
+
+      var row = el('div', 'cvc-row', sec);
+      var f2 = el('div', 'cvc-group', row);
+      el('span', 'cvc-group-label', f2, 'Formato');
+      refs.fmtGroup = radioGroup(f2, 'cvc-formats', 'Formato', FORMATS.map(function (o) {
+        return {
+          key: o.key, build: function (b) {
+            var box = el('span', 'cvc-fmt-box', b);
+            box.setAttribute('aria-hidden', 'true');
+            var ic = el('span', 'cvc-fmt-ic', box);
+            ic.style.width = o.iw + 'px'; ic.style.height = o.ih + 'px';
+            ic.setAttribute('aria-hidden', 'true');
+            el('strong', '', b, o.label);
+            el('span', '', b, o.sub);
+          }
+        };
+      }), S.format, function (k) { S.format = k; refs.fmtGroup.sync(k); renderPreview(); });
+
+      var f3 = el('div', 'cvc-group', row);
+      el('span', 'cvc-group-label', f3, 'Imagens');
+      refs.imgWrap = f3;
+      refs.imgGroupSlot = el('div', '', f3);
+      refs.imgHelp = el('p', 'cv-help cvc-img-help', f3);
+      refs.imgHelp.id = nextId('imghelp');
+      syncImages();
+    }
+
+    function syncImages() {
+      if (!refs.imgGroupSlot) return;
+      var ae = document.activeElement;
+      var hadFocus = ae && refs.imgGroupSlot.contains(ae);
+      refs.imgGroupSlot.replaceChildren();
+      var help = [];
+      refs.imgGroup = radioGroup(refs.imgGroupSlot, 'cvc-images', 'Imagens', IMAGES.map(function (o) {
+        var ok = imageAllowed(o.key, S.source, aiImage);
+        var why = ok ? '' : imageDisabledReason(o.key, isAdmin);
+        if (!ok && o.key === 'ai') help.push(why);
+        return { key: o.key, disabled: !ok, title: why, build: function (b) { b.textContent = o.label; } };
+      }), S.imageSource, function (k) { S.imageSource = k; refs.imgGroup.sync(k); renderPrivacy(); renderPreview(); });
+      refs.imgHelp.textContent = help.join(' ');
+      refs.imgHelp.hidden = !help.length;
+      if (help.length) refs.imgGroup.el.setAttribute('aria-describedby', refs.imgHelp.id);
+      if (hadFocus) {
+        var c = refs.imgGroup.el.querySelector('[tabindex="0"]');
+        if (c) c.focus();
       }
-    }
-
-    /* ---------- identidade e visual ---------- */
-    function buildIdentity(form) {
-      var fs = el('fieldset', 'car-fieldset', form);
-      el('legend', 'car-label', fs, 'Identidade nos slides');
-      var top = el('div', 'car-identity', fs);
-      var av = el('button', 'car-avatar', top);
-      av.type = 'button';
-      av.setAttribute('aria-label', 'Escolher foto de perfil');
-      refs.avatarBtn = av;
-      var avIn = el('input', 'car-sr-only', top);
-      avIn.type = 'file'; avIn.accept = PHOTO_TYPES.join(','); avIn.tabIndex = -1;
-      avIn.setAttribute('aria-label', 'Foto de perfil');
-      refs.avatarIn = avIn;
-      av.addEventListener('click', function () { avIn.click(); });
-      avIn.addEventListener('change', function () {
-        var f = avIn.files[0]; avIn.value = '';
-        if (!f) return;
-        var v = validatePhoto(f, 0, 1);
-        if (!v.ok) { carToast(v.error, 'error'); return; }
-        S.avatar = f; S.avatarUrl = null; renderAvatar();
-      });
-      var fields = el('div', 'car-identity-fields', top);
-      var nm = el('input', 'car-input', null);
-      nm.type = 'text'; nm.autocomplete = 'name'; nm.maxLength = 100; nm.value = S.name;
-      nm.addEventListener('input', function () { S.name = nm.value; saveIdentity(S); });
-      field(fields, 'Nome', nm);
-      var hd = el('input', 'car-input', null);
-      hd.type = 'text'; hd.autocomplete = 'off'; hd.maxLength = 60; hd.placeholder = '@seuperfil'; hd.value = S.handle;
-      hd.addEventListener('input', function () { S.handle = hd.value; saveIdentity(S); });
-      field(fields, '@ do Instagram', hd);
-      refs.name = nm; refs.handle = hd;
-      var rm = el('button', 'car-btn car-btn-ghost', fs, 'Remover foto de perfil');
-      rm.type = 'button';
-      rm.addEventListener('click', function () { S.avatar = null; S.avatarUrl = null; renderAvatar(); });
-      refs.avatarRm = rm;
-      renderAvatar();
-    }
-    function renderAvatar() {
-      refs.avatarBtn.replaceChildren();
-      if (S.avatar) {
-        if (!S.avatarUrl) S.avatarUrl = track(URL.createObjectURL(S.avatar));
-        var img = el('img', '', refs.avatarBtn);
-        img.src = S.avatarUrl; img.alt = '';
-      } else {
-        el('span', '', refs.avatarBtn, ((S.name || '?').trim().charAt(0) || '?').toUpperCase()).setAttribute('aria-hidden', 'true');
-      }
-      refs.avatarRm.hidden = !S.avatar;
-    }
-
-    function select(form, label, options, value, onChange) {
-      var s = el('select', 'car-select', null);
-      options.forEach(function (o) {
-        var op = el('option', '', s, o.label);
-        op.value = o.value;
-      });
-      s.value = value;
-      s.addEventListener('change', function () { onChange(s.value); });
-      return { sel: s, wrap: field(form, label, s) };
-    }
-
-    function buildLook(form) {
-      // Estilo + mini-preview
-      var styles = Object.keys(cfg.styles || {});
-      var names = { editorial: 'Editorial', dark: 'Dark', moderno: 'Moderno', minimalista: 'Minimalista', viral: 'Viral', storytelling: 'Storytelling', twitter: 'Twitter' };
-      var st = select(form, 'Estilo visual', styles.map(function (k) { return { value: k, label: names[k] || k }; }),
-        S.style, function (v) { S.style = v; renderPreview(); });
-      refs.styleSel = st.sel;
-      var prev = el('div', 'car-style-preview', st.wrap);
-      prev.setAttribute('aria-hidden', 'true');
-      refs.preview = prev;
+      renderPrivacy();
       renderPreview();
+    }
 
-      var imgOpts = [
-        { value: 'print', label: 'Quadros do vídeo' },
-        { value: 'none', label: 'Só texto' }
-      ];
-      if (cfg.gamma) imgOpts.push({ value: 'ai', label: 'Fotos geradas por IA (Gamma)' });
-      imgOpts.push({ value: 'manual', label: 'Minhas fotos' });
-      if (S.imageSource === 'ai' && !cfg.gamma) S.imageSource = 'print';
-      var im = select(form, 'Imagens do carrossel', imgOpts, S.imageSource, function (v) { S.imageSource = v; });
-      refs.imgSel = im.sel;
+    function renderPrivacy() { if (refs.privacy) refs.privacy.textContent = privacyText(cfg, S.imageSource); }
 
-      var fm = Object.keys(cfg.formats || { '4:5': 1 });
-      var ff = select(form, 'Formato', fm.map(function (k) {
-        return { value: k, label: (cfg.formats[k] && cfg.formats[k].label) || k };
-      }), S.format, function (v) { S.format = v; renderPreview(); });
-      refs.fmtSel = ff.sel;
+    /* ---------- 3. Quem assina ---------- */
+    function buildSigner(main) {
+      var sec = section(main, 3, 'Quem assina');
+      refs.idSlot = el('div', 'cvc-ids-slot', sec);
+      var man = btn('cvc-manage', sec, 'Gerenciar identidades');
+      man.addEventListener('click', function () {
+        if (!window.CarIdentities) return;
+        window.CarIdentities.open({
+          onChange: function (l) { applyIdentities(l); },
+          onClose: function () { if (refs.manage && refs.manage.isConnected) refs.manage.focus(); }
+        });
+      });
+      refs.manage = man;
 
-      var row = el('div', 'car-row', form);
-      var models = (cfg.whisper_models && cfg.whisper_models.length) ? cfg.whisper_models : ['turbo'];
-      var wm = select(row, 'Modelo do Whisper', models.map(function (m) { return { value: m, label: m }; }),
-        models.indexOf(S.whisperModel) !== -1 ? S.whisperModel : models[0], function (v) { S.whisperModel = v; });
-      refs.modelSel = wm.sel;
-      S.whisperModel = wm.sel.value;
-      var lg = select(row, 'Idioma', LANGS.map(function (l) { return { value: l.value, label: l.label }; }),
-        S.lang, function (v) { S.lang = v; });
-      refs.langSel = lg.sel;
+      var det = el('details', 'cvc-details', sec);
+      var sm = el('summary', '', det, 'Transcrição (avançado) · ' + advSummary(S.whisperModel, S.lang));
+      var grid = el('div', 'cvc-adv', det);
+      function sel(label, options, value, onChange) {
+        var f = el('div', 'cv-field', grid);
+        var id = nextId('sel');
+        var lb = el('label', 'cv-label', f, label); lb.htmlFor = id;
+        var s = el('select', 'cv-select cvc-sunk', f);
+        s.id = id;
+        options.forEach(function (o) { var op = el('option', '', s, o.label); op.value = o.value; });
+        s.value = value;
+        s.addEventListener('change', function () { onChange(s.value); sm.textContent = 'Transcrição (avançado) · ' + advSummary(S.whisperModel, S.lang); });
+        return s;
+      }
+      var models = whisperOptions(cfg && cfg.whisper_models);
+      if (!models.some(function (m) { return m.value === S.whisperModel; })) S.whisperModel = models[0].value;
+      sel('Modelo do Whisper', models, S.whisperModel, function (v) { S.whisperModel = v; });
+      sel('Idioma do áudio', LANGS, S.lang, function (v) { S.lang = v; });
+      paintIdentities();
+    }
+
+    function loadIdentities() {
+      if (!window.CarIdentities) { ids.error = 'Não consegui carregar as identidades.'; paintIdentities(); return; }
+      window.CarIdentities.list().then(applyIdentities).catch(function (e) {
+        if (disposed) return;
+        ids.error = (e && e.message) || 'Não consegui carregar as identidades.';
+        paintIdentities();
+      });
+    }
+
+    function applyIdentities(list) {
+      if (disposed) return;
+      ids.items = (list || []).filter(function (i) { return String(i.name || '').trim(); });
+      ids.error = null;
+      if (!ids.items.some(function (i) { return i.id === S.identityId; })) {
+        var d = window.CarIdentities.defaultOf(ids.items);
+        S.identityId = d ? d.id : null;
+      }
+      paintIdentities();
+      renderPreview();
+    }
+
+    function paintIdentities() {
+      var slot = refs.idSlot;
+      if (!slot) return;
+      slot.replaceChildren();
+      if (ids.error) {
+        var e = el('p', 'cv-error-text', slot, ids.error);
+        e.setAttribute('role', 'alert');
+        return;
+      }
+      if (!ids.items) {
+        var sk = el('div', 'cvc-ids');
+        sk.setAttribute('aria-hidden', 'true');
+        el('div', 'cv-skel cvc-id-skel', sk); el('div', 'cv-skel cvc-id-skel', sk);
+        slot.appendChild(sk);
+        return;
+      }
+      var CI = window.CarIdentities;
+      refs.idGroup = radioGroup(slot, 'cvc-ids', 'Identidade', ids.items.map(function (i) {
+        return {
+          key: i.id, build: function (b) {
+            el('span', 'cvc-id-av', b, CI.initials(i.name)).setAttribute('aria-hidden', 'true');
+            var t = el('span', 'cvc-id-text', b);
+            el('strong', '', t, i.name);
+            el('span', '', t, CI.handleLabel(i.handle));
+            if (i.is_default) el('span', 'cvc-id-badge', b, 'Padrão');
+          }
+        };
+      }), S.identityId, function (k) { S.identityId = k; refs.idGroup.sync(k); renderPreview(); });
+    }
+
+    function currentIdentity() {
+      return (ids.items || []).find(function (i) { return i.id === S.identityId; }) || null;
+    }
+
+    /* ---------- prévia ---------- */
+    function buildPreview(aside) {
+      el('span', 'cvc-aside-label', aside, 'Prévia');
+      refs.stage = el('div', 'cvc-stage', aside);
+      refs.stage.setAttribute('aria-hidden', 'true');
+      refs.caption = el('span', 'cvc-caption', aside);
+      renderPreview();
     }
 
     function renderPreview() {
-      if (!refs.preview) return;
-      refs.preview.replaceChildren();
-      if (!window.CarouselSlide) return;
-      var slide = { kind: 'capa', title: 'Sua história vira carrossel', body: 'Cada ideia em um slide.', highlight: 'carrossel' };
-      var fmt = S.format && cfg.formats && cfg.formats[S.format] ? S.format : '4:5';
+      if (!refs.stage) return;
+      var fmt = FORMATS.find(function (f) { return f.key === S.format; }) || FORMATS[0];
+      refs.caption.textContent = styleName(S.style) + ' · ' + FORMAT_NAMES[fmt.key];
+      if (mq && mq.matches) return;     // prévia escondida: não desenha à toa
+      var lib = slideLib();
+      if (!lib || !lib.mountScaled) return;
+      var w = Math.round(Math.min(264, 400 / fmt.ratio));
+      var idt = currentIdentity();
+      var slide = { kind: SAMPLE.kind, title: SAMPLE.title, highlight: SAMPLE.highlight, body: SAMPLE.body };
+      if (S.imageSource === 'none') slide.design = { imageMode: 'none' };
       try {
-        CarouselSlide.mountScaled(refs.preview, slide,
-          { style: cfg.styles[S.style], styleName: S.style, format: fmt, index: 0, total: 5 }, 132);
-      } catch (e) { console.error('mini-preview', e); }
+        lib.mountScaled(refs.stage, slide, {
+          style: styleObj(S.style), styleName: S.style, format: fmt.key, index: 0, total: 7,
+          look: { showAuthor: true },
+          identity: idt ? { name: idt.name, handle: idt.handle, avatar: null } : null
+        }, w);
+      } catch (e) { console.error('prévia', e); }
     }
+    function onMq() { renderPreview(); }
 
     /* ---------- validação e envio ---------- */
     function clearError() {
-      if (!refs.err) return;
-      refs.err.hidden = true;
-      [refs.url, refs.text].forEach(function (c) {
-        if (!c) return;
-        c.removeAttribute('aria-invalid');
-        c.removeAttribute('aria-describedby');
-      });
+      if (refs.err) { refs.err.hidden = true; refs.err.textContent = ''; }
+      if (refs.errTarget) { refs.errTarget.removeAttribute('aria-invalid'); refs.errTarget.removeAttribute('aria-describedby'); }
     }
-    function showError(msg) {
+    function showError(msg, focus) {
+      if (!refs.err) { carToast(msg, 'error'); return; }
       refs.err.textContent = msg;
       refs.err.hidden = false;
-      [refs.url, refs.text].forEach(function (c) {
-        c.setAttribute('aria-invalid', 'true');
-        c.setAttribute('aria-describedby', refs.err.id);
-      });
-      refs.text.focus();
+      if (refs.errTarget) {
+        refs.errTarget.setAttribute('aria-invalid', 'true');
+        refs.errTarget.setAttribute('aria-describedby', refs.err.id);
+        if (focus) { try { refs.errTarget.focus(); } catch (e) { /* ok */ } }
+      }
+    }
+    function showFormError(msg) {
+      refs.formBanner.querySelectorAll('.cvc-form-error').forEach(function (n) { n.remove(); });
+      var b = el('div', 'cv-banner cv-banner--danger cvc-form-error');
+      b.setAttribute('role', 'alert');
+      el('span', '', b, msg);
+      refs.formBanner.insertBefore(b, refs.formBanner.firstChild);
+      b.scrollIntoView({ block: 'nearest' });
     }
 
     function submit() {
       if (job.active) return;
       var v = validate(S);
-      if (!v.ok) { showError(v.error); return; }
-      if (rec.state === 'recording') stopRec();
+      if (!v.ok) { showError(v.error, true); return; }
+      if (rec.state === 'recording') { stopRec(); return; }
+      refs.formBanner.querySelectorAll('.cvc-form-error').forEach(function (n) { n.remove(); });
       refs.submit.disabled = true;
       refs.submit.textContent = 'Enviando…';
-      var fd = buildFormData(S);
-      carApi('', { method: 'POST', form: fd }).then(function (r) {
+      carApi('', { method: 'POST', form: buildFormData(S) }).then(function (r) {
         if (disposed) return;
         if (!r || !r.job_id) throw new Error('O servidor não devolveu a tarefa.');
         startProgress(r.job_id);
       }).catch(function (e) {
         if (disposed) return;
-        refs.submit.disabled = false;
-        refs.submit.textContent = 'Criar meu carrossel';
+        resetSubmit();
         showFormError(e && e.message ? e.message : 'Não consegui enviar. Tente de novo.');
       });
     }
-    function showFormError(msg) {
-      var old = refs.form.querySelector('.car-banner.is-error');
-      if (old) old.remove();
-      var b = el('div', 'car-banner is-error');
-      b.setAttribute('role', 'alert');
-      el('span', '', b, msg);
-      refs.form.insertBefore(b, refs.form.firstChild);
-      b.scrollIntoView({ block: 'nearest' });
+    function resetSubmit() {
+      if (!refs.submit) return;
+      refs.submit.disabled = false;
+      refs.submit.textContent = 'Criar carrossel';
     }
 
-    /* ---------- progresso ---------- */
+    /* ---------- progresso (modal) ---------- */
     var pv = {};
     function startProgress(jobId) {
-      job.id = jobId; job.active = true; job.cancelling = false; job.failures = 0;
-      job.t0 = Date.now(); job.token += 1;
-      freeUrls(); S.photos.forEach(function (p) { p.url = null; }); S.avatarUrl = null; S.audioUrl = null;
-      var wrap = el('div', 'car-progress-view');
-      var h = el('h2', 'car-title', wrap, 'Criando seu carrossel…');
-      h.tabIndex = -1; h.setAttribute('data-car-focus', '1');
-      pv.sub = el('p', 'car-subtitle', wrap, 'Isso leva de alguns segundos a alguns minutos, conforme o vídeo.');
+      job.id = jobId; job.active = true; job.cancelling = false; job.failures = 0; job.token += 1; job.bg = false;
+      if (refs.submit) refs.submit.textContent = 'Criando…';
+      var body = el('div', 'cvc-gen');
+      pv.list = el('ol', 'cvc-gen-steps', body);
+      pv.sub = el('p', 'cvc-gen-sub', body, 'Leva cerca de um minuto. Pode continuar em outra aba.');
       pv.sub.setAttribute('role', 'status');
-      pv.steps = el('ol', 'car-steps', wrap);
-      pv.elapsed = el('p', 'car-hint', wrap, formatElapsed(0));
-      pv.warn = el('div', 'car-warns', wrap);
-      pv.cancel = el('button', 'car-btn car-btn-danger', wrap, 'Cancelar criação');
-      pv.cancel.type = 'button';
+      pv.warn = el('div', 'cvc-gen-warn', body);
+      var foot = el('div', 'cv-modal-foot', body);
+      pv.cancel = btn('cv-btn cv-btn--sm cv-btn--danger', foot, 'Cancelar criação');
       pv.cancel.addEventListener('click', cancelJob);
-      root.replaceChildren(wrap);
-      try { h.focus(); } catch (e) { /* ok */ }
-      renderSteps([{ key: 'ler', label: 'Lendo o conteúdo', state: 'active' }]);
-      job.clock = setInterval(function () { pv.elapsed.textContent = formatElapsed((Date.now() - job.t0) / 1000); }, 1000);
+      job.modal = carModal({
+        title: 'Montando seu carrossel…', body: body,
+        onClose: function () {
+          job.modal = null;
+          if (job.active && !disposed) {
+            job.bg = true;
+            if (refs.submit) refs.submit.textContent = 'Criando…';
+            carToast('A criação continua. Avisaremos quando o carrossel ficar pronto.');
+          }
+        }
+      });
+      job.modal.root.classList.add('cvc-gen-modal');
+      paintSteps(mapSteps([], 'running'));
       schedulePoll(0);
     }
 
-    function renderSteps(steps) {
-      pv.steps.replaceChildren();
-      steps.forEach(function (s, i) {
-        var li = el('li', 'car-step is-' + (s.state === 'cancelled' ? 'error' : s.state), pv.steps);
+    function paintSteps(steps) {
+      if (!pv.list) return;
+      pv.list.replaceChildren();
+      steps.forEach(function (s) {
+        var li = el('li', 'cvc-gen-step is-' + s.state, pv.list);
         if (s.state === 'active') li.setAttribute('aria-current', 'step');
-        var m = el('span', 'car-step-mark', li, stepMark(s.state, i));
+        var m = el('span', 'cvc-gen-mark', li, s.state === 'done' ? '✓' : s.state === 'error' ? '!' : '');
         m.setAttribute('aria-hidden', 'true');
-        var lab = el('span', '', li, s.label);
-        var state = { pending: 'pendente', active: 'em andamento', done: 'concluída', error: 'com erro', cancelled: 'cancelada' }[s.state] || '';
-        el('span', 'car-sr-only', li, ' — ' + state);
-        if (s.state === 'active') li.appendChild(el('span', 'car-spinner', null)).setAttribute('aria-hidden', 'true');
+        el('span', '', li, s.label);
+        var st = { pending: 'pendente', active: 'em andamento', done: 'concluído', error: 'com erro' }[s.state] || '';
+        el('span', 'cv-sr-only', li, ' — ' + st);
       });
     }
 
@@ -756,62 +1040,59 @@
       carApi('/job/' + encodeURIComponent(job.id)).then(function (j) {
         if (disposed || token !== job.token) return;
         job.failures = 0;
-        onJob(j);
+        onJob(j || {});
       }).catch(function (e) {
         if (disposed || token !== job.token) return;
         job.failures += 1;
         if ((e && e.status === 404) || job.failures >= 5) {
-          failJob((e && e.status === 404) ? 'A tarefa não foi encontrada (o servidor pode ter reiniciado).' : (e && e.message) || 'Perdi a conexão com o servidor.');
+          failJob((e && e.status === 404) ? 'A tarefa não foi encontrada (o servidor pode ter reiniciado).'
+                                          : (e && e.message) || 'Perdi a conexão com o servidor.');
         } else schedulePoll(POLL_MS);
       });
     }
 
+    function closeModal() { if (job.modal) { var m = job.modal; job.modal = null; m.close(); } }
+
     function onJob(j) {
-      if (Array.isArray(j.steps) && j.steps.length) renderSteps(j.steps);
-      if (j.sub && j.sub.label) {
+      paintSteps(mapSteps(j.steps, j.status));
+      if (pv.sub && j.sub && j.sub.label) {
         pv.sub.textContent = j.sub.label + (typeof j.sub.pct === 'number' ? ' (' + Math.round(j.sub.pct) + '%)' : '');
       }
-      pv.warn.replaceChildren();
-      (j.warnings || []).forEach(function (w) {
-        var b = el('div', 'car-banner', pv.warn);
-        el('span', '', b, w);
-      });
       if (j.status === 'running') { schedulePoll(POLL_MS); return; }
       stopPolling();
       job.active = false;
       if (j.status === 'done') {
         var cid = j.carousel_id;
-        if (!cid) { failJob('A criação terminou, mas não recebi o carrossel. Veja "Meus carrosséis".'); return; }
-        (j.warnings || []).slice(0, 3).forEach(function (w) { carToast(w, 'warn'); });
-        S = null;   // formulário zerado na próxima vez
+        if (!cid) { failJob('A criação terminou, mas não recebi o carrossel. Veja em Meus carrosséis.'); return; }
+        var bg = job.bg;
+        closeModal();
+        (j.warnings || []).slice(0, 3).forEach(function (w) { carToast(w); });
+        S = null;
+        if (bg) {
+          S = freshState(cfg);       // o formulário continua na tela: começa outro do zero
+          render();
+          carToast('Carrossel criado. Revise e baixe quando quiser.', '', {
+            duration: 8000, action: { label: 'Abrir', onClick: function () { switchCarouselView('editor', { id: cid }); } }
+          });
+          return;
+        }
         switchCarouselView('editor', { id: cid });
+        carToast('Carrossel criado. Revise e baixe quando quiser.');
         return;
       }
-      if (j.status === 'cancelled') {
-        showForm({ kind: 'info', text: 'Criação cancelada. Seus dados continuam aqui.' });
-        return;
-      }
-      failJob(j.error || 'Não foi possível criar o carrossel.', j.steps);
+      closeModal();
+      resetSubmit();
+      if (j.status === 'cancelled') { carToast('Criação cancelada. Seus dados continuam aqui.'); return; }
+      failJob(j.error || 'Não foi possível criar o carrossel.');
     }
 
-    function failJob(msg, steps) {
+    function failJob(msg) {
       stopPolling();
       job.active = false;
-      var wrap = el('div', 'car-progress-view');
-      var h = el('h2', 'car-title', wrap, 'Não consegui criar o carrossel');
-      h.tabIndex = -1; h.setAttribute('data-car-focus', '1');
-      var b = el('div', 'car-banner is-error', wrap);
-      b.setAttribute('role', 'alert');
-      el('span', '', b, msg);
-      if (steps && steps.length) {
-        pv = { steps: el('ol', 'car-steps', wrap) };
-        renderSteps(steps);
-      }
-      var back = el('button', 'car-btn car-btn-primary', wrap, 'Voltar e tentar de novo');
-      back.type = 'button';
-      back.addEventListener('click', function () { showForm(); });
-      root.replaceChildren(wrap);
-      try { h.focus(); } catch (e) { /* ok */ }
+      closeModal();
+      resetSubmit();
+      if (!refs.formBanner || !refs.formBanner.isConnected) { carToast(msg, 'error'); return; }
+      showFormError(msg);
     }
 
     function cancelJob() {
@@ -821,32 +1102,31 @@
       pv.cancel.textContent = 'Cancelando…';
       carApi('/job/' + encodeURIComponent(job.id) + '/cancel', { method: 'POST' }).catch(function (e) {
         job.cancelling = false;
-        pv.cancel.disabled = false;
-        pv.cancel.textContent = 'Cancelar criação';
+        if (pv.cancel) { pv.cancel.disabled = false; pv.cancel.textContent = 'Cancelar criação'; }
         carToast(e && e.message ? e.message : 'Não consegui cancelar.', 'error');
       });
     }
 
     function stopPolling() {
       clearTimeout(job.timer); job.timer = null;
-      clearInterval(job.clock); job.clock = null;
       job.token += 1;
     }
 
     function dispose() {
       disposed = true;
       stopPolling();
+      closeModal();
       clearInterval(rec.timer);
       try { if (rec.recorder && rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch (e) { /* ok */ }
       if (rec.stream) rec.stream.getTracks().forEach(function (t) { t.stop(); });
+      if (mq) { try { mq.removeEventListener('change', onMq); } catch (e) { /* ok */ } }
       freeUrls();
-      if (S) { S.audioUrl = null; S.avatarUrl = null; S.photos.forEach(function (p) { p.url = null; }); }
+      if (S) { S.audioUrl = null; S.photos.forEach(function (p) { p.url = null; }); }
     }
 
-    return {
-      showForm: showForm, dispose: dispose,
-      busy: function () { return job.active; }
-    };
+    if (mq) { try { mq.addEventListener('change', onMq); } catch (e) { /* Safari antigo */ } }
+
+    return { render: render, dispose: dispose, busy: function () { return job.active; } };
   }
 
   if (typeof CarCore !== 'undefined') {

@@ -55,18 +55,21 @@ def test_tablist_car_panel_no_common():
 def test_pagina_registrada_no_roteamento():
     app = _app()
     rota, titulo, admin_only, script = app._PAGES["carrosseis"]
-    assert (rota, titulo, admin_only, script) == ("/carrosseis", "Carrosséis", True, "carrosseis")
+    # v2: a equipe também cria carrosséis (cada papel vê os próprios)
+    assert (rota, titulo, admin_only, script) == ("/carrosseis", "Carrosséis", False, "carrosseis")
+    assert app._PAGES["admin-ia"] == ("/admin/ia", "Configurações de IA", True, "admin-ia")
     assert app._TAB_TO_PAGE["carousel"] == "carrosseis"
     assert re.search(r"'carrosseis':\s*'/carrosseis'", _ler("static/js/common.js"))
     grupo = [g for g in app._NAV if g["label"] == "Criar"][0]
-    assert grupo["empty_for_public"] is True
-    assert [i["tab"] for i in grupo["items"]] == ["carousel"] and grupo["items"][0]["admin_only"]
+    assert grupo["empty_for_public"] is False
+    assert [i["tab"] for i in grupo["items"]] == ["carousel"] and not grupo["items"][0]["admin_only"]
 
 
 def test_pagina_js_decide_share_ou_lista():
     js = _ler("static/js/pages/carrosseis.js")
-    assert "PAGE_INIT" in js and "openCarouselShare" in js and "initCarouselTab" in js
-    assert "carrossel" in js and "goToPage('transcricoes')" in js
+    assert "PAGE_INIT" in js and "initCarouselTab" in js
+    nucleo = _ler("static/carousel.js")
+    assert "carRouteFromLocation" in nucleo and "popstate" in nucleo and "/c/" in nucleo
 
 
 def test_configuracoes_mostra_status_e_vem_do_common():
@@ -86,7 +89,7 @@ def test_link_antigo_de_compartilhamento_vai_para_a_pagina():
         req = types.SimpleNamespace(query_params=QueryParams("carrossel=tok_abc-123"),
                                     state=types.SimpleNamespace(role=papel))
         resp = asyncio.run(app.serve_home(req))
-        assert resp.headers["location"] == "/carrosseis?carrossel=tok_abc-123"
+        assert resp.headers["location"] == "/c/tok_abc-123"
 
 
 # ── template da página ───────────────────────────────────────────────────────
@@ -97,12 +100,12 @@ def _pagina():
 def test_item_do_menu_na_pagina():
     html = _pagina()
     tag = re.search(r'<a [^>]*id="main-tab-carousel"[^>]*>', html).group(0)
-    assert "admin-only" in tag and 'href="/carrosseis"' in tag and 'aria-current="page"' in tag
+    assert "admin-only" not in tag and 'href="/carrosseis"' in tag and 'aria-current="page"' in tag
 
 
 def test_card_e_secoes_no_html():
     html = _pagina()
-    assert re.search(r'id="card-carousel"[^>]*role="region"[^>]*aria-labelledby="page-title"', html)
+    assert re.search(r'id="card-carousel"[^>]*role="region"[^>]*aria-label="Carrosséis"', html)
     assert 'id="card-carousel" style' not in html
     for v in ("lista", "criar", "editor", "share"):
         assert f'id="car-view-{v}"' in html, v
@@ -223,3 +226,43 @@ console.log(JSON.stringify(out));
     assert o["asset"] == "/api/carousel/abc/assets/a%20b.png"
     assert o["share"] == "/api/carousel-share/tok/assets/x.png"
     assert o["vazio"] == ""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node não instalado")
+def test_desenhista_funcoes_puras_em_node():
+    """carousel-slide.js: ordem padrões → estilo → look → slide.design, contraste WCAG e modos de foto."""
+    js = r"""
+const S = require(process.argv[1]);
+const look = { bg: '#000000', fg: '#fafafa', accent: 'nao-e-cor', align: 'center', titleSize: 100, bodySize: 30,
+  gap: 500, showAuthor: false };
+const a = S.resolveDesign({ design: { bodySize: 44, fg: null, imageMode: 'top' } }, 'editorial', '9:16', look);
+const b = S.resolveDesign({}, 'moderno');
+const c = S.resolveDesign({ design: { spacing: 12 } }, S.STYLES_FALLBACK.viral, '1:1', { gap: 40 });
+console.log(JSON.stringify({
+  a: [a.bg, a.fg, a.accent, a.align, a.titleSize, a.bodySize, a.spacing, a.authorHidden, a.imageMode, a.W, a.H, a.upper],
+  b: [b.imageMode, b.spacing, b.authorHidden, b.titleSize, b.H],
+  c: [c.spacing, c.imageMode, c.H],
+  cr: [S.contrastRatio('#000', '#ffffff'), S.contrastRatio('#777777', '#ffffff'), S.contrastRatio('x', '#fff')],
+  modes: ['top', 'half', 'square', 'card', 'full', 'none', 'bottom', '??'].map(S.normalizeImageMode),
+  labels: [S.PHOTO_LABELS, S.STYLE_LABELS.twitter, S.STYLE_LABELS.storytelling],
+  api: ['render', 'mountScaled', 'highlightSegments', 'fakeMetrics', 'resolveDesign', 'contrastRatio']
+    .every(k => typeof S[k] === 'function'),
+  hl: S.highlightSegments('O Segredo do segredo', ['segredo']).map(x => x.hl),
+}));
+"""
+    r = subprocess.run(["node", "-e", js, os.path.join(_ROOT, "static", "carousel-slide.js")],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    import json
+    o = json.loads(r.stdout)
+    # look sobrescreve o estilo; slide.design sobrescreve o look; null herda; cor inválida é ignorada
+    assert o["a"] == ["#000000", "#fafafa", "#c1440e", "center", 100, 44, 80, True, "half", 1080, 1920, True]
+    assert o["b"] == ["card", 28, False, 84, 1350]
+    assert o["c"] == [12, "bottom", 1080]
+    assert o["cr"][0] == 21 and 4.4 < o["cr"][1] < 4.6 and o["cr"][2] is None
+    assert o["modes"] == ["half", "half", "square", "card", "full", "none", "bottom", "none"]
+    assert o["labels"][0] == {"half": "Em cima", "bottom": "Embaixo", "card": "Cartão",
+                              "full": "Tela cheia", "none": "Sem foto"}
+    assert o["labels"][1:] == ["Twitter / X", "Story"]
+    assert o["api"] is True
+    assert o["hl"] == [False, True, False, True]

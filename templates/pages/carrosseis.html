@@ -1,10 +1,15 @@
 {% extends "layout.html" %}
 {% block head %}
+  <link rel="stylesheet" href="{{ asset('car-tokens.css') }}" />
   <link rel="stylesheet" href="{{ asset('carousel.css') }}" />
+  <link rel="stylesheet" href="{{ asset('car-lista.css') }}" />
+  <link rel="stylesheet" href="{{ asset('car-criar.css') }}" />
+  <link rel="stylesheet" href="{{ asset('car-editor.css') }}" />
 {% endblock %}
 {% block content %}
-    <!-- Carrosséis: lista, criação, editor e vista compartilhada (somente leitura) -->
-    <div class="card" id="card-carousel" role="region" aria-labelledby="page-title">
+    <!-- Carrosséis (v2): lista, criação, editor e vista compartilhada (somente leitura).
+         Rotas: /carrosseis · /carrosseis/novo · /carrosseis/<id> · /c/<token> -->
+    <div class="card cv" id="card-carousel" role="region" aria-label="Carrosséis">
       <section id="car-view-lista" class="car-view" aria-label="Meus carrosséis">
         <div id="car-lista-root"></div>
       </section>
@@ -23,6 +28,7 @@
 {% block scripts %}
 <script src="{{ asset('carousel-slide.js') }}" defer></script>
 <script src="{{ asset('carousel.js') }}" defer></script>
+<script src="{{ asset('carousel-identities.js') }}" defer></script>
 <script src="{{ asset('carousel-lista.js') }}" defer></script>
 <script src="{{ asset('carousel-criar.js') }}" defer></script>
 <script src="{{ asset('carousel-editor.js') }}" defer></script>

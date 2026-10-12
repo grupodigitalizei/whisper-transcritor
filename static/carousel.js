@@ -69,9 +69,152 @@ function carEsc(s) {
     .replace(/`/g, '&#96;');
 }
 
-function carToast(msg, type) {
-  if (typeof showToast === 'function') showToast(msg, type || '');
-  else if (type === 'error') console.error(msg); else console.log(msg);
+/**
+ * Toast do handoff (rodapé central, 4,2 s). opts.action = {label, onClick} mostra o
+ * botão (ex.: "Desfazer"); opts.duration muda o tempo. Devolve {close}.
+ * Texto só por textContent.
+ */
+function carToast(msg, type, opts) {
+  const o = opts || {};
+  let area = document.getElementById('cv-toasts');
+  if (!area) {
+    area = document.createElement('div');
+    area.id = 'cv-toasts';
+    area.className = 'cv cv-toasts';
+    area.setAttribute('role', 'status');
+    area.setAttribute('aria-live', 'polite');
+    document.body.appendChild(area);
+  }
+  while (area.children.length >= 3) area.firstElementChild.remove();
+  const t = document.createElement('div');
+  t.className = 'cv-toast';
+  if (type) t.dataset.type = type;
+  const span = document.createElement('span');
+  span.textContent = String(msg == null ? '' : msg);
+  t.appendChild(span);
+  let timer = null;
+  const close = () => { if (timer) clearTimeout(timer); t.remove(); };
+  if (o.action && o.action.label) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = o.action.label;
+    b.addEventListener('click', () => { close(); try { o.action.onClick(); } catch (e) { console.error(e); } });
+    t.appendChild(b);
+  }
+  const x = document.createElement('button');
+  x.type = 'button';
+  x.className = 'cv-toast-x';
+  x.setAttribute('aria-label', 'Fechar aviso');
+  x.textContent = '×';
+  x.addEventListener('click', close);
+  t.appendChild(x);
+  area.appendChild(t);
+  timer = setTimeout(close, o.duration || (type === 'error' ? 6000 : 4200));
+  return { close };
+}
+
+/**
+ * Modal acessível (Esc fecha, foco preso, devolve o foco ao sair).
+ *   const m = carModal({ title, body: Node, wide, onClose, labelledBy })
+ *   m.root (elemento .cv-modal), m.close()
+ */
+function carModal(opts) {
+  const o = opts || {};
+  const voltar = document.activeElement;
+  const scrim = document.createElement('div');
+  scrim.className = 'cv cv-scrim';
+  const box = document.createElement('div');
+  box.className = 'cv-modal' + (o.wide ? ' cv-modal--wide' : '');
+  box.setAttribute('role', 'dialog');
+  box.setAttribute('aria-modal', 'true');
+  const uid = 'cv-modal-' + Math.random().toString(36).slice(2, 8);
+  const head = document.createElement('div');
+  head.className = 'cv-modal-head';
+  const h = document.createElement('h2');
+  h.id = uid;
+  h.textContent = o.title || '';
+  box.setAttribute('aria-labelledby', uid);
+  const x = document.createElement('button');
+  x.type = 'button';
+  x.className = 'cv-btn cv-btn--ghost cv-btn--icon cv-btn--sm';
+  x.setAttribute('aria-label', 'Fechar');
+  x.textContent = '×';
+  x.style.fontSize = '20px';
+  head.append(h, x);
+  box.appendChild(head);
+  if (o.body) box.appendChild(o.body);
+  scrim.appendChild(box);
+  let fechado = false;
+  const focaveis = () => Array.from(box.querySelectorAll(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+    .filter((el) => el.offsetParent !== null || el === document.activeElement);
+  function onKey(e) {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); return; }
+    if (e.key !== 'Tab') return;
+    const f = focaveis();
+    if (!f.length) return;
+    const first = f[0], last = f[f.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  }
+  function close() {
+    if (fechado) return;
+    fechado = true;
+    document.removeEventListener('keydown', onKey, true);
+    scrim.remove();
+    if (typeof o.onClose === 'function') { try { o.onClose(); } catch (e) { console.error(e); } }
+    if (voltar && typeof voltar.focus === 'function' && document.contains(voltar)) voltar.focus();
+  }
+  x.addEventListener('click', close);
+  scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) close(); });
+  document.addEventListener('keydown', onKey, true);
+  document.body.appendChild(scrim);
+  setTimeout(() => { const f = focaveis(); (box.querySelector('[data-autofocus]') || f[1] || f[0] || box).focus(); }, 0);
+  return { root: box, close, isOpen: () => !fechado };
+}
+
+/** Confirmação simples. Resolve true/false. */
+function carConfirm(opts) {
+  const o = opts || {};
+  return new Promise((resolve) => {
+    let ok = false;
+    const body = document.createElement('div');
+    const p = document.createElement('p');
+    p.className = 'cv-help';
+    p.style.fontSize = '14px';
+    p.textContent = o.message || '';
+    const foot = document.createElement('div');
+    foot.className = 'cv-modal-foot';
+    const no = document.createElement('button');
+    no.type = 'button'; no.className = 'cv-btn'; no.textContent = o.cancelLabel || 'Cancelar';
+    const yes = document.createElement('button');
+    yes.type = 'button';
+    yes.className = 'cv-btn cv-btn--primary' + (o.danger ? ' cv-btn--danger-solid' : '');
+    if (o.danger) { yes.style.background = 'var(--cv-danger)'; yes.style.borderColor = 'var(--cv-danger)'; yes.style.color = '#fff'; }
+    yes.textContent = o.confirmLabel || 'Confirmar';
+    yes.setAttribute('data-autofocus', '');
+    foot.append(no, yes);
+    body.append(p, foot);
+    const m = carModal({ title: o.title || 'Confirmar', body, onClose: () => resolve(ok) });
+    no.addEventListener('click', () => m.close());
+    yes.addEventListener('click', () => { ok = true; m.close(); });
+  });
+}
+
+/** Baixa um arquivo de uma rota GET (nome do Content-Disposition). */
+async function carDownload(url, fallbackName) {
+  const res = await carApi(url, { raw: true });
+  const blob = await res.blob();
+  const cd = res.headers.get('content-disposition') || '';
+  const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
+  const name = m ? decodeURIComponent(m[1]) : (fallbackName || 'carrossel');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  return name;
 }
 
 /** URL de um arquivo do carrossel. Com `token`, usa a rota pública de compartilhamento. */
@@ -148,7 +291,7 @@ function _carDetailToText(detail) {
 
 function _carStatusMessage(status) {
   if (status === 401) return 'Sua sessão expirou. Entre novamente para continuar.';
-  if (status === 403) return 'Apenas o administrador pode usar Carrosséis.';
+  if (status === 403) return 'Apenas o administrador pode fazer isso.';
   if (status === 404) return 'Não encontrei o que você pediu — pode ter sido excluído.';
   if (status === 409) return 'Este carrossel foi alterado em outra janela.';
   if (status === 413) return 'O arquivo é grande demais.';
@@ -306,12 +449,38 @@ async function _carMountCurrent(moveFocus) {
   if (moveFocus) _carFocusView(view);
 }
 
+/** URL de cada tela (o servidor serve a mesma página em todas). */
+function carPathFor(view, params) {
+  const p = params || {};
+  if (view === 'criar') return '/carrosseis/novo';
+  if (view === 'editor' && p.id) return '/carrosseis/' + encodeURIComponent(p.id);
+  if (view === 'share' && p.token) return '/c/' + encodeURIComponent(p.token);
+  return '/carrosseis';
+}
+
+/** Tela e parâmetros a partir de um pathname (+ ?carrossel= dos links antigos). */
+function carRouteFromLocation(pathname, search) {
+  const path = String(pathname || '').replace(/\/+$/, '') || '/';
+  let m = /^\/c\/([A-Za-z0-9_-]{6,128})$/.exec(path);
+  if (m) return { view: 'share', params: { token: m[1] } };
+  if (path === '/carrosseis/novo') return { view: 'criar', params: {} };
+  m = /^\/carrosseis\/([0-9a-f]{12})$/.exec(path);
+  if (m) return { view: 'editor', params: { id: m[1] } };
+  try {
+    const tok = new URLSearchParams(search || '').get('carrossel') || '';
+    if (/^[A-Za-z0-9_-]{6,128}$/.test(tok)) return { view: 'share', params: { token: tok }, legacy: true };
+  } catch { /* sem busca */ }
+  return { view: 'lista', params: {} };
+}
+
 /**
  * Troca de tela. view: 'lista' | 'criar' | 'editor' | 'share'.
  * params: {id} para o editor, {token} para o share, o que o módulo quiser.
+ * nav: {replace: true} troca a entrada do histórico; {fromPop: true} não mexe nele.
  * Devolve true se trocou, false se foi impedida (canLeave) ou inválida.
  */
-async function switchCarouselView(view, params) {
+async function switchCarouselView(view, params, nav) {
+  const navOpts = nav || {};
   if (!CAR_VIEWS.includes(view)) view = 'lista';
   params = params || {};
   if (view === 'editor' && !params.id) view = 'lista';
@@ -330,6 +499,14 @@ async function switchCarouselView(view, params) {
   const primeira = CarCore.view === null;
   CarCore.view = view;
   CarCore.params = params;
+  if (!navOpts.fromPop) {
+    const alvo = carPathFor(view, params);
+    try {
+      if (navOpts.replace || primeira) history.replaceState({ carView: view, carParams: params }, '', alvo);
+      else if (location.pathname !== alvo) history.pushState({ carView: view, carParams: params }, '', alvo);
+    } catch { /* history indisponível (testes) */ }
+  }
+  document.body.dataset.carView = view;
 
   for (const v of CAR_VIEWS) {
     const sec = _carSection(v);
@@ -346,14 +523,23 @@ async function switchCarouselView(view, params) {
   return true;
 }
 
-/** Chamado pelo PAGE_INIT de /carrosseis. Primeira vez abre a lista; depois só recarrega ela se for a ativa. */
+/** Chamado pelo PAGE_INIT de /carrosseis*. Abre a tela da URL; depois só recarrega a lista se for a ativa. */
 function initCarouselTab() {
   const card = document.getElementById('card-carousel');
   if (!card) return;
   if (!CarCore.inited) {
     CarCore.inited = true;
+    CarCore.role = (typeof _me === 'object' && _me && _me.is_admin) ? 'admin' : 'public';
     carConfig().catch(() => { /* a tela mostra o erro quando precisar; aqui só aquece o cache */ });
-    switchCarouselView(CarCore.view || 'lista', CarCore.params);
+    const r = carRouteFromLocation(location.pathname, location.search);
+    window.addEventListener('popstate', () => {
+      const p = carRouteFromLocation(location.pathname, location.search);
+      switchCarouselView(p.view, p.params, { fromPop: true }).then((ok) => {
+        // canLeave vetou: devolve a URL da tela que ficou
+        if (!ok) { try { history.pushState(null, '', carPathFor(CarCore.view, CarCore.params)); } catch { /* */ } }
+      });
+    });
+    switchCarouselView(r.view, r.params, { replace: true });
     return;
   }
   // Voltou para a aba: se está na lista, atualiza (outra janela pode ter criado/alterado).
@@ -363,16 +549,12 @@ function initCarouselTab() {
   }
 }
 
-/**
- * Abre a vista compartilhada (?carrossel=<token>). Vale para QUALQUER papel logado
- * (as rotas /api/carousel-share/* são só leitura). A equipe chega aqui pelo
- * redirect do servidor, sem o item no menu; o título da página acompanha.
- */
+/** Abre a vista compartilhada (/c/<token>). Vale para qualquer papel logado. */
 function openCarouselShare(token) {
-  CarCore.inited = true;
-  const titulo = document.getElementById('page-title');
-  if (titulo) titulo.textContent = 'Carrossel compartilhado';
   return switchCarouselView('share', { token: String(token) });
 }
 
 window.CarApiError = CarApiError;
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { carPathFor, carRouteFromLocation, carRelDate, carEsc };
+}

@@ -3410,18 +3410,25 @@ async function carouselSettingsStatus() {
     box.replaceChildren(p);
     return;
   }
-  const env = ' — adicione %K% ao arquivo .env na pasta do app e reinicie';
-  const rows = [
-    linha(!!cfg.anthropic, 'Anthropic: ' + (cfg.anthropic ? 'configurada' : 'não configurada' + env.replace('%K%', 'ANTHROPIC_API_KEY'))),
-    linha(!!cfg.gamma, 'Gamma (fotos por IA): ' + (cfg.gamma ? 'configurada' : 'não configurada' + env.replace('%K%', 'GAMMA_API_KEY'))),
-  ];
+  // v2: as chaves e os provedores ficam em Configurações de IA (/admin/ia), cifrados no servidor.
+  const ai = cfg.ai_status || {};
+  const nomes = { text: 'IA de texto', image: 'IA de imagens', transcribe: 'Transcrição' };
+  const rows = Object.keys(nomes).map((k) => {
+    const b = ai[k] || {};
+    return linha(b.ok !== false, nomes[k] + ': ' + (b.ok !== false
+      ? (b.provider_label || 'configurada') + (b.model ? ' · ' + b.model : '')
+      : 'não configurada'));
+  });
   const renderOk = !!(cfg.render && cfg.render.ok);
   const rr = linha(renderOk, 'Exportação de imagens: ' + (renderOk ? 'disponível' : 'indisponível (abra o ego lite)'));
   if (!renderOk && cfg.render && cfg.render.reason) rr.title = String(cfg.render.reason);
   rows.push(rr);
   const dica = document.createElement('p');
   dica.className = 'car-hint';
-  dica.textContent = 'As chaves ficam só no arquivo .env — esta tela apenas mostra o status.';
+  const link = document.createElement('a');
+  link.href = '/admin/ia';
+  link.textContent = 'Configurações de IA';
+  dica.append('Chaves, modelos, prompts, preços e limite de gastos ficam em ', link, '.');
   rows.push(dica);
   box.replaceChildren(...rows);
 }

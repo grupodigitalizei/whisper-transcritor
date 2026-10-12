@@ -1,0 +1,59 @@
+/*
+ * car-tokens.css — tokens visuais das telas de Carrosséis e Configurações de IA
+ * (handoff "Sistema de criação de carrosséis", §9). Valem dentro de `.cv`.
+ * Claro por padrão; escuro quando o app põe data-theme="dark" no <html>.
+ */
+.cv {
+  color-scheme: light;
+  --cv-bg: #F1F5F9; --cv-surface: #FFFFFF; --cv-sunk: #F8FAFC; --cv-stage: #E8EDF3;
+  --cv-line: #E2E8F0; --cv-line2: #CBD5E1;
+  --cv-fg: #0F172A; --cv-fg2: #334155; --cv-muted: #64748B; --cv-faint: #94A3B8; --cv-hover: #F1F5F9;
+  --cv-blue: #2563EB; --cv-blue-dk: #1D4ED8; --cv-blue-50: #EFF6FF; --cv-blue-100: #DBEAFE; --cv-blue-fg: #1D4ED8;
+  --cv-on-accent: #FFFFFF;
+  --cv-danger: #DC2626; --cv-danger-bg: #FEF2F2;
+  --cv-ok: #16A34A; --cv-ok-bg: #F0FDF4;
+  --cv-warn: #B45309; --cv-warn-bg: #FFFBEB;
+  --cv-inverse: #0F172A; --cv-on-inverse: #F8FAFC;
+  --cv-sh-sm: 0 1px 2px rgba(15,23,42,.06);
+  --cv-sh-md: 0 4px 16px rgba(15,23,42,.08), 0 1px 3px rgba(15,23,42,.06);
+  --cv-sh-lg: 0 18px 50px rgba(15,23,42,.18), 0 4px 12px rgba(15,23,42,.08);
+  --cv-scrim: rgba(15,23,42,.45);
+  --cv-font: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --cv-mono: ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  /* séries do relatório de uso */
+  --cv-series-text: #2563EB; --cv-series-image: #F59E0B; --cv-series-transcribe: #10B981;
+  font-family: var(--cv-font);
+  color: var(--cv-fg);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+:root[data-theme="dark"] .cv {
+  color-scheme: dark;
+  --cv-bg: #0D1117; --cv-surface: #161B22; --cv-sunk: #12171E; --cv-stage: #0A0E13;
+  --cv-line: #30363D; --cv-line2: #484F58;
+  --cv-fg: #F0F6FC; --cv-fg2: #C9D1D9; --cv-muted: #9198A1; --cv-faint: #6E7681; --cv-hover: #21262D;
+  --cv-blue: #4D8EF7; --cv-blue-dk: #6AA1F8; --cv-blue-50: #12233D; --cv-blue-100: #17304F; --cv-blue-fg: #8FBAF9;
+  --cv-on-accent: #0D1117;
+  --cv-danger: #F0616D; --cv-danger-bg: #3A1519;
+  --cv-ok: #3FB950; --cv-ok-bg: #0F2417;
+  --cv-warn: #E3B341; --cv-warn-bg: #221A08;
+  --cv-inverse: #E6EDF3; --cv-on-inverse: #0D1117;
+  --cv-sh-sm: 0 0 0 1px rgba(255,255,255,.04), 0 1px 3px rgba(0,0,0,.5);
+  --cv-sh-md: 0 0 0 1px rgba(255,255,255,.06), 0 4px 20px rgba(0,0,0,.55);
+  --cv-sh-lg: 0 0 0 1px rgba(255,255,255,.08), 0 18px 50px rgba(0,0,0,.7);
+  --cv-scrim: rgba(1,4,9,.72);
+}
+.cv *, .cv *::before, .cv *::after { box-sizing: border-box; }
+.cv :focus-visible { outline: 2.5px solid var(--cv-blue); outline-offset: 2px; }
+@keyframes cv-spin { to { transform: rotate(360deg); } }
+@keyframes cv-pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .cv *, .cv *::before, .cv *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+
+/* Páginas de Carrosséis e de Configurações de IA desenham o próprio cabeçalho:
+   no desktop, a barra superior do app sairia duplicada. */
+@media (min-width: 961px) {
+  body[data-page="carrosseis"] .topbar, body[data-page="admin-ia"] .topbar { display: none; }
+}
