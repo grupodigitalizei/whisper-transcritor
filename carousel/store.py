@@ -26,6 +26,8 @@ DOC_NAME = "carousel.json"
 ALLOWED_EXTS = ("png", "jpg", "jpeg", "webp", "gif")
 ASSET_KINDS = ("frame", "up", "ai", "avatar")
 STALE_STATUSES = ("criando", "gerando_imagens")
+MAX_HASHTAGS = 5
+TRASH_TTL = 7 * 24 * 3600   # a lixeira guarda por 7 dias (o "Desfazer" do toast usa os primeiros segundos)
 
 
 class VersionConflict(Exception):
@@ -172,11 +174,22 @@ def _all_cids():
     return [n for n in names if valid_cid(n)]
 
 
-def list_summaries():
+def owner_of(doc) -> str:
+    """Papel dono do carrossel. Documentos anteriores ao v2 eram só do admin."""
+    o = (doc or {}).get("owner")
+    return o if o in ("admin", "public") else "admin"
+
+
+def list_summaries(owner=None, include_deleted=False):
+    """Resumo para a lista. owner=None: todos (admin); "public": só os da equipe."""
     out = []
     for cid in _all_cids():
         doc = get(cid)
         if not doc:
+            continue
+        if owner is not None and owner_of(doc) != owner:
+            continue
+        if doc.get("deleted_at") and not include_deleted:
             continue
         slides = doc.get("slides") or []
         first = None
@@ -199,6 +212,13 @@ def list_summaries():
             "slide_count": len(slides),
             "first_slide": first,
             "thumb_asset": thumb,
+            "owner": owner_of(doc),
+            "identity_id": doc.get("identity_id"),
+            "tone": doc.get("tone") or "educativo",
+            "look": doc.get("look") or {},
+            "share_enabled": bool((doc.get("share") or {}).get("enabled")),
+            "share_token": (doc.get("share") or {}).get("token") if (doc.get("share") or {}).get("enabled") else None,
+            "deleted_at": doc.get("deleted_at"),
         })
     out.sort(key=lambda d: d.get("updated_at") or 0, reverse=True)
     return out
@@ -240,6 +260,8 @@ def update(cid, payload: CarouselUpdate, *, expected_version=None):
                     srv = atuais.get(sl.get("id"))
                     if sl.get("image") is None and isinstance(srv, str) and srv.startswith("ai-"):
                         sl["image"] = srv
+        if "hashtags" in changes:
+            changes["hashtags"] = list(changes["hashtags"] or [])[:MAX_HASHTAGS]
         for k, v in changes.items():
             doc[k] = v
         doc["version"] = current + 1
@@ -279,8 +301,51 @@ def delete(cid):
     return True
 
 
-def duplicate(cid):
-    """Copia a pasta inteira para um novo cid (share desligado, '(cópia)' no título)."""
+def soft_delete(cid):
+    """Manda para a lixeira (some da lista; restore() desfaz). Devolve deleted_at."""
+    _check_cid(cid)
+    with _lock_for(cid):
+        doc = _require(cid)
+        doc["deleted_at"] = time.time()
+        share = doc.get("share") if isinstance(doc.get("share"), dict) else {}
+        doc["share"] = {**share, "enabled": False, "token": None}   # link morre junto
+        _write(cid, doc)
+        return doc["deleted_at"]
+
+
+def restore(cid):
+    """Tira da lixeira. True se estava lá."""
+    _check_cid(cid)
+    with _lock_for(cid):
+        doc = _require(cid)
+        if not doc.get("deleted_at"):
+            return False
+        doc["deleted_at"] = None
+        _write(cid, doc)
+        return True
+
+
+def purge_trash(now=None, ttl=TRASH_TTL):
+    """Apaga de vez o que está na lixeira há mais de `ttl` segundos. Devolve os cids."""
+    now = time.time() if now is None else now
+    gone = []
+    for cid in _all_cids():
+        doc = get(cid)
+        if doc and doc.get("deleted_at") and now - float(doc["deleted_at"]) > ttl:
+            delete(cid)
+            gone.append(cid)
+    return gone
+
+
+_PRIVATE_FIELDS = ("source", "usage", "analysis", "generated", "score", "error", "image_progress")
+
+
+def duplicate(cid, owner=None, public_only=False):
+    """Copia a pasta inteira para um novo cid (share desligado, '(cópia)' no título).
+    owner: dono da cópia (quem duplicou); None mantém o do original.
+    public_only: cópia feita pelo link compartilhado — leva só o que o link mostra (slides,
+    visual, legenda e as imagens usadas nos slides); fica sem a fonte (inputs/, transcrição,
+    anotações), uso e análise."""
     _check_cid(cid)
     with _lock_for(cid):
         src = _cdir(cid)
@@ -302,12 +367,37 @@ def duplicate(cid):
             doc["share"] = {"enabled": False, "token": None, "copies": 0}
             doc["title"] = f"{doc.get('title', '')} (cópia)".strip()
             doc["source_carousel_id"] = cid
+            doc["deleted_at"] = None
+            if owner in ("admin", "public"):
+                doc["owner"] = owner
+            if public_only:
+                _strip_private(tmp, doc)
             _atomic_write_json(os.path.join(tmp, DOC_NAME), doc)
             os.replace(tmp, _cdir(new))
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
     return new
+
+
+def _strip_private(folder, doc):
+    """Tira da cópia (pasta `folder`) o que o link compartilhado não mostra."""
+    shutil.rmtree(os.path.join(folder, "inputs"), ignore_errors=True)
+    os.makedirs(os.path.join(folder, "inputs"), exist_ok=True)
+    usados = {s.get("image") for s in doc.get("slides") or [] if isinstance(s, dict)}
+    usados |= {(doc.get(k) or {}).get("avatar") for k in ("collab", "identity") if isinstance(doc.get(k), dict)}
+    adir = os.path.join(folder, "assets")
+    for nome in (os.listdir(adir) if os.path.isdir(adir) else []):
+        if nome not in usados:
+            try:
+                os.remove(os.path.join(adir, nome))
+            except OSError:
+                pass
+    for k in _PRIVATE_FIELDS:
+        doc.pop(k, None)
+    doc["source"] = {"type": "shared_copy", "imported_at": time.time()}
+    doc["usage"] = {}
+    doc["generated"] = {}
 
 
 def _read_path(path):
@@ -455,6 +545,8 @@ def by_share_token(token):
             continue
         share = doc.get("share") or {}
         tok = share.get("token")
+        if doc.get("deleted_at"):
+            continue
         if share.get("enabled") and isinstance(tok, str) and tok:
             if hmac.compare_digest(tok.encode("utf-8"), probe) and found is None:
                 found = doc

@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .styles import FORMATS, IMAGE_MODES, KINDS, STYLES, TIPOS
+from .styles import FORMATS, IMAGE_MODES, KINDS, STYLES, TIPOS, TONES
 
 # ── Identificadores ────────────────────────────────────────────────────────
 _CID_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -42,6 +42,7 @@ TipoT = Literal[TIPOS]
 FormatT = Literal[tuple(FORMATS)]
 ImageModeT = Literal[IMAGE_MODES]
 StyleT = Literal[tuple(STYLES)]
+ToneT = Literal[TONES]
 
 
 # ── Roteiro (contrato da LLM) ──────────────────────────────────────────────
@@ -208,6 +209,22 @@ class Slide(_Loose):
     design: Design = Field(default_factory=Design)
 
 
+class Look(_Loose):
+    """Design do carrossel inteiro (aba Design). None herda do estilo."""
+    bg: Color | None = None
+    fg: Color | None = None
+    accent: Color | None = None
+    align: Literal["left", "center", "right"] | None = None
+    titleSize: int | None = Field(None, ge=40, le=140)
+    bodySize: int | None = Field(None, ge=20, le=64)
+    gap: int | None = Field(None, ge=0, le=80)
+    showAuthor: bool | None = None
+
+
+OwnerT = Literal["admin", "public"]
+_IDENT_ID = r"^[0-9a-f]{10}$"
+
+
 class Carousel(BaseModel):
     id: str
     version: int = 1
@@ -224,7 +241,13 @@ class Carousel(BaseModel):
     score: Score | None = None
     caption: str = ""
     hashtags: list[str] = Field(default_factory=list)
-    identity: Identity = Field(default_factory=Identity)
+    identity: Identity = Field(default_factory=Identity)   # legado: hoje vale identity_id
+    identity_id: str | None = Field(None, pattern=_IDENT_ID)
+    owner: OwnerT = "admin"
+    tone: ToneT = "educativo"
+    look: Look = Field(default_factory=Look)
+    deleted_at: float | None = None
+    generated: dict = Field(default_factory=dict)
     collab: Collab = Field(default_factory=Collab)
     share: Share = Field(default_factory=Share)
     source_carousel_id: str | None = None
@@ -245,10 +268,11 @@ class CarouselUpdate(BaseModel):
     style: StyleT | None = None
     format: FormatT | None = None
     language: str | None = Field(None, max_length=20)
-    caption: str | None = Field(None, max_length=5000)
+    caption: str | None = Field(None, max_length=2200)
     hashtags: list[Annotated[str, StringConstraints(max_length=100)]] | None = Field(None, max_length=60)
-    identity: Identity | None = None
-    collab: Collab | None = None
+    identity_id: str | None = Field(None, pattern=_IDENT_ID)
+    tone: ToneT | None = None
+    look: Look | None = None
     slides: list[Slide] | None = Field(None, max_length=HARD_MAX_SLIDES)
 
     def changes(self) -> dict:

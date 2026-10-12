@@ -104,12 +104,14 @@ def test_update_ignora_campos_do_servidor():
     u = CarouselUpdate.model_validate({
         "version": 3, "title": "T", "status": "pronto", "usage": {"a": 1}, "analysis": {"x": 1},
         "share": {"token": "abc"}, "id": "zzz",
-        "identity": {"name": "A", "handle": "@a", "extra": 1},
+        "identity": {"name": "A", "handle": "@a", "extra": 1}, "owner": "public",
+        "look": {"bg": "#000000", "extra": 1},
         "slides": [{"id": "ab12", "kind": "capa", "title": "t", "image": "x.jpg", "status": "ok"}]})
-    assert u.changes().keys() == {"title", "identity", "slides"}
-    assert not hasattr(u, "status") and not hasattr(u, "share")
+    # v2: identidade é por referência (identity_id); o dono nunca vem do cliente.
+    assert u.changes().keys() == {"title", "look", "slides"}
+    assert not hasattr(u, "status") and not hasattr(u, "share") and not hasattr(u, "owner")
     assert u.version == 3
-    assert "extra" not in u.changes()["identity"]
+    assert "extra" not in u.changes()["look"]
 
 
 def test_update_limites():

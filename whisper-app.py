@@ -67,7 +67,9 @@ import webhooks         # webhooks da API: assinatura, fila e retentativas
 import carousel                                    # aba Carrosséis (pacote próprio)
 from carousel import config as carousel_config, store as carousel_store, jobs as carousel_jobs, \
                      styles as carousel_styles, images as carousel_images, llm as carousel_llm, \
-                     editor_ops as carousel_ops, frames as carousel_frames, source as carousel_source
+                     editor_ops as carousel_ops, frames as carousel_frames, source as carousel_source, \
+                     identities as carousel_identities, ai as carousel_ai, aiconfig as carousel_aiconfig, \
+                     usage as carousel_usage, script as carousel_script
 from carousel.create import run_create as _carousel_run_create
 from carousel.schema import CarouselUpdate, valid_cid as _carousel_valid_cid
 from fastapi import APIRouter, Depends, FastAPI, File, Header, Query, UploadFile, HTTPException, Form, BackgroundTasks, Request
@@ -77,7 +79,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer
 from fastapi.openapi.utils import get_openapi
 from fastapi.openapi.docs import get_swagger_ui_html
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.exceptions import RequestValidationError
@@ -1472,6 +1474,8 @@ async def _lifespan(_app: FastAPI):
         _configure_carousel()
         carousel_store.set_base_dir(CAROUSELS_DIR)
         carousel_store.reset_stale_on_boot()
+        carousel_store.purge_trash()
+        carousel_identities.migrate_embedded()
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
         print(f"[carrosséis] não inicializou: {type(exc).__name__}")
     yield
@@ -1503,7 +1507,8 @@ _PAGES = {
     "download": ("/download", "Download Avançado", False, "download"),
     "biblioteca": ("/biblioteca", "Biblioteca de Mídia", False, "biblioteca"),
     "integracoes": ("/integracoes", "API e Integrações", True, "integracoes"),
-    "carrosseis": ("/carrosseis", "Carrosséis", True, "carrosseis"),
+    "carrosseis": ("/carrosseis", "Carrosséis", False, "carrosseis"),
+    "admin-ia": ("/admin/ia", "Configurações de IA", True, "admin-ia"),
 }
 # Aba do antigo SPA -> página que a substituiu. O nav usa a rota limpa e o
 # "/?aba=<tab>" antigo (links e favoritos) redireciona para ela.
@@ -1562,8 +1567,8 @@ _NAV = [
         _nav_item("subs", "Assinaturas", "card-subs", True),
         _nav_item("social", "Redes Sociais", "card-social", True),
     ]},
-    {"label": "Criar", "empty_for_public": True, "items": [
-        _nav_item("carousel", "Carrosséis", "card-carousel", True),
+    {"label": "Criar", "empty_for_public": False, "items": [
+        _nav_item("carousel", "Carrosséis", "card-carousel"),
     ]},
     {"label": "Ferramentas", "empty_for_public": True, "items": [
         _nav_item("storage", "Armazenamento", "card-storage", True),
@@ -1605,13 +1610,11 @@ def _render_page(page_id: str, role: str) -> HTMLResponse:
 
 def _page_redirect_for(path: str, role, query_params=None) -> "str | None":
     """Destino do redirect quando quem não é admin abre uma página admin-only.
-    Exceção: /carrosseis?carrossel=<token> (link compartilhado, só leitura) abre
-    para qualquer sessão logada."""
+    /admin/ia/uso é sub-rota de /admin/ia (mesma regra)."""
     if role == auth.ROLE_ADMIN:
         return None
-    if (path == _PAGES["carrosseis"][0] and query_params is not None
-            and re.fullmatch(r"[A-Za-z0-9_-]{6,128}", query_params.get("carrossel") or "")):
-        return None
+    if path == "/admin/ia/uso":
+        return _PAGE_FALLBACK
     for _rota, _titulo, admin_only, _script in _PAGES.values():
         if admin_only and path == _rota:
             return _PAGE_FALLBACK
@@ -1671,7 +1674,8 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
 # ── Middleware: bearer (API) + cookie (navegador) ──────────────
 _QUERY_KEY_NAMES = ("api_key", "access_token", "token", "key")
 _V1_CREATE_PATHS = {"/api/v1/transcriptions", "/api/v1/transcriptions/from-url"}
-_BEARER_FORBIDDEN_PREFIXES = ("/api/auth/", "/api/integracoes/")
+_BEARER_FORBIDDEN_PREFIXES = ("/api/auth/", "/api/integracoes/", "/api/admin/ia",
+                              "/api/carousel")   # cobre também -share e -identities
 _COOKIE_ADMIN_ONLY_PREFIXES = ("/api/v1/", "/api/integracoes/")
 
 def _query_tem_chave(params) -> bool:
@@ -1787,12 +1791,12 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     # é por prefixo, aqui, e não endpoint por endpoint: assim um /api/social/*
     # novo já nasce fechado para a equipe, sem depender de ninguém lembrar.
     #
-    # Carrosséis idem (gastam chaves pagas do dono): /api/carousel e /api/carousel/*.
-    # `/api/carousel-share/` NÃO entra aqui de propósito: é só leitura e vale para
-    # qualquer sessão logada (o "copiar" exige admin dentro da própria rota).
+    # Carrosséis (v2) abrem para a equipe: cada papel vê os próprios (checagem de
+    # dono nas rotas). Já as Configurações de IA (chaves, prompts, preços, uso de
+    # todos) são só do administrador — fechadas aqui por prefixo.
     if role != auth.ROLE_ADMIN and (path.startswith("/api/social/")
-                                    or path == "/api/carousel"
-                                    or path.startswith("/api/carousel/")):
+                                    or path == "/api/admin/ia"
+                                    or path.startswith("/api/admin/ia/")):
         return JSONResponse({"detail": "Apenas o administrador pode fazer isso."},
                             status_code=403)
 
@@ -1963,8 +1967,9 @@ def _home_redirect_for(query_params, role) -> str:
     aba = dict(params).get("aba", "")
     vis = dict(params).get("vis", "")
     pid = _TAB_TO_PAGE.get(aba)
-    if pid is None and dict(params).get("carrossel"):
-        pid = "carrosseis"       # link de carrossel compartilhado (/?carrossel=<token>)
+    tok = dict(params).get("carrossel") or ""
+    if pid in (None, "carrosseis") and re.fullmatch(r"[A-Za-z0-9_-]{6,128}", tok):
+        return "/c/" + tok       # link antigo de carrossel compartilhado (/?carrossel=<token>)
     if pid is None:
         pid = "publicas" if (vis == "public" and role == auth.ROLE_ADMIN) else "transcricoes"
     resto = [(k, v) for k, v in params if k not in ("aba", "vis")]
@@ -1986,6 +1991,24 @@ def _registrar_pagina(pid: str, rota: str):
 # admin-only é feito pelo middleware, via _page_redirect_for).
 for _pid, (_rota, _t, _a, _s) in _PAGES.items():
     _registrar_pagina(_pid, _rota)
+
+# Sub-rotas que servem a mesma página: o JS lê location.pathname.
+_registrar_pagina("carrosseis", "/carrosseis/novo")
+_registrar_pagina("admin-ia", "/admin/ia/uso")
+
+
+@app.get("/carrosseis/{cid}", response_class=HTMLResponse)
+async def pagina_carrossel_editor(cid: str, request: Request):
+    if cid == "novo" or not _carousel_valid_cid(cid):
+        raise HTTPException(404, "Carrossel não encontrado.")
+    return _render_page("carrosseis", _role_of(request))
+
+
+@app.get("/c/{token}", response_class=HTMLResponse)
+async def pagina_carrossel_compartilhado(token: str, request: Request):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,128}", token or ""):
+        raise HTTPException(404, "Link inválido.")
+    return _render_page("carrosseis", _role_of(request))
 
 # -- History & stats
 @app.get("/api/history")
@@ -6278,27 +6301,34 @@ async def api_subscriptions_check(request: Request, sub_id: str):
 # ── Carrosséis ─────────────────────────────────────────────────
 # A lógica mora no pacote carousel/; aqui ficam só as rotas (finas) e os
 # adaptadores que ligam o pacote ao pipeline do app (Whisper, downloads, SSRF).
-# Tudo sob /api/carousel* é exclusivo do administrador: o middleware fecha o
-# prefixo e o router abaixo repete a checagem (defesa em profundidade).
+# v2: /api/carousel* vale para admin e equipe. Cada carrossel tem dono (o papel
+# que criou); a equipe só enxerga os dela, o admin enxerga todos. Quem não pode
+# ver recebe 404 (não revela que o id existe). As chaves de IA nunca saem daqui.
 # Os jobs de carrossel NÃO usam _tasks — senão apareceriam como tarefas
 # fantasmas em /api/active-tasks.
 
 _CAR_MAX_IMAGE_BYTES = 25 * 1024 * 1024     # foto, avatar e asset enviados
+_CAR_MAX_CREATE_JOBS = 3                    # jobs de IA paga ao mesmo tempo (criar + imagens), por papel
 _CAR_MAX_TEXT_CHARS  = 200_000
 _CAR_MAX_PHOTOS      = carousel_source.MAX_PHOTOS
 _CAR_AUDIO_EXTS      = tuple(carousel_source.AUDIO_EXTS) + tuple(carousel_source.VIDEO_EXTS)  # webm/mp4 da gravação
 _CAR_MIME_EXT        = {"audio/webm": ".webm", "audio/mp4": ".m4a", "audio/ogg": ".ogg",
                         "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/x-wav": ".wav",
                         "video/webm": ".webm", "video/mp4": ".mp4", "video/quicktime": ".mov"}
-_CAR_MSG_SEM_GAMMA   = ("A geração de imagens por IA não está configurada. Adicione GAMMA_API_KEY "
-                        "ao arquivo .env na pasta do app e reinicie.")
+_CAR_MSG_SEM_IMAGEM  = ("A IA de imagens ainda não está configurada. O administrador ativa em "
+                        "Configurações de IA.")
 _CAR_WHISPER_ORDER   = ("tiny", "base", "small", "medium", "large-v3", "large-v3-turbo", "turbo")
 
 
 def _car_scrub(msg) -> str:
     """Tira chaves de qualquer texto que vá para a resposta (as do SDK e as reais do ambiente)."""
     out = carousel_llm.sanitize(msg if msg is not None else "")
-    for k in (carousel_config.anthropic_key(), carousel_config.gamma_key()):
+    chaves = [carousel_config.anthropic_key(), carousel_config.gamma_key()]
+    try:
+        chaves += [carousel_aiconfig.key_for(b) for b in carousel_aiconfig.BLOCKS]
+    except Exception:  # noqa: BLE001 — config ilegível: segue com as do ambiente
+        pass
+    for k in chaves:
         if k and len(k) >= 8:
             out = out.replace(k, "***")
     return out
@@ -6319,7 +6349,12 @@ def _carousel_transcribe(path, model, lang, on_sub=None):
         if on_sub:
             on_sub("Transcrevendo…")
         res = _transcribe_one(path, _load_model(model), lang or "auto", "transcribe")
-    return (res.get("text") or "").strip()
+    # Trechos com minutagem: a aba Fonte do editor mostra e deixa "Usar no slide".
+    segs = [{"start": float(sg.get("start") or 0), "text": (sg.get("text") or "").strip()}
+            for sg in ((res.get("json_data") or {}).get("segments") or [])
+            if (sg.get("text") or "").strip()]
+    return {"text": (res.get("text") or "").strip(), "segments": segs,
+            "duration": float(res.get("duration_secs") or 0)}
 
 
 def _carousel_download_social(url, dest):
@@ -6397,22 +6432,90 @@ def _configure_carousel() -> None:
 
 
 # ── helpers das rotas ──────────────────────────────────────────
-def _car_admin_only(request: Request) -> None:
-    _require_admin(request)
+def _car_can_see(doc: dict, role: str) -> bool:
+    return role == auth.ROLE_ADMIN or carousel_store.owner_of(doc) == role
 
 
-_car_router = APIRouter(prefix="/api/carousel", dependencies=[Depends(_car_admin_only)])
+def _car_access(request: Request) -> None:
+    """Dependência do router: exige sessão e, nas rotas com {cid}, que o papel
+    seja dono do carrossel (admin vê todos). Carrossel na lixeira só é visível
+    para restaurar."""
+    role = _role_of(request)
+    cid = request.path_params.get("cid")
+    if cid is None:
+        return
+    doc = _car_doc(cid, allow_deleted=request.url.path.endswith("/restore"))
+    if not _car_can_see(doc, role):
+        raise HTTPException(404, "Carrossel não encontrado.")
+
+
+_car_router = APIRouter(prefix="/api/carousel", dependencies=[Depends(_car_access)])
 # Compartilhamento: qualquer sessão logada (admin ou equipe), só leitura.
 _car_share_router = APIRouter(prefix="/api/carousel-share")
+# Identidades ("Quem assina"): por papel.
+_car_ident_router = APIRouter(prefix="/api/carousel-identities")
 
 
-def _car_doc(cid: str) -> dict:
+def _car_doc(cid: str, allow_deleted: bool = False) -> dict:
     if not _carousel_valid_cid(cid):          # também barra traversal
         raise HTTPException(404, "Carrossel não encontrado.")
     doc = carousel_store.get(cid)
-    if doc is None:
+    if doc is None or (doc.get("deleted_at") and not allow_deleted):
         raise HTTPException(404, "Carrossel não encontrado.")
     return doc
+
+
+def _car_with_identity(doc: dict) -> dict:
+    """Documento como o front e o render usam: identidade resolvida pela referência."""
+    out = dict(doc)
+    try:
+        out["identity"] = carousel_identities.resolve(doc)
+    except Exception:  # noqa: BLE001 — sem identidade legível, o slide sai sem autor
+        out["identity"] = {"id": None, "name": "", "handle": "", "avatar": None}
+    out["owner"] = carousel_store.owner_of(doc)
+    return out
+
+
+# Dono dos jobs de criação (o carrossel ainda não existe quando o job começa).
+_car_job_owner: dict = {}
+_car_slots_lock = threading.Lock()
+_car_slots: dict = {}                       # vagas reservadas (criações em upload) -> papel
+
+
+def _car_active_ai_jobs(role: str) -> int:
+    """Jobs de IA paga rodando para o papel (criação e imagens) + vagas reservadas."""
+    rodando = sum(1 for jid, dono in list(_car_job_owner.items())
+                  if dono == role and (carousel_jobs.get(jid) or {}).get("status") == "running")
+    return rodando + sum(1 for dono in _car_slots.values() if dono == role)
+
+
+def _car_reserve_slot(role: str) -> str:
+    with _car_slots_lock:
+        if _car_active_ai_jobs(role) >= _CAR_MAX_CREATE_JOBS:
+            raise HTTPException(429, "Já há carrosséis sendo criados ou gerando imagens. "
+                                     "Espere um terminar para começar outro.")
+        vaga = uuid.uuid4().hex
+        _car_slots[vaga] = role
+        return vaga
+
+
+def _car_release_slot(vaga: str) -> None:
+    with _car_slots_lock:
+        _car_slots.pop(vaga, None)
+
+
+def _car_job_check(job_id: str, request: Request) -> dict:
+    j = carousel_jobs.get(job_id)
+    role = _role_of(request)
+    if not j:
+        raise HTTPException(404, "Tarefa não encontrada.")
+    dono = _car_job_owner.get(job_id)
+    if dono is None and j.get("carousel_id"):
+        d = carousel_store.get(j["carousel_id"])
+        dono = carousel_store.owner_of(d) if d else None
+    if role != auth.ROLE_ADMIN and dono != role:
+        raise HTTPException(404, "Tarefa não encontrada.")
+    return j
 
 
 def _car_asset_file(cid: str, name: str) -> str:
@@ -6474,6 +6577,8 @@ async def _car_ai(fn, *args, **kw):
                             _car_scrub(e) or "Falha ao falar com a IA.")
     except carousel_ops.EditError as e:
         raise HTTPException(422, _car_scrub(e))
+    except ValueError as e:      # resposta da IA fora do formato pedido (script.ScriptInvalid) etc.
+        raise HTTPException(422, _car_scrub(e) or "A IA devolveu uma resposta inutilizável.")
     except KeyError:
         raise HTTPException(404, "Slide não encontrado.")
     except HTTPException:
@@ -6521,17 +6626,20 @@ def _car_render_status() -> tuple:
 
 
 def _car_public_view(doc: dict) -> dict:
-    """O que o link compartilhado mostra: sem usage, origem, análise nem token."""
+    """O que o link compartilhado mostra: sem usage, origem, análise, dono nem token."""
+    doc = _car_with_identity(doc)
     out = {k: v for k, v in doc.items()
-           if k not in ("usage", "source", "analysis", "error", "image_progress")}
+           if k not in ("usage", "source", "analysis", "error", "image_progress", "generated",
+                        "owner", "identity_id", "deleted_at")}
     out["share"] = {"enabled": True}
     return out
 
 
 # ── config / lista / criar ─────────────────────────────────────
 @_car_router.get("/config")
-async def api_carousel_config():
+async def api_carousel_config(request: Request):
     ok, reason = await run_in_threadpool(_car_render_status)
+    ai_status = await run_in_threadpool(carousel_ai.status)
     provider = carousel_images.get_provider()
     st = carousel_config.status()
     fake_llm = (os.environ.get("CARROSSEL_LLM") or "").strip().lower() == "fake"
@@ -6545,12 +6653,23 @@ async def api_carousel_config():
         "whisper_models": sorted(_VALID_MODELS, key=lambda m: (pref.get(m, 99), m)),
         "max_photos": _CAR_MAX_PHOTOS,
         "image_provider": provider.name,
+        "ai_status": ai_status,          # sem chave: só ok/provedor/modelo de cada IA
+        "role": _role_of(request),
     }
 
 
+@_car_router.get("/ai-status")
+async def api_carousel_ai_status():
+    return await run_in_threadpool(carousel_ai.status)
+
+
 @_car_router.get("")
-async def api_carousel_list():
-    return carousel_store.list_summaries()
+async def api_carousel_list(request: Request):
+    role = _role_of(request)
+    itens = carousel_store.list_summaries(owner=None if role == auth.ROLE_ADMIN else role)
+    for it in itens:
+        it["identity"] = carousel_identities.resolve(it)
+    return itens
 
 
 @_car_router.post("", status_code=202)
@@ -6571,6 +6690,10 @@ async def api_carousel_create(
     whisper_model:    str = Form("turbo"),
     whisper_language: str = Form("pt"),
     transcript_from:  str = Form(""),
+    source_type:      str = Form(""),
+    notes:            str = Form(""),
+    tone:             str = Form("educativo"),
+    identity_id:      str = Form(""),
 ):
     # ── validação barata, antes de gravar qualquer byte ──
     if style not in carousel_styles.STYLES:
@@ -6579,8 +6702,8 @@ async def api_carousel_create(
         raise HTTPException(400, "Formato inválido.")
     if image_source not in carousel_source.IMAGE_SOURCES:
         raise HTTPException(400, "Origem de imagem inválida.")
-    if image_source == "ai" and not carousel_images.get_provider().available():
-        raise HTTPException(400, _CAR_MSG_SEM_GAMMA)
+    if image_source == "ai" and not carousel_ai.image("Fotos na criação", "admin").available():
+        raise HTTPException(400, _CAR_MSG_SEM_IMAGEM)
     if whisper_model not in _VALID_MODELS:
         raise HTTPException(400, f"Modelo inválido: {whisper_model!r}")
     if not re.fullmatch(r"auto|[a-z]{2,3}(-[A-Za-z]{2,4})?", whisper_language or ""):
@@ -6589,14 +6712,41 @@ async def api_carousel_create(
         raise HTTPException(400, "Idioma do carrossel inválido.")
     if len(text) > _CAR_MAX_TEXT_CHARS:
         raise HTTPException(400, f"O texto passa de {_CAR_MAX_TEXT_CHARS} caracteres.")
+    if len(notes) > _CAR_MAX_TEXT_CHARS:
+        raise HTTPException(400, f"As anotações passam de {_CAR_MAX_TEXT_CHARS} caracteres.")
+    if tone not in carousel_styles.TONES:
+        raise HTTPException(400, "Tom inválido.")
+    if source_type and source_type not in ("link", "video", "audio", "text", "photos"):
+        raise HTTPException(400, "Origem do conteúdo inválida.")
+    role = _role_of(request)
     name, handle = name.strip()[:100], handle.strip()[:60]
+    # Quem assina: a identidade escolhida (do próprio papel). Sem ela, nome/@ soltos (cliente
+    # antigo) viram/encontram uma identidade; sem nada, vale a padrão.
+    identity_id = identity_id.strip()
+    if identity_id:
+        ident = carousel_identities.get(identity_id)
+        if not ident or ident.get("owner") != role:
+            raise HTTPException(400, "Identidade inválida.")
+    elif name:
+        try:
+            achada = next((i for i in carousel_identities.list_for(role)
+                           if i["name"] == name and i["handle"] == carousel_identities.clean_handle(handle)), None)
+            identity_id = (achada or carousel_identities.create(role, name, handle))["id"]
+        except carousel_identities.IdentityError as e:
+            raise HTTPException(400, str(e))
+    else:
+        identity_id = carousel_identities.ensure_default(role)["id"]
     reel_url = reel_url.strip()
     if reel_url:
         reel_url = _validate_media_url(reel_url)       # SSRF + esquema (400)
     transcript_from = transcript_from.strip()
     if transcript_from:
         try:
+            _safe_filename(transcript_from)
+            _require_file_access(transcript_from, request)   # equipe: só transcrição pública
             _carousel_load_transcript(transcript_from)
+        except HTTPException:
+            raise HTTPException(400, "Transcrição não encontrada na biblioteca.")
         except ValueError as e:
             raise HTTPException(400, str(e))
     fotos = [p for p in (photos or []) if _car_has(p)]
@@ -6606,6 +6756,9 @@ async def api_carousel_create(
     if not (reel_url or text.strip() or tem_video or tem_audio or fotos or transcript_from):
         raise HTTPException(400, "Envie um link, um texto, um vídeo, um áudio ou fotos.")
 
+    # Reserva a vaga já aqui (antes dos uploads, que cedem o loop): sem isso, vários POSTs
+    # em paralelo passariam todos pela checagem antes de algum registrar o job.
+    vaga = _car_reserve_slot(role)
     # ── uploads: streaming com teto, numa pasta temporária que o job apaga ──
     tmp = tempfile.mkdtemp(prefix=".up_", dir=carousel_store.base_dir())
     try:
@@ -6630,7 +6783,9 @@ async def api_carousel_create(
             photo_paths=photo_paths, avatar_path=avatar_path, name=name, handle=handle,
             style=style, format=format, image_source=image_source, language=language,
             whisper_model=whisper_model, whisper_language=whisper_language,
-            transcript_from=transcript_from or None)
+            transcript_from=transcript_from or None, user=role, tone=tone, notes=notes.strip(),
+            identity_id=identity_id, source_type=source_type,
+            file_name=os.path.basename((video.filename if tem_video else (audio.filename if tem_audio else "")) or "")[:200])
 
         def _target(job):
             try:
@@ -6639,9 +6794,12 @@ async def api_carousel_create(
                 shutil.rmtree(tmp, ignore_errors=True)
 
         job_id = carousel_jobs.start("create", _target)
+        _car_job_owner[job_id] = role
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+    finally:
+        _car_release_slot(vaga)            # daqui em diante quem conta é o job registrado
     # O id do carrossel só nasce dentro do job (depois do roteiro): o front
     # acompanha por /job/{job_id} e abre o editor com job.carousel_id.
     return {"id": None, "job_id": job_id}
@@ -6661,29 +6819,29 @@ def _car_finalize_image(raw_path: str) -> str:
 
 # ── job ────────────────────────────────────────────────────────
 @_car_router.get("/job/{job_id}")
-async def api_carousel_job(job_id: str):
-    j = carousel_jobs.get(job_id)
-    if not j:
-        raise HTTPException(404, "Tarefa não encontrada.")
-    return _car_job_view(j)
+async def api_carousel_job(job_id: str, request: Request):
+    return _car_job_view(_car_job_check(job_id, request))
 
 
 @_car_router.post("/job/{job_id}/cancel")
-async def api_carousel_job_cancel(job_id: str):
-    if not carousel_jobs.get(job_id):
-        raise HTTPException(404, "Tarefa não encontrada.")
+async def api_carousel_job_cancel(job_id: str, request: Request):
+    _car_job_check(job_id, request)
     return {"ok": bool(carousel_jobs.cancel(job_id))}
 
 
 # ── CRUD ───────────────────────────────────────────────────────
 @_car_router.get("/{cid}")
 async def api_carousel_get(cid: str):
-    return _car_doc(cid)
+    return _car_with_identity(_car_doc(cid))
 
 
 @_car_router.put("/{cid}")
 async def api_carousel_put(cid: str, payload: CarouselUpdate):
-    _car_doc(cid)
+    doc = _car_doc(cid)
+    if payload.identity_id is not None:
+        ident = carousel_identities.get(payload.identity_id)
+        if not ident or ident.get("owner") != carousel_store.owner_of(doc):
+            raise HTTPException(400, "Identidade inválida.")
     try:
         version = carousel_store.update(cid, payload)
     except carousel_store.VersionConflict as e:
@@ -6699,20 +6857,70 @@ async def api_carousel_put(cid: str, payload: CarouselUpdate):
 
 @_car_router.delete("/{cid}")
 async def api_carousel_delete(cid: str):
+    """Vai para a lixeira (o toast oferece Desfazer; some de vez em 7 dias)."""
     doc = _car_doc(cid)
     if doc.get("status") in carousel_store.STALE_STATUSES:
         raise HTTPException(409, "Este carrossel ainda está sendo gerado. Cancele ou aguarde.")
-    carousel_store.delete(cid)
+    quando = carousel_store.soft_delete(cid)
+    return {"ok": True, "deleted_at": quando}
+
+
+@_car_router.post("/{cid}/restore")
+async def api_carousel_restore(cid: str):
+    carousel_store.restore(cid)
     return {"ok": True}
 
 
 @_car_router.post("/{cid}/duplicate")
-async def api_carousel_duplicate(cid: str):
+async def api_carousel_duplicate(cid: str, request: Request):
     _car_doc(cid)
     try:
-        return {"id": carousel_store.duplicate(cid)}
+        return {"id": carousel_store.duplicate(cid, owner=_role_of(request))}
     except KeyError:
         raise HTTPException(404, "Carrossel não encontrado.")
+
+
+# ── fonte (origem + transcrição) ───────────────────────────────
+def _car_read_input(cid: str, nome: str) -> str:
+    try:
+        with open(os.path.join(carousel_store.inputs_dir(cid), nome), encoding="utf-8") as fh:
+            return fh.read()
+    except (OSError, KeyError):
+        return ""
+
+
+@_car_router.get("/{cid}/fonte")
+async def api_carousel_fonte(cid: str):
+    """Aba Fonte do editor (não aparece no link compartilhado)."""
+    doc = _car_doc(cid)
+    src = dict(doc.get("source") or {})
+    segs = []
+    raw = _car_read_input(cid, "segments.json")
+    if raw:
+        try:
+            segs = [{"start": float(x.get("start") or 0), "text": str(x.get("text") or "").strip()}
+                    for x in json.loads(raw) if isinstance(x, dict) and str(x.get("text") or "").strip()]
+        except (ValueError, TypeError):
+            segs = []
+    texto = _car_read_input(cid, "transcript.txt")
+    if not texto and segs:
+        texto = " ".join(x["text"] for x in segs)
+    if not src.get("type"):            # carrossel anterior ao v2: deduz pela lista de entradas
+        kinds = src.get("kinds") or []
+        src["type"] = next((k for k in ("link", "video", "audio", "photos", "text") if k in kinds),
+                           "link" if src.get("reel_url") else "text")
+        if src["type"] == "link" and not src.get("url"):
+            src["url"] = src.get("reel_url") or ""
+    src.setdefault("imported_at", doc.get("created_at"))
+    if src.get("type") == "text" and not src.get("text"):
+        src["text"] = _car_read_input(cid, "texto.txt")
+    return {
+        "source": src,
+        "transcript": {"text": texto, "segments": segs, "words": len(texto.split())},
+        "notes": src.get("notes") or "",
+        "generated": doc.get("generated") or {},
+        "created_at": doc.get("created_at"),
+    }
 
 
 # ── assets ─────────────────────────────────────────────────────
@@ -6826,11 +7034,13 @@ class _CarBusy(Exception):
 
 
 @_car_router.post("/{cid}/images/generate", status_code=202)
-async def api_carousel_images_generate(cid: str, body: _CarImagesBody | None = None):
+async def api_carousel_images_generate(cid: str, request: Request, body: _CarImagesBody | None = None):
     _car_doc(cid)
-    provider = carousel_images.get_provider()
+    role = _role_of(request)
+    provider = carousel_ai.image("Gerar imagem no editor", role, cid)
     if not provider.available():
-        raise HTTPException(503, _CAR_MSG_SEM_GAMMA)
+        raise HTTPException(503, _CAR_MSG_SEM_IMAGEM)
+    vaga = _car_reserve_slot(role)
     slide_ids = body.slide_ids if body else None
 
     def _mark(d):
@@ -6841,6 +7051,7 @@ async def api_carousel_images_generate(cid: str, body: _CarImagesBody | None = N
     try:
         carousel_store.patch_server(cid, _mark)
     except _CarBusy:
+        _car_release_slot(vaga)
         raise HTTPException(409, "Já há imagens sendo geradas neste carrossel.")
 
     def _target(job):
@@ -6850,7 +7061,7 @@ async def api_carousel_images_generate(cid: str, body: _CarImagesBody | None = N
             return carousel_images.generate_missing(
                 job, cid, get_doc=carousel_store.get, patch=carousel_store.patch_server,
                 save_asset=lambda c, data, ext: carousel_store.save_asset(c, data, "ai", ext),
-                slide_ids=slide_ids, provider=provider)
+                slide_ids=slide_ids, provider=provider, prompt_fn=carousel_script.image_prompt)
         except Exception as e:  # noqa: BLE001
             msg = _car_scrub(e) or type(e).__name__
 
@@ -6866,10 +7077,14 @@ async def api_carousel_images_generate(cid: str, body: _CarImagesBody | None = N
             raise
 
     try:
-        return {"job_id": carousel_jobs.start("images", _target, carousel_id=cid)}
+        jid = carousel_jobs.start("images", _target, carousel_id=cid)
+        _car_job_owner[jid] = role
+        return {"job_id": jid}
     except BaseException:
         carousel_store.patch_server(cid, lambda d: d.update(status="pronto"))
         raise
+    finally:
+        _car_release_slot(vaga)
 
 
 # ── edição por IA (não gravam, exceto score) ───────────────────
@@ -6888,33 +7103,43 @@ class _CarCaptionBody(BaseModel):
     tone: str = "curta"
 
 
+def _car_llm(feature: str, request: Request, cid: str):
+    """IA de texto configurada pelo admin; cada chamada vira um evento de uso."""
+    return carousel_ai.text(feature, _role_of(request), cid)
+
+
+class _CarOptimizeBody(BaseModel):
+    tone: str | None = None
+
+
 @_car_router.post("/{cid}/ai/rewrite")
-async def api_carousel_ai_rewrite(cid: str, body: _CarRewriteBody):
+async def api_carousel_ai_rewrite(cid: str, body: _CarRewriteBody, request: Request):
     doc = _car_doc(cid)
     out, _usage = await _car_ai(carousel_ops.rewrite, doc, body.slide_id, body.action,
-                                body.tone, body.instruction)
+                                body.tone, body.instruction, llm=_car_llm("Ações da aba IA", request, cid))
     return out
 
 
 @_car_router.post("/{cid}/ai/translate")
-async def api_carousel_ai_translate(cid: str, body: _CarTranslateBody):
+async def api_carousel_ai_translate(cid: str, body: _CarTranslateBody, request: Request):
     doc = _car_doc(cid)
-    out, _usage = await _car_ai(carousel_ops.translate, doc, body.language)
+    out, _usage = await _car_ai(carousel_ops.translate, doc, body.language,
+                                llm=_car_llm("Reescrever carrossel", request, cid))
     return out
 
 
 @_car_router.post("/{cid}/ai/covers")
-async def api_carousel_ai_covers(cid: str):
+async def api_carousel_ai_covers(cid: str, request: Request):
     doc = _car_doc(cid)
-    out, _usage = await _car_ai(carousel_ops.covers, doc)
+    out, _usage = await _car_ai(carousel_ops.covers, doc, llm=_car_llm("Capas alternativas", request, cid))
     return out
 
 
 @_car_router.post("/{cid}/ai/score")
-async def api_carousel_ai_score(cid: str):
-    """Única operação de IA que grava: a nota fica no carrossel."""
+async def api_carousel_ai_score(cid: str, request: Request):
+    """Nota por IA (legado; a v2 calcula o score no navegador). Grava no carrossel."""
     doc = _car_doc(cid)
-    out, _usage = await _car_ai(carousel_ops.score, doc)
+    out, _usage = await _car_ai(carousel_ops.score, doc, llm=_car_llm("Ações da aba IA", request, cid))
     try:
         novo = carousel_store.patch_server(cid, lambda d: d.__setitem__("score", out))
     except KeyError:
@@ -6923,25 +7148,39 @@ async def api_carousel_ai_score(cid: str):
 
 
 @_car_router.post("/{cid}/ai/optimize")
-async def api_carousel_ai_optimize(cid: str):
-    doc = _car_doc(cid)
-    out, _usage = await _car_ai(carousel_ops.optimize, doc)
+async def api_carousel_ai_optimize(cid: str, request: Request, body: _CarOptimizeBody | None = None):
+    """"Otimizar carrossel" e "Tom do carrossel": o prompt do roteiro do admin sobre a fonte,
+    com a mesma quantidade de slides. Não grava: o editor aplica (com Desfazer)."""
+    doc = dict(_car_doc(cid))
+    tone = body.tone if body else None
+    if tone is not None:
+        if tone not in carousel_styles.TONES:
+            raise HTTPException(400, "Tom inválido.")
+        doc["tone"] = tone
+    feature = "Reescrever carrossel"
+    out, _usage = await _car_ai(carousel_script.optimize, doc, None, _car_llm(feature, request, cid))
     return out
 
 
 @_car_router.post("/{cid}/ai/caption")
-async def api_carousel_ai_caption(cid: str, body: _CarCaptionBody):
-    doc = _car_doc(cid)
-    out, _usage = await _car_ai(carousel_ops.caption, doc, body.tone)
-    return out
+async def api_carousel_ai_caption(cid: str, body: _CarCaptionBody, request: Request):
+    """Legenda pelo prompt de legenda do admin: Curta · História · Direta."""
+    if body.tone not in ("curta", "historia", "direta"):
+        raise HTTPException(400, "Formato de legenda inválido.")
+    doc = _car_with_identity(_car_doc(cid))
+    out, _usage, _final = await _car_ai(carousel_script.caption, doc, body.tone,
+                                        _car_llm("Legenda", request, cid),
+                                        transcricao=carousel_script.source_text(doc))
+    return {"caption": out.get("legenda", ""), "hashtags": out.get("hashtags", [])}
 
 
 # ── exportar ───────────────────────────────────────────────────
 async def _car_export_response(cid: str, doc: dict, fmt: str, ratio: str, slide: str):
-    """Zip com todos os slides, ou a imagem de um slide. Usa o Ego Browser (render.py)."""
-    fmt = (fmt or "jpg").lower()
-    if fmt not in ("jpg", "png"):
-        raise HTTPException(400, "Formato de arquivo inválido (use jpg ou png).")
+    """fmt=zip: todos os slides em PNG 1080 px + legenda.txt; png/jpg: um slide (ou o zip,
+    sem `slide`, por compatibilidade); pdf: um slide por página. Usa o Ego Browser (render.py)."""
+    fmt = (fmt or "zip").lower()
+    if fmt not in ("zip", "png", "jpg", "pdf"):
+        raise HTTPException(400, "Formato de arquivo inválido (use zip, png ou pdf).")
     if ratio and ratio not in carousel_styles.FORMATS:
         raise HTTPException(400, "Formato de slide inválido.")
     mod = _car_render_module()
@@ -6961,21 +7200,28 @@ async def _car_export_response(cid: str, doc: dict, fmt: str, ratio: str, slide:
         with open(path, "rb") as fh:
             return fh.read()
 
+    doc = _car_with_identity(doc)          # o slide exportado mostra o nome/@ atual da identidade
     slug = carousel_styles.slugify(doc.get("title") or "")
     try:
+        if fmt == "pdf":
+            pdf = await run_in_threadpool(mod.export_pdf, doc, resolver, ratio or None)
+            return Response(pdf, media_type="application/pdf", headers={
+                "Content-Disposition": f'attachment; filename="{slug}.pdf"', "Cache-Control": "no-store"})
         if slide:
+            img = "jpg" if fmt == "jpg" else "png"
             ids = [s.get("id") for s in doc.get("slides") or []]
             if slide not in ids:
                 raise HTTPException(404, "Slide não encontrado.")
-            shots = await run_in_threadpool(mod.render_slides, doc, resolver, [slide], fmt, ratio or None)
+            shots = await run_in_threadpool(mod.render_slides, doc, resolver, [slide], img, ratio or None)
             if not shots:
                 raise HTTPException(404, "Slide não encontrado.")
             n = ids.index(slide) + 1
-            mime = "image/png" if fmt == "png" else "image/jpeg"
+            mime = "image/png" if img == "png" else "image/jpeg"
             return Response(shots[0][1], media_type=mime, headers={
-                "Content-Disposition": f'attachment; filename="{slug}-{n:02d}.{fmt}"',
+                "Content-Disposition": f'attachment; filename="{slug}-{n:02d}.{img}"',
                 "Cache-Control": "no-store"})
-        tmp = await run_in_threadpool(mod.export_zip, doc, resolver, fmt, ratio or None)
+        img = "jpg" if fmt == "jpg" else "png"
+        tmp = await run_in_threadpool(mod.export_zip, doc, resolver, img, ratio or None)
     except mod.RenderError as e:
         raise HTTPException(502, _car_scrub(e) or "Falha ao exportar o carrossel.")
     return FileResponse(tmp, media_type="application/zip", filename=f"{slug}.zip",
@@ -6983,7 +7229,7 @@ async def _car_export_response(cid: str, doc: dict, fmt: str, ratio: str, slide:
 
 
 @_car_router.get("/{cid}/export")
-async def api_carousel_export(cid: str, fmt: str = "jpg", format: str = "", slide: str = ""):
+async def api_carousel_export(cid: str, fmt: str = "zip", format: str = "", slide: str = ""):
     doc = _car_doc(cid)
     return await _car_export_response(cid, doc, fmt, format, slide)
 
@@ -7001,7 +7247,7 @@ async def api_carousel_share(cid: str, body: _CarShareBody):
     except KeyError:
         raise HTTPException(404, "Carrossel não encontrado.")
     return {"enabled": r["enabled"], "token": r["token"],
-            "url": f"/?carrossel={r['token']}" if r["token"] else None}
+            "url": f"/c/{r['token']}" if r["token"] else None}
 
 
 def _car_shared(token: str) -> dict:
@@ -7018,30 +7264,190 @@ async def api_carousel_share_get(token: str):
 
 @_car_share_router.post("/{token}/copy")
 async def api_carousel_share_copy(token: str, request: Request):
-    _require_admin(request)
+    """"Duplicar para mim": a cópia é de quem clicou e assina com a identidade
+    padrão dele (a do dono original é de outro papel)."""
+    role = _role_of(request)
     doc = _car_shared(token)
     try:
-        new_id = carousel_store.duplicate(doc["id"])
+        new_id = carousel_store.duplicate(doc["id"], owner=role, public_only=True)
         carousel_store.bump_share_copies(doc["id"])
     except KeyError:
         raise HTTPException(404, "Link inválido ou desativado.")
+    if carousel_store.owner_of(doc) != role:
+        padrao = carousel_identities.ensure_default(role)["id"]
+        carousel_store.patch_server(new_id, lambda d: d.update(identity_id=padrao))
     return {"id": new_id}
 
 
 @_car_share_router.get("/{token}/assets/{name}")
 async def api_carousel_share_asset(token: str, name: str):
     doc = _car_shared(token)
+    usados = {s.get("image") for s in doc.get("slides") or [] if isinstance(s, dict)}
+    usados |= {(doc.get(k) or {}).get("avatar") for k in ("collab", "identity") if isinstance(doc.get(k), dict)}
+    if name not in usados:                    # quadros/fotos que não estão nos slides ficam de fora
+        raise HTTPException(404, "Imagem não encontrada.")
     return _car_asset_response(_car_asset_file(doc["id"], name))
 
 
 @_car_share_router.get("/{token}/export")
-async def api_carousel_share_export(token: str, fmt: str = "jpg", format: str = "", slide: str = ""):
+async def api_carousel_share_export(token: str, fmt: str = "zip", format: str = "", slide: str = ""):
     doc = _car_shared(token)
     return await _car_export_response(doc["id"], doc, fmt, format, slide)
 
 
+# ── identidades ────────────────────────────────────────────────
+class _CarIdentBody(BaseModel):
+    name: str = ""
+    handle: str = ""
+    is_default: bool = False
+
+
+class _CarIdentPatch(BaseModel):
+    name: str | None = None
+    handle: str | None = None
+    is_default: bool | None = None
+
+
+class _CarIdentDelete(BaseModel):
+    reassign_to: str
+
+
+def _car_ident_owner(request: Request, owner: str = "") -> str:
+    """Papel cujas identidades se gerencia. O admin pode pedir as da equipe
+    (?owner=public) para escolher a identidade de um carrossel dela."""
+    role = _role_of(request)
+    if owner and owner != role:
+        if role != auth.ROLE_ADMIN or owner not in carousel_identities.OWNERS:
+            raise HTTPException(403, "Apenas o administrador pode fazer isso.")
+        return owner
+    return role
+
+
+def _car_ident_call(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except carousel_identities.IdentityError as e:
+        raise HTTPException(400, str(e))
+    except KeyError:
+        raise HTTPException(404, "Identidade não encontrada.")
+
+
+@_car_ident_router.get("")
+async def api_carousel_identities(request: Request, owner: str = ""):
+    return carousel_identities.list_for(_car_ident_owner(request, owner))
+
+
+@_car_ident_router.post("")
+async def api_carousel_identity_create(body: _CarIdentBody, request: Request, owner: str = ""):
+    return _car_ident_call(carousel_identities.create, _car_ident_owner(request, owner),
+                           body.name, body.handle, body.is_default)
+
+
+@_car_ident_router.patch("/{iid}")
+async def api_carousel_identity_patch(iid: str, body: _CarIdentPatch, request: Request,
+                                      owner: str = ""):
+    return _car_ident_call(carousel_identities.update, _car_ident_owner(request, owner), iid,
+                           name=body.name, handle=body.handle, is_default=body.is_default)
+
+
+@_car_ident_router.delete("/{iid}")
+async def api_carousel_identity_delete(iid: str, body: _CarIdentDelete, request: Request,
+                                       owner: str = ""):
+    moved = await run_in_threadpool(_car_ident_call, carousel_identities.delete,
+                                    _car_ident_owner(request, owner), iid, body.reassign_to)
+    return {"ok": True, "moved": moved}
+
+
+# ── Configurações de IA (só admin; o middleware também fecha o prefixo) ──
+_car_admin_router = APIRouter(prefix="/api/admin/ia", dependencies=[Depends(_require_admin)])
+
+
+class _CarConnBody(BaseModel):
+    bloco: str
+    provider: str
+    model: str | None = None
+    key: str | None = None
+    url: str | None = None
+
+
+class _CarPromptTestBody(BaseModel):
+    campo: str
+    prompt: str = Field("", max_length=20000)
+    carousel_id: str
+    tom: str | None = None
+    formato_legenda: str | None = None
+    compare: bool = False
+    draft_block: dict | None = None
+
+
+@_car_admin_router.get("")
+async def api_admin_ia_get():
+    return JSONResponse(await run_in_threadpool(carousel_aiconfig.public_view), headers=_NO_STORE)
+
+
+@_car_admin_router.put("")
+async def api_admin_ia_put(request: Request):
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(400, "Configuração inválida.")
+    try:
+        out = await run_in_threadpool(carousel_aiconfig.save, payload, "admin")
+    except carousel_aiconfig.ConfigError as e:
+        raise HTTPException(400, str(e))
+    return JSONResponse(out, headers=_NO_STORE)
+
+
+@_car_admin_router.post("/testar-conexao")
+async def api_admin_ia_test_connection(body: _CarConnBody):
+    try:
+        return await run_in_threadpool(carousel_ai.test_connection, body.bloco, body.provider,
+                                       body.model, body.key, body.url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@_car_admin_router.post("/testar-prompt")
+async def api_admin_ia_test_prompt(body: _CarPromptTestBody):
+    """Roda o prompt do RASCUNHO (sem salvar) sobre um carrossel existente. Imagem: só monta
+    os prompts finais (não gera nem gasta crédito). Cada chamada conta como "Teste de prompt"."""
+    if body.campo not in ("script", "caption", "image"):
+        raise HTTPException(400, "Campo inválido.")
+    doc = _car_with_identity(_car_doc(body.carousel_id))
+    cfg = carousel_aiconfig.get()
+    salvo = {"script": (cfg.get("text") or {}).get("script_prompt"),
+             "caption": (cfg.get("text") or {}).get("caption_prompt"),
+             "image": (cfg.get("image") or {}).get("prompt")}[body.campo] or ""
+
+    def _rodar(prompt):
+        llm = carousel_ai.text("Teste de prompt", "admin", doc["id"])
+        return carousel_script.test_prompt(body.campo, prompt, doc, body.tom, body.formato_legenda, llm)
+
+    try:
+        out = await run_in_threadpool(_rodar, body.prompt)
+        if body.compare and body.campo != "image" and salvo.strip() and salvo != body.prompt:
+            out["compare"] = await run_in_threadpool(_rodar, salvo)
+    except ValueError as e:
+        raise HTTPException(400, _car_scrub(e))
+    except carousel_llm.LLMError as e:
+        raise HTTPException(getattr(e, "http_status", 502), _car_scrub(e) or "Falha ao falar com a IA.")
+    out["unknown_vars"] = carousel_aiconfig.unknown_vars(body.prompt, body.campo)
+    return out
+
+
+@_car_admin_router.get("/uso")
+async def api_admin_ia_usage(dias: int = 30, user: str = "", ai: str = "", feature: str = ""):
+    try:
+        out = await run_in_threadpool(carousel_usage.report, dias, user or None, ai or None, feature or None)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return JSONResponse(out, headers=_NO_STORE)
+
+
 app.include_router(_car_router)
 app.include_router(_car_share_router)
+app.include_router(_car_ident_router)
+app.include_router(_car_admin_router)
 
 # ── Entry point ────────────────────────────────────────────────
 # ── API pública v1: registro de jobs e gancho de webhook ───────

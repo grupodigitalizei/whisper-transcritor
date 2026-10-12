@@ -139,7 +139,7 @@ def test_equipe_nao_recebe_marcador_de_admin_no_body():
 # ── páginas ──────────────────────────────────────────────────────────────────
 # id: (rota, id do card, arquivo js, modais próprios, aba antiga do SPA)
 # _ABERTAS: páginas que a equipe também acessa (as outras são admin-only).
-_ABERTAS = {"transcricoes", "download", "biblioteca"}
+_ABERTAS = {"transcricoes", "download", "biblioteca", "carrosseis"}
 _EXTRAIDAS = {
     "enviar": ("/enviar", "card-send", "js/pages/enviar.js", [], "send"),
     "transcricoes": ("/transcricoes", "card-transcriptions", "js/pages/transcricoes.js",
