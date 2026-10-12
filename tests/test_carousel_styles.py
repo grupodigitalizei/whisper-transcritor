@@ -2,16 +2,18 @@ import json
 
 from carousel import styles as S
 
-# (bg, fg, accent, image, title, body, upper) — conferido contra docs/CARROSSEL.md §7
+# (bg, fg, accent, image, title, body, upper) — tabela do handoff §8 (design_handoff_carrosseis)
 ESPERADO = {
     "editorial":    ("#f4f1ea", "#14110f", "#c1440e", "half", 84, 34, True),
-    "dark":         ("#0b0b0c", "#f7f5f2", "#ff5c2b", "half", 88, 34, True),
-    "moderno":      ("#101820", "#ffffff", "#00e0a4", "half", 96, 36, True),
-    "minimalista":  ("#ffffff", "#111111", "#111111", "none", 76, 34, False),
-    "viral":        ("#120b2e", "#ffffff", "#ffe14d", "half", 104, 38, True),
-    "storytelling": ("#0a0a0a", "#ffffff", "#ff9f1c", "full", 92, 34, True),
-    "twitter":      ("#ffffff", "#111111", "#1d9bf0", "none", 58, 42, False),
+    "dark":         ("#0b0b0c", "#f7f5f2", "#ff5c2b", "half", 80, 34, True),
+    "moderno":      ("#101820", "#ffffff", "#00e0a4", "card", 84, 36, True),
+    "minimalista":  ("#ffffff", "#111111", "#2f6bff", "none", 76, 38, False),
+    "viral":        ("#ffe14d", "#111111", "#d7001f", "bottom", 96, 38, True),
+    "storytelling": ("#1e1b18", "#f2e8da", "#e0a458", "full", 76, 36, False),
+    "twitter":      ("#ffffff", "#0f1419", "#1d9bf0", "none", 58, 42, False),
 }
+NOMES = {"editorial": "Editorial", "dark": "Dark", "moderno": "Moderno", "minimalista": "Minimalista",
+         "viral": "Viral", "storytelling": "Story", "twitter": "Twitter / X"}
 
 
 def test_sete_estilos_com_valores_do_doc():
@@ -62,3 +64,40 @@ def test_public_config_serializavel():
     assert cfg["font_family"] == "Plus Jakarta Sans"
     cfg["design_defaults"]["titleHighlights"].append("x")
     assert S.DESIGN_DEFAULTS["titleHighlights"] == []
+
+
+def test_rotulos_de_estilo_foto_e_formato():
+    assert S.STYLE_LABELS == NOMES
+    assert all(S.STYLES[k]["label"] == v for k, v in NOMES.items())
+    assert S.PHOTO_LABELS == {"half": "Em cima", "bottom": "Embaixo", "card": "Cartão",
+                              "full": "Tela cheia", "none": "Sem foto"}
+    assert S.PHOTO_MODES == ("half", "bottom", "card", "full", "none")
+    assert set(S.PHOTO_MODES) < set(S.IMAGE_MODES) and "square" in S.IMAGE_MODES  # compatibilidade
+    assert S.FORMAT_SHORT_LABELS == {"4:5": "Feed 4:5", "1:1": "Quadrado 1:1", "9:16": "Stories 9:16"}
+    assert len(S.TONES) == 8
+    assert S.LOOK_KEYS == ("bg", "fg", "accent", "align", "titleSize", "bodySize", "gap", "showAuthor")
+
+
+def test_public_config_traz_rotulos_novos():
+    cfg = S.public_config()
+    assert cfg["labels"]["styles"] == NOMES
+    assert cfg["labels"]["photos"]["full"] == "Tela cheia"
+    assert cfg["labels"]["formats_short"]["9:16"] == "Stories 9:16"
+    assert cfg["formats"]["4:5"]["short"] == "Feed 4:5"
+    assert cfg["photo_modes"] == ["half", "bottom", "card", "full", "none"]
+    assert cfg["styles"]["storytelling"]["label"] == "Story"
+
+
+def test_espelho_do_desenhista_igual_ao_python():
+    """STYLES_FALLBACK do carousel-slide.js tem de bater com carousel/styles.py."""
+    import os
+    import re
+    js = open(os.path.join(os.path.dirname(__file__), "..", "static", "carousel-slide.js"), encoding="utf-8").read()
+    bloco = js[js.index("var STYLES_FALLBACK"):js.index("};", js.index("var STYLES_FALLBACK"))]
+    for nome, st in S.STYLES.items():
+        linha = re.search(rf"\b{nome}:\s*\{{([^}}]*)\}}", bloco).group(1)
+        for k in ("bg", "fg", "accent", "image", "label"):
+            assert f"{k}: '{st[k]}'" in linha, (nome, k)
+        for k in ("title", "body"):
+            assert re.search(rf"\b{k}: {st[k]}\b", linha), (nome, k)
+        assert f"upper: {'true' if st['upper'] else 'false'}" in linha, nome

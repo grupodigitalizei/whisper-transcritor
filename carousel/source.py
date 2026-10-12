@@ -5,9 +5,12 @@ carousel.configure(...) (carousel.deps()). Contratos dos adaptadores, que a
 tarefa D1 implementa em whisper-app.py:
 
     transcribe(path: str, model: str, language: str,
-               on_sub: Callable[[str], None] | None) -> str
+               on_sub: Callable[[str], None] | None) -> str | dict
         Transcreve um arquivo de vídeo OU áudio (extrair o áudio do vídeo é
-        problema do adaptador) e devolve o texto. Deve chamar
+        problema do adaptador) e devolve o texto — ou, melhor, um dict
+        {"text": str, "segments": [{"start": float, "text": str}], "duration": float}
+        para guardar a minutagem (inputs/segments.json). É o "Whisper interno" da
+        configuração de IA; com outro provedor configurado, ele nem é chamado. Deve chamar
         on_sub("Transcrevendo…") quando sair da fila e começar de fato; antes
         disso o carrossel já mostra "Na fila de transcrição…". Cuida da própria
         fila (_transcribe_sem); o carrossel NÃO segura download_sem aqui.
@@ -34,8 +37,8 @@ import logging
 import os
 from dataclasses import dataclass, field
 
-from . import deps, frames
-from .styles import FORMATS, STYLES
+from . import aiconfig, deps, frames
+from .styles import FORMATS, STYLES, TONES
 from .writer import MIN_CHARS, MSG_INSUFICIENTE
 
 log = logging.getLogger("carousel.source")
@@ -45,6 +48,9 @@ VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi")
 AUDIO_EXTS = (".mp3", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".flac")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 IMAGE_SOURCES = ("print", "none", "ai", "manual")
+SOURCE_TYPES = ("link", "video", "audio", "text", "photos")
+USERS = ("admin", "public")
+MIN_PHOTO_SLIDES = 3
 MSG_LINK_FALHOU = "Não consegui baixar o link; usei só o texto colado."
 
 
@@ -69,6 +75,12 @@ class CreateRequest:
     whisper_model: str = "small"
     whisper_language: str = "auto"
     transcript_from: str | None = None   # arquivo de transcrição da biblioteca
+    user: str = "admin"                  # papel de quem cria: admin | public (vira owner)
+    tone: str = "educativo"              # styles.TONES
+    notes: str = ""                      # anotações do autor ({{anotacoes}} do roteiro)
+    identity_id: str | None = None       # referência à identidade (nunca copiar nome/@)
+    source_type: str = ""                # link | video | audio | text | photos ("" = deduzido)
+    file_name: str = ""                  # nome original do arquivo enviado (vídeo/áudio)
 
     def validate(self) -> None:
         if self.style not in STYLES:
@@ -79,6 +91,12 @@ class CreateRequest:
             raise SourceError("Origem de imagem inválida.")
         if len(self.photo_paths or []) > MAX_PHOTOS:
             raise SourceError(f"No máximo {MAX_PHOTOS} fotos.")
+        if self.user not in USERS:
+            raise SourceError("Usuário inválido.")
+        if self.tone not in TONES:
+            raise SourceError("Tom inválido.")
+        if self.source_type and self.source_type not in SOURCE_TYPES:
+            raise SourceError("Tipo de fonte inválido.")
 
 
 def _need(nome: str, msg: str):
@@ -145,12 +163,29 @@ def fetch_link(url: str, dest_dir: str) -> dict:
 
 
 # ── Transcrição ────────────────────────────────────────────────────────────
-def transcribe_media(path: str, model: str, language: str, job=None) -> str:
-    fn = _need("transcribe", "A transcrição não está disponível nesta instalação.")
+MSG_SEM_TRANSCRICAO = "A transcrição não está disponível nesta instalação."
+FEATURE_TRANSCRICAO = "Transcrição de vídeo/áudio"
+
+
+def transcribe_full(path: str, model: str, language: str, job=None, user: str = "admin",
+                    carousel_id: str | None = None) -> dict:
+    """Transcreve pelo provedor configurado (registra uso).
+    -> {text, segments:[{start,text}], duration, provider, model}."""
+    from . import ai
+    tr = ai.transcriber(FEATURE_TRANSCRICAO, user, carousel_id)
+    if tr.provider == "internal" and not ((aiconfig.get().get("transcribe") or {}).get("url") or "").strip():
+        _need("transcribe", MSG_SEM_TRANSCRICAO)
     if job is not None:
         job.sub("Na fila de transcrição…")
     on_sub = (lambda s: job.sub(s)) if job is not None else None
-    return (fn(path, model, language, on_sub) or "").strip()
+    res = tr.transcribe(path, model, language, on_sub=on_sub) or {}
+    return {"text": (res.get("text") or "").strip(), "segments": list(res.get("segments") or []),
+            "duration": res.get("duration"), "provider": tr.provider, "model": tr.model}
+
+
+def transcribe_media(path: str, model: str, language: str, job=None, user: str = "admin") -> str:
+    """Só o texto (compatibilidade). Ver transcribe_full."""
+    return transcribe_full(path, model, language, job, user)["text"]
 
 
 def load_library_transcript(filename: str) -> str:
@@ -176,13 +211,14 @@ def prepare_photos(paths: list, work_dir: str) -> tuple[list, list]:
 
 # ── Texto final ────────────────────────────────────────────────────────────
 def build_text(transcript: str, caption: str, notes: str) -> str:
-    partes = []
-    for rotulo, corpo in (("TRANSCRIÇÃO", transcript), ("LEGENDA DO POST", caption),
-                          ("ANOTAÇÕES DO USUÁRIO", notes)):
-        corpo = (corpo or "").strip()
-        if corpo:
-            partes.append(f"[{rotulo}]\n{corpo}")
-    return "\n\n".join(partes)
+    """Conteúdo que vai em {{transcricao}}. `notes` aqui é o TEXTO colado na criação (as
+    anotações do autor têm variável própria, {{anotacoes}}). Uma parte só entra sem rótulo."""
+    partes = [(rotulo, (corpo or "").strip()) for rotulo, corpo in
+              (("TRANSCRIÇÃO", transcript), ("LEGENDA DO POST", caption), ("TEXTO ENVIADO", notes))]
+    partes = [(r, c) for r, c in partes if c]
+    if len(partes) == 1:
+        return partes[0][1]
+    return "\n\n".join(f"[{r}]\n{c}" for r, c in partes)
 
 
 def check_enough(texto: str, imagens: list) -> None:

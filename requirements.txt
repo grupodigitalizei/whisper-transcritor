@@ -52,5 +52,10 @@ jiter==0.17.0
 sniffio==1.3.1
 truststore==0.10.4
 
+# Carrosséis v2: chaves de IA cifradas em repouso (Fernet).
+cryptography==50.0.2
+cffi==2.1.1
+pycparser==3.11
+
 # Dev/test only
 pytest>=8.0

@@ -5,6 +5,8 @@ não existe ou o ego lite não responde. Nada aqui instala ou abre outro
 navegador. As renderizações são agrupadas em poucos lotes (um TaskSpace por
 lote) para o arquivo rodar rápido.
 """
+import base64
+import io
 import json
 import re
 import shutil
@@ -48,12 +50,14 @@ def make_doc(style="dark", fmt="4:5", **kw):
         "title": "Como ler mais", "style": style, "format": fmt,
         "identity": {"name": "Maria Souza", "handle": "mariasouza", "avatar": "av.png"},
         "collab": {"enabled": False},
+        "caption": "Leia mais todo dia.", "hashtags": ["leitura", "#hábitos"],
         "slides": [
             {"id": "s1", "kind": "capa", "title": "O segredo que ninguém conta sobre ler mais",
              "body": "Três hábitos simples. #leitura", "highlight": "segredo", "image": "foto.png", "design": {}},
             {"id": "s2", "kind": "conteudo", "title": "Comece com dez minutos por dia",
              "body": "Pouco, todo dia.", "highlight": "", "image": "foto.png", "design": {"imageHeight": 2}},
-            {"id": "s3", "kind": "conteudo", "title": "Sem imagem aqui", "body": "Texto.", "highlight": "", "image": None},
+            {"id": "s3", "kind": "conteudo", "title": "Sem imagem aqui", "body": "Texto.", "highlight": "", "image": None,
+             "image_prompt": "foto de uma estante"},
             {"id": "s4", "kind": "cta", "title": "Siga para mais", "body": "", "highlight": "", "image": None},
         ],
     }
@@ -139,6 +143,59 @@ def test_build_html_formato_e_selecao():
         render.build_html(doc, resolver, slide_ids=["nao-existe"])
 
 
+def test_build_html_passa_look_e_exporting():
+    doc = make_doc(look={"bg": "#000000", "showAuthor": False, "gap": 12, "lixo": "x", "accent": None})
+    html = render.build_html(doc, resolver)
+    data = json.loads(re.search(r'id="carousel-data">(.*?)</script>', html, re.S).group(1))
+    assert data["look"] == {"bg": "#000000", "showAuthor": False, "gap": 12}
+    assert data["identity"]["name"] == "Maria Souza"
+    assert "exporting: true" in render._BOOT and "look: D.look" in render._BOOT
+    assert json.loads(re.search(r'id="carousel-data">(.*?)</script>', render.build_html(make_doc(), resolver),
+                                re.S).group(1))["look"] == {}
+
+
+def test_legenda_txt():
+    assert render.caption_text(make_doc()) == "Leia mais todo dia.\n\n#leitura #hábitos\n"
+    assert render.caption_text(make_doc(caption="", hashtags=["a b", "", "a"])) == "#ab #a\n"
+    assert render.caption_text(make_doc(caption="", hashtags=[])) == ""
+
+
+# JPEG 16×20 (baseline, YCbCr) gerado uma vez com ffmpeg, embutido para não depender de Pillow.
+JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAxAP/bAEMACAQEBAQEBQUFBQUFBgYGBgYGBgYGBgYGBgcHBwgICAcHBwYG"
+    "BwcICAgICQkJCAgICAkJCgoKDAwLCw4ODhERFP/EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAABhABAAAAAAAA"
+    "AAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIABQAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJwBfJQAB//Z")
+
+
+def _check_pdf(pdf: bytes, n: int, size_px: tuple[int, int], jpegs=None):
+    pypdf = pytest.importorskip("pypdf")
+    assert pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF")
+    rd = pypdf.PdfReader(io.BytesIO(pdf), strict=True)
+    assert len(rd.pages) == n
+    for k, pg in enumerate(rd.pages):
+        assert (float(pg.mediabox.width), float(pg.mediabox.height)) == (size_px[0] * 0.75, size_px[1] * 0.75)
+        xo = pg["/Resources"]["/XObject"]
+        (name,) = list(xo)
+        img = xo[name].get_object()
+        assert img["/Filter"] == "/DCTDecode" and img["/ColorSpace"] == "/DeviceRGB"
+        assert (img["/Width"], img["/Height"]) == size_px
+        raw = img.get_data()
+        assert raw[:2] == b"\xff\xd8"
+        if jpegs is not None:
+            assert raw == jpegs[k]
+    return rd
+
+
+def test_pdf_minimo_valido():
+    pdf = render.jpegs_to_pdf([JPEG, JPEG, JPEG], title="Café: ação")
+    rd = _check_pdf(pdf, 3, (16, 20), [JPEG] * 3)
+    assert rd.metadata.title == "Café: ação"
+    with pytest.raises(render.RenderError):
+        render.jpegs_to_pdf([])
+    with pytest.raises(render.RenderError):
+        render.jpegs_to_pdf([FOTO])  # PNG não entra
+
+
 def test_medidores_de_imagem():
     assert render._png_size(FOTO) == (64, 64)
     assert render._png_size(b"nope") is None
@@ -218,12 +275,16 @@ def probes(ego):
         const rr = root.getBoundingClientRect(), s = it.slide;
         const allImgs = root.querySelectorAll('img');
         const imgs = [...allImgs].filter(i => i.getBoundingClientRect().width > 200);  // fora o avatar
+        const avatars = [...allImgs].filter(i => Math.round(i.getBoundingClientRect().width) === 84).length;
         const pager = [...root.querySelectorAll('div')].find(d => d.children.length === 0 && /^\\d+\\/\\d+$/.test(d.textContent.trim()));
-        const titleEls = [...root.querySelectorAll('div')].filter(e => e.textContent === s.title);
+        const titleEls = [...root.querySelectorAll('[data-slide-title]')];
+        const author = root.querySelector('span') && [...root.querySelectorAll('span')].some(e => e.textContent === 'Maria Souza');
         const titleFont = titleEls.length ? Math.max(...titleEls.map(e => parseFloat(getComputedStyle(e).fontSize))) : null;
         const hl = s.highlight ? [...root.querySelectorAll('span')].filter(e => e.textContent === s.highlight)
           .map(e => getComputedStyle(e).color) : [];
-        return { id: s.id, w: rr.width, h: rr.height, imgCount: imgs.length, allImgs: allImgs.length,
+        return { id: s.id, w: rr.width, h: rr.height, imgCount: imgs.length, allImgs: allImgs.length, avatars, author,
+          bg: getComputedStyle(root).backgroundColor, placeholders: root.querySelectorAll('[data-photo-placeholder]').length,
+          photoBoxes: root.querySelectorAll('[data-photo]').length,
           imgBoxH: imgs[0] ? imgs[0].parentElement.getBoundingClientRect().height : null,
           pagerGap: pager ? rr.bottom - pager.getBoundingClientRect().bottom : null,
           titleFont, hl, text: root.textContent, bTags: root.querySelectorAll('b,script').length,
@@ -240,9 +301,11 @@ def probes(ego):
     })()"""
     jobs = [{"doc": make_doc(s, f), "asset_resolver": resolver, "probe": probe, "screenshots": False}
             for s, f in COMBOS]
-    # twitter duas vezes (determinismo das métricas), XSS e CSP
-    for _ in range(2):
-        jobs.append({"doc": make_doc("twitter", "4:5"), "asset_resolver": resolver, "probe": probe, "screenshots": False})
+    # look de nível carrossel (2 jobs), XSS e CSP
+    jobs.append({"doc": make_doc("editorial", "4:5", look={"bg": "#000000", "showAuthor": False, "titleSize": 100,
+                                                            "gap": 10}),
+                 "asset_resolver": resolver, "probe": probe, "screenshots": False})
+    jobs.append({"doc": make_doc("editorial", "9:16"), "asset_resolver": resolver, "probe": probe, "screenshots": False})
     hostile = "<img src=x onerror=window.__pwn=1>"
     xss = make_doc("dark", "4:5")
     xss["slides"][0].update(title=hostile, body=hostile + " <b>x</b>", highlight="", image=None)
@@ -252,7 +315,15 @@ def probes(ego):
     jobs.append({"doc": xss, "asset_resolver": lambda n: None, "probe": probe, "screenshots": False})
     jobs.append({"doc": make_doc(), "asset_resolver": resolver, "probe": csp_probe, "screenshots": False})
     res = render._run(jobs)
-    return {"combos": res[:21], "tw": res[21:23], "xss": res[23], "csp": res[24], "xss_doc": xss}
+    return {"combos": res[:21], "look": res[21:23], "xss": res[23], "csp": res[24], "xss_doc": xss}
+
+
+def _foto_h(mode, fmt, ih=1):
+    """Altura da foto do Slide.dc.html: 40 %/42 % (Em cima/Embaixo), 36 %/34 % (Cartão), teto 72 %."""
+    W, H = FORMATS[fmt]
+    tall = H / W > 1.5
+    base = (0.34 if tall else 0.36) if mode == "card" else (0.42 if tall else 0.40)
+    return round(min(H * base * ih, H * 0.72))
 
 
 @slow
@@ -266,27 +337,35 @@ def test_geometria(probes, i):
         assert (p["w"], p["h"]) == (W, H)
         # pílula n/N a 44 px do fundo
         assert p["pagerGap"] == pytest.approx(44, abs=1)
-        # fontSize do título = round(titleSize * .86)
-        assert p["titleFont"] == pytest.approx(round(st["title"] * 0.86), abs=0.01)
+        # título no tamanho do estilo (sem fator de escala)
+        assert p["titleFont"] == pytest.approx(st["title"], abs=0.01)
+        assert p["bg"] == rgb(st["bg"])
+        assert p["placeholders"] == 0  # exportando: sem placeholder listrado
+        assert p["avatars"] == 1 and p["author"]  # avatar da identidade no círculo de 84 px
     # span de destaque com a cor de destaque (capa tem highlight "segredo")
     assert by_id["s1"]["hl"] and all(c == rgb(st["accent"]) for c in by_id["s1"]["hl"])
-    # altura da imagem no modo half = min(H*.38*h, H*.72)
-    if st["image"] == "half":
-        assert by_id["s1"]["imgBoxH"] == pytest.approx(min(H * 0.38 * 1, H * 0.72), abs=1)
-        assert by_id["s2"]["imgBoxH"] == pytest.approx(min(H * 0.38 * 2, H * 0.72), abs=1)  # limitada a 72%
-        assert by_id["s3"]["imgCount"] == 0  # sem asset, sem imagem
-    if st["image"] == "none":
+    mode = st["image"]
+    if mode in ("half", "bottom", "card"):
+        assert by_id["s1"]["imgBoxH"] == pytest.approx(_foto_h(mode, fmt), abs=1)
+        assert by_id["s2"]["imgBoxH"] == pytest.approx(_foto_h(mode, fmt, 2), abs=1)  # limitada a 72 %
+    if mode == "full":
+        assert by_id["s1"]["imgBoxH"] == pytest.approx(H, abs=1)
+    if mode == "none":
         assert by_id["s1"]["imgCount"] == 0
+    # sem asset: sem imagem e sem caixa de foto (o placeholder some na exportação)
+    assert by_id["s3"]["imgCount"] == 0 and by_id["s3"]["photoBoxes"] == 0
 
 
 @slow
-def test_twitter_metricas_deterministicas(probes):
-    a, b = (r["probe"] for r in probes["tw"])
-    assert [p["text"] for p in a] == [p["text"] for p in b]
-    assert [p["fm"] for p in a] == [p["fm"] for p in b]
-    for p in a:
-        assert p["fm"]["viewsText"] in p["text"] and p["fm"]["likesText"] in p["text"]
-    assert len({p["fm"]["viewsText"] for p in a}) > 1  # varia por slide
+def test_look_e_identidade(probes):
+    look, alto = (r["probe"] for r in probes["look"])
+    for p in look:
+        assert p["bg"] == "rgb(0, 0, 0)"
+        assert p["titleFont"] == pytest.approx(100, abs=0.01)
+        assert p["avatars"] == 0 and not p["author"]  # showAuthor: false
+    p = {x["id"]: x for x in alto}
+    assert p["s1"]["imgBoxH"] == pytest.approx(_foto_h("half", "9:16"), abs=1)  # 42 % em 9:16
+    assert p["s1"]["h"] == 1920
 
 
 @slow
@@ -315,6 +394,7 @@ def test_render_slides_e_one(ego):
     assert all(render._png_size(b) == (1080, 1080) for _, b in got)
     one = render.render_one(doc, resolver, "s3", fmt="jpg", fmt_ratio="9:16")
     assert render._jpeg_size(one) == (1080, 1920)
+    assert render._png_size(render.render_one(doc, resolver, "s1")) == (1080, 1080)  # padrão: PNG
     with pytest.raises(render.RenderError):
         render.render_one(doc, resolver, "nao-existe")
 
@@ -339,27 +419,37 @@ def test_exportacoes_simultaneas_enfileiram(ego):
 @slow
 def test_export_zip(ego):
     doc = make_doc("viral", "4:5", title="Café Ótimo: 2026!")
-    path = render.export_zip(doc, resolver, fmt="jpg")
+    path = render.export_zip(doc, resolver)  # padrão: PNG + legenda.txt
     try:
         slug = slugify(doc["title"])
         assert slug == "cafe-otimo-2026"
         with zipfile.ZipFile(path) as z:
             names = z.namelist()
-            assert names == [f"{slug}/{slug}-0{n}.jpg" for n in range(1, 5)]  # em ordem
-            for n in names:
-                assert z.read(n)[:2] == b"\xff\xd8"
-                assert render._jpeg_size(z.read(n)) == (1080, 1350)
+            assert names == [f"{slug}-0{n}.png" for n in range(1, 5)] + ["legenda.txt"]  # em ordem
+            for n in names[:-1]:
+                assert render._png_size(z.read(n)) == (1080, 1350)
+            assert z.read("legenda.txt").decode("utf-8") == "Leia mais todo dia.\n\n#leitura #hábitos\n"
     finally:
         Path(path).unlink(missing_ok=True)
     assert not Path(path).exists()
-    # PNG também
-    path = render.export_zip(doc, resolver, fmt="png", fmt_ratio="1:1")
+    # JPEG continua aceito
+    path = render.export_zip(doc, resolver, fmt="jpg", fmt_ratio="1:1")
     try:
         with zipfile.ZipFile(path) as z:
-            assert z.namelist()[0] == f"{slug}/{slug}-01.png"
-            assert render._png_size(z.read(z.namelist()[0])) == (1080, 1080)
+            assert z.namelist()[0] == f"{slug}-01.jpg" and "legenda.txt" in z.namelist()
+            assert render._jpeg_size(z.read(z.namelist()[0])) == (1080, 1080)
     finally:
         Path(path).unlink(missing_ok=True)
+
+
+@slow
+def test_export_pdf(ego):
+    doc = make_doc("storytelling", "4:5")
+    pdf = render.export_pdf(doc, resolver)
+    rd = _check_pdf(pdf, 4, (1080, 1350))
+    assert rd.metadata.title == "Como ler mais"
+    pdf = render.export_pdf(doc, resolver, fmt_ratio="9:16")
+    _check_pdf(pdf, 4, (1080, 1920))
 
 
 def test_zzz_nenhum_taskspace_sobrando(ego):

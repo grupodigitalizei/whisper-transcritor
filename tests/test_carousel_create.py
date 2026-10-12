@@ -352,7 +352,7 @@ def test_avatar_invalido_vira_aviso(tmp_path):
     p.write_bytes(b"nao e imagem")
     cid = run_create(_job(), CreateRequest(text=TEXTO, avatar_path=str(p)))
     d = store.get(cid)
-    assert d["identity"].get("avatar") is None and any("foto de perfil" in w for w in d["source"]["warnings"])
+    assert (d.get("identity") or {}).get("avatar") is None and any("foto de perfil" in w for w in d["source"]["warnings"])
 
 
 # ── cancelamento e erro ────────────────────────────────────────────────────

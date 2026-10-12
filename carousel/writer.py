@@ -1,6 +1,8 @@
-"""Roteiro do carrossel: via LLM (com uma nova tentativa) ou em modo manual, sem chave.
+"""Roteiro do carrossel: modo manual (sem IA de texto) e montagem do documento para store.create().
 
-Também converte o Roteiro em slides e monta o documento pronto para store.create().
+A criação com IA usa script.generate_script (prompt do roteiro do admin, handoff §7). As
+funções gerar_roteiro/gerar_ou_manual (prompt interno + saída estruturada Roteiro) continuam
+aqui para quem ainda as usa, mas a criação não passa mais por elas.
 """
 from __future__ import annotations
 
@@ -11,11 +13,12 @@ from .llm import FakeLLM, get_llm
 from .prompts import build_user_blocks, system_roteiro
 from .schema import (Analise, Roteiro, RoteiroInvalido, Score, SlideRoteiro, new_slide_id,
                      validate_roteiro)
+from .script import slides_to_doc
 
 MIN_CHARS = 40
 MANUAL_MAX_SLIDES = 8
 MSG_INSUFICIENTE = "Conteúdo insuficiente para criar o carrossel."
-MSG_MANUAL = "Sem chave da Anthropic: montei os slides em modo manual."
+MSG_MANUAL = "Sem IA de texto configurada: montei os slides em modo manual."
 _CTA = {"pt": ("Salve e compartilhe", "Envie para quem precisa ver isto."),
         "en": ("Save and share", "Send this to someone who needs to see it."),
         "es": ("Guarda y comparte", "Envíalo a quien necesite verlo.")}
@@ -123,23 +126,52 @@ def roteiro_para_slides(r: Roteiro) -> list[dict]:
              "design": {}, "image": None} for s in r.slides]
 
 
-def montar_documento(r: Roteiro, *, style: str, fmt: str, image_source: str, language: str,
-                     identity: dict | None, source: dict, usage: dict, warnings: list,
-                     manual: bool, reel_url: str | None = None) -> dict:
-    """Documento para store.create (sem id/version/timestamps: o store preenche)."""
-    analysis = r.analise.model_dump()
+def _title_of(r, slides: list[dict]) -> str:
+    if isinstance(r, Roteiro):
+        return r.titulo[:200]
+    capa = next((sl for sl in slides if sl.get("title")), None)
+    return re.sub(r"\s+", " ", (capa or {}).get("title") or "Carrossel").strip()[:200]
+
+
+def montar_documento(r, *, style: str, fmt: str, image_source: str, language: str,
+                     source: dict, usage: dict, warnings: list, manual: bool,
+                     reel_url: str | None = None, owner: str = "admin",
+                     identity_id: str | None = None, tone: str = "educativo",
+                     generated: dict | None = None, identity: dict | None = None) -> dict:
+    """Documento para store.create (sem id/version/timestamps: o store preenche).
+
+    `r` é um Roteiro (modo manual / legado) ou a lista de slides do roteiro do handoff
+    ([{tipo,titulo,destaque,texto,imagem}], vinda de script.generate_script).
+    A identidade é só referência (`identity_id`); `identity` embutida só é gravada para
+    chamadores antigos que ainda mandam nome/@ sem identity_id (a migração do store converte).
+    O score não é mais gerado na criação (o navegador calcula); `score` fica None.
+    """
+    if isinstance(r, Roteiro):
+        slides = roteiro_para_slides(r)
+        analysis = r.analise.model_dump()
+        tipo = r.tipo
+    else:
+        slides = slides_to_doc(list(r))
+        analysis, tipo = None, None
     if manual:
-        analysis["gerado_sem_ia"] = True
+        analysis = dict(analysis or {}, gerado_sem_ia=True)
     src = dict(source or {})
     if reel_url:
         src["reel_url"] = reel_url
+        src.setdefault("url", reel_url)
     src["warnings"] = list(warnings or [])
-    return {
-        "status": "criando", "title": r.titulo[:200], "style": style, "format": fmt,
-        "language": language, "image_source": image_source, "carousel_type": r.tipo,
-        "analysis": analysis, "score": None if manual else r.score.model_dump(),
-        "caption": "", "hashtags": [], "identity": dict(identity or {}),
+    gen = dict(generated or {})
+    gen.setdefault("slides", len(slides))
+    doc = {
+        "status": "criando", "title": _title_of(r, slides), "style": style, "format": fmt,
+        "language": language, "image_source": image_source, "carousel_type": tipo,
+        "analysis": analysis, "score": None, "caption": "", "hashtags": [],
+        "owner": owner, "identity_id": identity_id, "tone": tone, "look": {}, "deleted_at": None,
         "collab": {"enabled": False}, "share": {"enabled": False, "token": None, "copies": 0},
-        "source_carousel_id": None, "source": src, "image_progress": None,
-        "usage": dict(usage or {}), "error": None, "slides": roteiro_para_slides(r),
+        "source_carousel_id": None, "source": src, "generated": gen, "image_progress": None,
+        "usage": dict(usage or {}), "error": None, "slides": slides,
     }
+    ident = {k: v for k, v in (identity or {}).items() if v}
+    if not identity_id and ident:
+        doc["identity"] = ident
+    return doc

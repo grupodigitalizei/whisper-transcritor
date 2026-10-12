@@ -201,7 +201,7 @@ def test_cliente_real_criado_lazy_com_timeout_e_retries(monkeypatch):
             seen.update(kw)
     monkeypatch.setattr(anthropic, "Anthropic", Dummy)
     llm.LLM()._get_client()
-    assert seen == {"api_key": KEY, "timeout": 120, "max_retries": 2}
+    assert seen == {"api_key": KEY, "timeout": 120, "max_retries": 1}   # 1 nova tentativa (v2)
 
 
 # ── get_llm / FakeLLM ──────────────────────────────────────────────────────

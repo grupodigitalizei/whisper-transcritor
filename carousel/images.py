@@ -1,7 +1,8 @@
 """Imagens por IA dos slides: provedores (Gamma, none, fake) e geração em lote.
 
-A chave da Gamma vem só de config.gamma_key() e vai apenas no cabeçalho
-X-API-KEY da API da Gamma: nunca é logada nem aparece em mensagens de erro.
+A chave da Gamma vem por parâmetro (configuração de IA do admin) ou, sem ela, de
+config.gamma_key(); vai apenas no cabeçalho X-API-KEY da API da Gamma: nunca é logada nem
+aparece em mensagens de erro. Os demais provedores de imagem ficam em carousel/providers/image.py.
 """
 import hashlib
 import logging
@@ -83,8 +84,11 @@ class GammaProvider:
     name = "gamma"
 
     def __init__(self, session=None, sleep=time.sleep, clock=time.monotonic,
-                 poll_interval=POLL_INTERVAL, timeout=POLL_TIMEOUT, rate_wait=RATE_WAIT):
+                 poll_interval=POLL_INTERVAL, timeout=POLL_TIMEOUT, rate_wait=RATE_WAIT,
+                 key=None, tipo=None):
         self.session = session if session is not None else requests.Session()
+        self._key = key or None
+        self._tipo = tipo or None
         self._sleep = sleep
         self._clock = clock
         self.poll_interval = poll_interval
@@ -92,12 +96,15 @@ class GammaProvider:
         self.rate_wait = rate_wait
         self.last_info: dict = {}
 
+    def key(self):
+        return self._key or config.gamma_key()
+
     def available(self) -> bool:
-        return bool(config.gamma_key())
+        return bool(self.key())
 
     # -- HTTP com tratamento comum de erros
     def _headers(self):
-        return {"X-API-KEY": config.gamma_key() or "", "Content-Type": "application/json",
+        return {"X-API-KEY": self.key() or "", "Content-Type": "application/json",
                 "Accept": "application/json"}
 
     def _checar(self, resp, quando: str):
@@ -105,7 +112,7 @@ class GammaProvider:
         if code == 402:
             raise ImageCreditsError("A Gamma recusou por falta de créditos.")
         if code in (401, 403):
-            raise ImageAuthError("A Gamma recusou a chave de API (verifique GAMMA_API_KEY e o plano).")
+            raise ImageAuthError("A Gamma recusou a chave de API (verifique a chave e o plano).")
         if code == 429:
             raise ImageRetryable("A Gamma limitou o ritmo de requisições (429).", 429)
         if code >= 500:
@@ -134,13 +141,13 @@ class GammaProvider:
 
     def generate(self, prompt: str, size_preset: str, kind: str = "") -> bytes:
         if not self.available():
-            raise ImageUnavailable("Sem chave da Gamma configurada (GAMMA_API_KEY).")
+            raise ImageUnavailable("Sem chave da Gamma configurada (Configurações de IA ou GAMMA_API_KEY).")
         prompt = (prompt or "").strip()[:MAX_PROMPT]
         if not prompt:
             raise ImageFailed("Descrição da imagem vazia.")
         if size_preset not in PRESETS:
             size_preset = "social-square"
-        tipo = config.gamma_tipo()
+        tipo = self._tipo or config.gamma_tipo()
         if tipo not in TIPOS:
             tipo = "photo"
         self.last_info = {}
@@ -308,7 +315,7 @@ def _modo(doc, slide) -> str:
     return _g(sd, "imageMode") or _g(dd, "imageMode") or "half"
 
 
-def _alvos(doc, slide_ids):
+def _alvos(doc, slide_ids, prompt_fn=None):
     out = []
     for sl in _g(doc, "slides", []) or []:
         sid = _g(sl, "id")
@@ -319,6 +326,8 @@ def _alvos(doc, slide_ids):
         prompt = (_g(sl, "image_prompt") or _g(sl, "title") or "").strip()
         if not prompt or _modo(doc, sl) == "none":
             continue
+        if prompt_fn is not None:   # prompt base do admin + descrição do slide
+            prompt = prompt_fn(sl, doc) or prompt
         out.append((sid, prompt, _modo(doc, sl), _g(sl, "kind") or ""))
     return out
 
@@ -334,15 +343,16 @@ def _tentar(provider, prompt, preset, kind, sleep):
 
 
 def generate_missing(job, cid, *, get_doc, patch, save_asset, slide_ids=None,
-                     provider=None, sleep=time.sleep):
+                     provider=None, sleep=time.sleep, prompt_fn=None):
     """Gera imagens dos slides sem imagem. Sequencial e limitado a config.max_ai_images().
 
     patch(cid, fn): fn(doc) altera o documento no lugar. save_asset(cid, data, ext) -> nome.
+    prompt_fn(slide, doc) -> prompt final (ex.: script.image_prompt); None usa o do slide.
     """
     provider = provider or get_provider()
     ids = set(slide_ids) if slide_ids is not None else None
     doc = get_doc(cid)
-    alvos = _alvos(doc, ids)[:config.max_ai_images()]
+    alvos = _alvos(doc, ids, prompt_fn)[:config.max_ai_images()]
     fmt = _g(doc, "format") or "4:5"
     prog = {"done": 0, "total": len(alvos), "errors": 0}
 

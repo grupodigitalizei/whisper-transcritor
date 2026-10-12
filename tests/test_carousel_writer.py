@@ -115,7 +115,7 @@ def test_manual_paragrafos():
 
 def test_gerar_ou_manual_sem_chave():
     r, usage, warns, manual = writer.gerar_ou_manual(TEXTO, None, "pt-BR")
-    assert manual is True and warns == ["Sem chave da Anthropic: montei os slides em modo manual."]
+    assert manual is True and warns == ["Sem IA de texto configurada: montei os slides em modo manual."]
     assert usage == {"input_tokens": 0, "output_tokens": 0}
 
 
@@ -160,5 +160,29 @@ def test_montar_documento(manual):
     assert c.status == "criando" and c.source["reel_url"] == "https://x.com/r"
     assert c.source["warnings"] == ["aviso"] and c.caption == "" and c.hashtags == []
     assert c.analysis.get("gerado_sem_ia") is (True if manual else None)
-    assert (doc["score"] is None) is manual
+    assert doc["score"] is None          # v2: o score é calculado no navegador
     assert len(c.slides) == len(r.slides)
+    # sem identity_id, chamador antigo: identidade embutida (a migração do store converte)
+    assert doc["identity"] == {"name": "Ana", "handle": "@ana"}
+    assert doc["owner"] == "admin" and doc["look"] == {} and doc["deleted_at"] is None
+
+
+def test_montar_documento_v2_com_roteiro_do_script():
+    slides = [{"tipo": "capa", "titulo": "Água muda tudo", "destaque": "Água", "texto": "Veja.",
+               "imagem": "copo d'água"},
+              {"tipo": "desenvolvimento", "titulo": "Beba cedo", "destaque": "", "texto": "Ao acordar.",
+               "imagem": ""},
+              {"tipo": "cta", "titulo": "Salve", "destaque": "", "texto": "Compartilhe.", "imagem": ""}]
+    doc = writer.montar_documento(
+        slides, style="dark", fmt="1:1", image_source="none", language="pt-BR",
+        source={"type": "text", "kinds": ["text"]}, usage={}, warnings=[], manual=False,
+        owner="public", identity_id="0123456789", tone="viral",
+        generated={"provider": "anthropic", "model": "claude-opus-5-5", "style": "dark", "tone": "viral",
+                   "at": 1.0}, identity={"name": "Ana", "handle": "@ana"})
+    c = Carousel.model_validate({**doc, "id": "0" * 12})
+    assert "identity" not in doc and doc["identity_id"] == "0123456789" and doc["owner"] == "public"
+    assert doc["tone"] == "viral" and doc["generated"]["slides"] == 3 and doc["score"] is None
+    assert doc["title"] == "Água muda tudo" and doc["analysis"] is None
+    assert [s.kind for s in c.slides] == ["capa", "desenvolvimento", "cta"]
+    assert c.slides[0].highlight == "Água" and c.slides[0].image_prompt == "copo d'água"
+    assert len({s.id for s in c.slides}) == 3

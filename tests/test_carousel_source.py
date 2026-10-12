@@ -12,12 +12,15 @@ from carousel import source  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _limpa():
+def _limpa(tmp_path):
+    from carousel import store
+    store.set_base_dir(tmp_path / "carousels")   # config/uso de IA (v2) ficam no tmp
     antigo = dict(carousel.deps())
     carousel.deps().clear()
     yield
     carousel.deps().clear()
     carousel.deps().update(antigo)
+    store.set_base_dir(None)
 
 
 def test_request_valida():
@@ -34,8 +37,9 @@ def test_request_valida():
 
 def test_build_text_omite_secoes_vazias():
     t = source.build_text("fala", "", "nota")
-    assert t == "[TRANSCRIÇÃO]\nfala\n\n[ANOTAÇÕES DO USUÁRIO]\nnota"
-    assert source.build_text("", "leg", "") == "[LEGENDA DO POST]\nleg"
+    assert t == "[TRANSCRIÇÃO]\nfala\n\n[TEXTO ENVIADO]\nnota"
+    assert source.build_text("", "leg", "") == "leg"          # uma parte só: sem rótulo
+    assert source.build_text("", "", "só o texto") == "só o texto"
     assert source.build_text("", "", "") == ""
 
 

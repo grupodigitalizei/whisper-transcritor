@@ -35,7 +35,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 
-from .styles import FORMATS, STYLES, slugify
+from .styles import FORMATS, LOOK_KEYS, STYLES, slugify
 
 _ROOT = Path(__file__).resolve().parent.parent
 _JS_PATH = _ROOT / "static" / "carousel-slide.js"
@@ -124,8 +124,8 @@ _BOOT = r"""
     window.__ids.push(it.safeId);
     try {
       var ctx = { style: D.style, styleName: D.styleName, format: D.format, W: D.W, H: D.H,
-        index: it.index, total: D.total, identity: D.identity, collab: D.collab,
-        assetUrl: assetUrl, editable: false };
+        index: it.index, total: D.total, identity: D.identity, collab: D.collab, look: D.look,
+        assetUrl: assetUrl, editable: false, exporting: true };
       box.appendChild(window.CarouselSlide.render(it.slide, ctx));
     } catch (e) { window.__errors.push(it.safeId + ': ' + (e && e.message || e)); }
   });
@@ -137,6 +137,13 @@ _BOOT = r"""
   };
 })();
 """
+
+
+def _clean_look(look) -> dict:
+    """Só as chaves conhecidas do look de nível carrossel (o desenhista valida os valores)."""
+    if not isinstance(look, dict):
+        return {}
+    return {k: look[k] for k in LOOK_KEYS if look.get(k) is not None}
 
 
 def build_html(doc: dict, asset_resolver: Callable[[str], bytes | None], *,
@@ -196,7 +203,8 @@ def build_html(doc: dict, asset_resolver: Callable[[str], bytes | None], *,
             holder[key] = None
 
     data = {"W": W, "H": H, "format": fmt, "styleName": style_name, "style": STYLES[style_name],
-            "total": total, "identity": ident, "collab": collab, "slides": items, "assets": assets}
+            "total": total, "identity": ident, "collab": collab, "look": _clean_look(doc.get("look")),
+            "slides": items, "assets": assets}
     font_css = ("@font-face{font-family:'Plus Jakarta Sans';font-style:normal;font-weight:200 900;"
                 "font-display:block;src:url(data:font/woff2;base64," + _font_b64() + ") format('woff2')}")
     return (
@@ -213,7 +221,7 @@ def build_html(doc: dict, asset_resolver: Callable[[str], bytes | None], *,
 # ── Execução no Ego Browser ────────────────────────────────────────────────
 _NODE_SCRIPT = r"""
 const JOBS = __JOBS__;
-const SPACE_NAME = __NAME__;
+const SPACE_NAME = /*@@SPACE_NAME@@*/null;
 const fs = await import("node:fs");
 const PREP = `(async () => {
   const t = (p, ms) => Promise.race([p, new Promise(r => setTimeout(r, ms))]);
@@ -346,7 +354,8 @@ def _run(jobs: list[dict]) -> list[dict]:
                 specs.append({"url": f.as_uri(), "fmt": fmt, "W": W, "H": H, "slides": slides,
                               "shots": bool(shots), "probe": job.get("probe")})
                 meta.append((fmt, W, H, slides))
-            script = _NODE_SCRIPT.replace("__JOBS__", json.dumps(specs)).replace("__NAME__", json.dumps(name))
+            # o nome entra ANTES do JSON dos slides: um texto de slide nunca vira marcador
+            script = _NODE_SCRIPT.replace("/*@@SPACE_NAME@@*/null", json.dumps(name)).replace("__JOBS__", json.dumps(specs))
             try:
                 p = subprocess.run([exe, "nodejs"], input=script, capture_output=True, text=True,
                                    timeout=60 + 8 * n_slides)
@@ -415,16 +424,30 @@ def render_slides(doc: dict, asset_resolver: Callable[[str], bytes | None], slid
 
 
 def render_one(doc: dict, asset_resolver: Callable[[str], bytes | None], slide_id: str,
-               fmt: str = "jpg", fmt_ratio: str | None = None) -> bytes:
+               fmt: str = "png", fmt_ratio: str | None = None) -> bytes:
+    """Um slide, PNG 1080 px de largura por padrão."""
     got = render_slides(doc, asset_resolver, slide_ids=[slide_id], fmt=fmt, fmt_ratio=fmt_ratio)
     if not got:
         raise RenderError("Slide não encontrado no carrossel.")
     return got[0][1]
 
 
-def export_zip(doc: dict, asset_resolver: Callable[[str], bytes | None], fmt: str = "jpg",
+def caption_text(doc: dict) -> str:
+    """Conteúdo do `legenda.txt`: legenda + linha em branco + hashtags com `#`."""
+    doc = _as_dict(doc)
+    cap = str(doc.get("caption") or "").strip()
+    tags = []
+    for t in doc.get("hashtags") or []:
+        t = re.sub(r"\s+", "", str(t or "")).lstrip("#")
+        if t and "#" + t not in tags:
+            tags.append("#" + t)
+    parts = [p for p in (cap, " ".join(tags)) if p]
+    return "\n\n".join(parts) + ("\n" if parts else "")
+
+
+def export_zip(doc: dict, asset_resolver: Callable[[str], bytes | None], fmt: str = "png",
                fmt_ratio: str | None = None) -> str:
-    """Zip temporário com `<slug>/<slug>-01.<ext>`…; quem chama remove o arquivo."""
+    """Zip temporário com `<slug>-01.png`, `<slug>-02.png`… e `legenda.txt`; quem chama remove o arquivo."""
     doc = _as_dict(doc)
     ext = _norm_fmt(fmt)
     shots = render_slides(doc, asset_resolver, None, ext, fmt_ratio)
@@ -435,8 +458,95 @@ def export_zip(doc: dict, asset_resolver: Callable[[str], bytes | None], fmt: st
     try:
         with zipfile.ZipFile(fd.name, "w", zipfile.ZIP_STORED) as z:  # JPEG/PNG já são comprimidos
             for n, (_sid, data) in enumerate(shots, 1):
-                z.writestr(f"{slug}/{slug}-{n:0{width}d}.{ext}", data)
+                z.writestr(f"{slug}-{n:0{width}d}.{ext}", data)
+            z.writestr("legenda.txt", caption_text(doc).encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
     except Exception:
         Path(fd.name).unlink(missing_ok=True)
         raise
     return fd.name
+
+
+# ── PDF (gerador mínimo, sem dependência) ──────────────────────────────────
+_PX_TO_PT = 0.75  # 1 px CSS = 0,75 pt: 1080 px viram 810 pt
+
+
+def _jpeg_components(b: bytes) -> int | None:
+    """Número de componentes de cor do JPEG (1 cinza, 3 RGB/YCbCr, 4 CMYK), lido do SOF."""
+    i = 2
+    while i + 9 < len(b):
+        if b[i] != 0xFF:
+            i += 1
+            continue
+        m = b[i + 1]
+        if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+            i += 2
+            continue
+        ln = struct.unpack(">H", b[i + 2:i + 4])[0]
+        if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            return b[i + 9]
+        i += 2 + ln
+    return None
+
+
+def _pdf_text(s: str) -> bytes:
+    """String de texto PDF em UTF-16BE com BOM, em hexadecimal (aceita qualquer caractere)."""
+    return b"<FEFF" + s.encode("utf-16-be").hex().upper().encode("ascii") + b">"
+
+
+def jpegs_to_pdf(pages: list[bytes], title: str = "") -> bytes:
+    """PDF com uma página por JPEG, do tamanho da imagem (px × 0,75 pt), imagem em /DCTDecode."""
+    if not pages:
+        raise RenderError("O carrossel não tem slides para exportar.")
+    objs: list[bytes] = []  # objs[k] = corpo do objeto k+1
+
+    def add(body: bytes) -> int:
+        objs.append(body)
+        return len(objs)
+
+    catalog = add(b"")  # preenchido no fim
+    pages_id = add(b"")
+    kids = []
+    for n, jpg in enumerate(pages):
+        size = _jpeg_size(jpg)
+        comps = _jpeg_components(jpg)
+        if not size or comps not in (1, 3, 4):
+            raise RenderError("Não foi possível montar o PDF (imagem inválida).")
+        w, h = size
+        cs = {1: b"/DeviceGray", 3: b"/DeviceRGB", 4: b"/DeviceCMYK"}[comps]
+        img = add(b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s "
+                  b"/BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n" % (w, h, cs, len(jpg))
+                  + jpg + b"\nendstream")
+        pw, ph = w * _PX_TO_PT, h * _PX_TO_PT
+        dims = b"%s %s" % (_num(pw), _num(ph))
+        draw = b"q " + _num(pw) + b" 0 0 " + _num(ph) + b" 0 0 cm /Im%d Do Q" % n
+        content = add(b"<< /Length %d >>\nstream\n" % len(draw) + draw + b"\nendstream")
+        kids.append(add(b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %s] " % (pages_id, dims)
+                        + b"/Resources << /XObject << /Im%d %d 0 R >> >> /Contents %d 0 R >>" % (n, img, content)))
+    objs[pages_id - 1] = (b"<< /Type /Pages /Count %d /Kids [" % len(kids)
+                          + b" ".join(b"%d 0 R" % k for k in kids) + b"] >>")
+    objs[catalog - 1] = b"<< /Type /Catalog /Pages %d 0 R >>" % pages_id
+    info = add(b"<< /Title " + _pdf_text(title or "Carrossel") + b" /Producer (whisper-transcritor) >>")
+
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for k, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % k + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += (b"trailer\n<< /Size %d /Root %d 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+            % (len(objs) + 1, catalog, info, xref))
+    return bytes(out)
+
+
+def _num(v: float) -> bytes:
+    return (b"%d" % v) if float(v).is_integer() else (b"%.2f" % v).rstrip(b"0").rstrip(b".")
+
+
+def export_pdf(doc: dict, asset_resolver: Callable[[str], bytes | None],
+               fmt_ratio: str | None = None) -> bytes:
+    """PDF com 1 slide por página (página do tamanho do slide). Slides renderizados como JPEG."""
+    doc = _as_dict(doc)
+    shots = render_slides(doc, asset_resolver, None, "jpg", fmt_ratio)
+    return jpegs_to_pdf([data for _sid, data in shots], title=str(doc.get("title") or ""))

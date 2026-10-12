@@ -20,6 +20,7 @@ O pacote `anthropic` só é importado dentro de funções (este módulo importa 
 """
 from __future__ import annotations
 
+import json
 import re
 
 from pydantic import BaseModel, ValidationError
@@ -89,20 +90,56 @@ def _add_usage(total: dict, usage) -> None:
 class LLM:
     fallback_supported = True  # beta.messages.parse aceita fallbacks/betas (verificado)
 
-    def __init__(self, client=None):
+    def __init__(self, client=None, key: str | None = None, model: str | None = None):
+        """key/model vêm da configuração de IA (admin); sem eles, valem as variáveis de ambiente."""
         self._client = client
+        self._key = key or None
+        self._model = model or None
+
+    @property
+    def model(self) -> str:
+        return self._model or config.llm_model()
 
     def _get_client(self):
         if self._client is None:
-            key = config.anthropic_key()
+            key = self._key or config.anthropic_key()
             if not key:
                 raise NaoConfigurado(MSG_SEM_CHAVE)
             import anthropic  # lazy: o pacote importa sem o SDK
-            self._client = anthropic.Anthropic(api_key=key, timeout=120, max_retries=2)
+            # 1 nova tentativa (429/5xx/rede) — regra comum a todos os provedores
+            self._client = anthropic.Anthropic(api_key=key, timeout=120, max_retries=1)
         return self._client
 
+    def complete(self, system: str, user_blocks: list, max_tokens: int = 8000):
+        """Resposta em texto livre: (texto, {input_tokens, output_tokens})."""
+        client = self._get_client()
+        try:
+            resp = client.messages.create(model=self.model, max_tokens=max_tokens, system=system,
+                                          messages=[{"role": "user", "content": user_blocks}])
+        except Exception as e:
+            raise self._map_error(e) from None
+        usage = {"input_tokens": 0, "output_tokens": 0}
+        _add_usage(usage, getattr(resp, "usage", None))
+        stop = getattr(resp, "stop_reason", None)
+        if stop == "refusal":
+            raise LLMRefusal("A IA recusou este conteúdo.")
+        texto = "".join(getattr(b, "text", "") or "" for b in (getattr(resp, "content", None) or [])
+                        if getattr(b, "type", "") == "text")
+        if stop == "max_tokens" and not texto.strip():
+            raise LLMTruncated("A resposta da IA foi cortada por ser longa demais.")
+        return texto, usage
+
+    def test(self) -> dict:
+        """Confere chave e modelo sem gerar texto (models.retrieve não consome tokens)."""
+        client = self._get_client()
+        try:
+            client.models.retrieve(self.model)
+        except Exception as e:
+            raise self._map_error(e) from None
+        return {"ok": True, "message": "Conexão com a Anthropic funcionando.", "model": self.model}
+
     def _call(self, client, system, blocks, model_cls, effort, max_tokens):
-        kw = dict(model=config.llm_model(), max_tokens=max_tokens, system=system,
+        kw = dict(model=self.model, max_tokens=max_tokens, system=system,
                   messages=[{"role": "user", "content": blocks}],
                   output_format=model_cls, output_config={"effort": effort})
         if self.fallback_supported and config.fallback_enabled() and hasattr(client, "beta"):
@@ -248,6 +285,42 @@ class FakeLLM:
             return LegendaOut(caption=f"{base}. Salve e compartilhe. O que você achou? Comente!",
                               hashtags=["carrossel", "conteudo", "instagram"]), usage
         raise TypeError(f"FakeLLM não conhece {getattr(model_cls, '__name__', model_cls)}")
+
+    def complete(self, system, user_blocks, max_tokens=8000):
+        """Texto livre determinístico: JSON de legenda ou de roteiro, conforme o prompt."""
+        texto = _text_of(user_blocks)
+        usage = {"input_tokens": (len(system) + len(texto)) // 4, "output_tokens": 300}
+        if re.search(r"hashtags", texto, re.I) and re.search(r"legenda", texto, re.I):
+            return json.dumps(self._legenda_json(texto), ensure_ascii=False), usage
+        return json.dumps(self._roteiro_json(texto), ensure_ascii=False), usage
+
+    def test(self):
+        return {"ok": True, "message": "IA simulada (CARROSSEL_LLM=fake).", "model": "fake"}
+
+    @staticmethod
+    def _legenda_json(texto: str) -> dict:
+        m = re.search(r"Slides:\s*\n(.*)", texto, re.S)
+        linhas = [l.strip() for l in (m.group(1) if m else texto).splitlines() if l.strip()]
+        base = _short(re.sub(r"^\d+\.\s*", "", linhas[0]) if linhas else "Carrossel", 8)
+        return {"legenda": f"{base}. Salve e compartilhe. O que você achou? Comente!",
+                "hashtags": ["#carrossel", "conteudo", "instagram"]}
+
+    @staticmethod
+    def _roteiro_json(texto: str) -> list:
+        n = re.search(r"(\d+)\s+slides", texto)
+        qtd = max(3, min(20, int(n.group(1)))) if n else 7
+        m = re.search(r"Conte[uú]do:\s*\n(.*?)(?:\n\s*Anota[cç][oõ]es do autor:|\Z)", texto, re.S)
+        frases = _sentences(m.group(1) if m else texto) or ["Conteúdo de exemplo."]
+        kinds = ["capa"] + [_KINDS_7[1 + (i % 5)] for i in range(qtd - 2)] + ["cta"]
+        out = []
+        for i, kind in enumerate(kinds):
+            f = frases[i % len(frases)]
+            titulo, corpo = _short(f, 6), _short(frases[(i + 1) % len(frases)], 20)
+            if kind == "cta":
+                titulo, corpo = "Salve e compartilhe", "Envie para quem precisa ver isto."
+            out.append({"tipo": kind, "titulo": titulo, "destaque": _highlight(titulo),
+                        "texto": corpo, "imagem": f"Foto real ilustrando: {titulo}"})
+        return out
 
     @staticmethod
     def _roteiro(conteudo: str, idioma: str) -> Roteiro:
