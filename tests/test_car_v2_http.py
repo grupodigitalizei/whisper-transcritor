@@ -52,6 +52,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(wa, "_car_render_module", lambda: None)
     monkeypatch.setattr(wa, "_car_render_cache", (0.0, None))
     yield
+    from conftest import _esperar_jobs
+    _esperar_jobs()                 # job ainda rodando gravaria na pasta real depois do reset
     wa.carousel_store.set_base_dir(wa.CAROUSELS_DIR)
     aiconfig.set_base_dir(None)
     secretbox.set_base_dir(None)

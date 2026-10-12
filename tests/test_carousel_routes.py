@@ -95,6 +95,8 @@ def _env(tmp_path, monkeypatch):
     antigo = dict(carousel.deps())
     carousel.deps().clear()
     yield
+    from conftest import _esperar_jobs
+    _esperar_jobs()                 # job ainda rodando gravaria na pasta real depois do reset
     carousel.deps().clear()
     carousel.deps().update(antigo)
     app.carousel_store.set_base_dir(app.CAROUSELS_DIR)
