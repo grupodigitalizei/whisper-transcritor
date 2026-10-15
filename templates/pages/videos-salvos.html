@@ -1,0 +1,17 @@
+{% extends "layout.html" %}
+{% block head %}
+  <link rel="stylesheet" href="{{ asset('car-tokens.css') }}" />
+  <link rel="stylesheet" href="{{ asset('videos-salvos.css') }}" />
+{% endblock %}
+{% block content %}
+    <!-- Vídeos salvos: biblioteca de reels (IG/TikTok/FB) transcritos, lidos pela IA e
+         organizados. Seções por ?v= (library · favorites · collections · categories · settings). -->
+    <div class="card cv vs" id="card-saved" role="region" aria-label="Vídeos salvos">
+      <div id="vs-root"></div>
+    </div><!-- /#card-saved -->
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('videos-salvos.js') }}" defer></script>
+<script src="{{ asset('js/pages/videos-salvos.js') }}" defer></script>
+{% endblock %}

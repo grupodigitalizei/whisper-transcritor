@@ -1,0 +1,1260 @@
+/*
+ * videos-salvos.js — tela "Vídeos salvos" (protótipo videos-salvos.html).
+ *
+ * Biblioteca (grade/lista, filtros, busca no servidor com trecho, agrupar por categoria),
+ * Favoritos, Coleções, Categorias, Configurações (admin), painel do vídeo e o modal
+ * "Adicionar vídeo" com as etapas reais do processamento (polling do job).
+ *
+ * Dados: /api/videos-salvos (banco SQLite no servidor). Funções puras no topo, exportadas
+ * por module.exports para os testes em Node.
+ * SEGURANÇA: texto de usuário/IA só por textContent. Nenhum innerHTML aqui.
+ */
+(function () {
+  'use strict';
+
+  var API = '/api/videos-salvos';
+  var PLAT = { ig: 'Instagram', tt: 'TikTok', fb: 'Facebook' };
+  var STATUS = { pending: 'Pendente', watched: 'Assistido', applied: 'Aplicado' };
+  var STATUS_ORDER = { pending: 0, watched: 1, applied: 2 };
+  var HUES = [40, 150, 265, 320, 85, 15, 200];
+  var MON = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+  var VIEWS = [['library', 'Biblioteca'], ['favorites', 'Favoritos'], ['collections', 'Coleções'],
+               ['categories', 'Categorias'], ['settings', 'Configurações']];
+  var SORTS = [['saved:desc', 'Mais recentes'], ['saved:asc', 'Mais antigos'], ['title:asc', 'Título A–Z'],
+               ['title:desc', 'Título Z–A'], ['category:asc', 'Categoria'], ['status:asc', 'Status'],
+               ['platform:asc', 'Plataforma']];
+  var COLS = [['title', 'Vídeo', 'asc'], ['category', 'Categoria', 'asc'], ['platform', 'Plataforma', 'asc'],
+              ['tools', 'Ferramentas', 'asc'], ['status', 'Status', 'asc'], ['saved', 'Salvo', 'desc'],
+              ['fav', '★', 'desc']];
+  var POLL_MS = 3000;
+  var JOB_POLL_MS = 900;
+  var PREF_KEY = 'vs-prefs';
+
+  // ─────────────────────────────────────────────────────────────
+  //  Funções puras
+  // ─────────────────────────────────────────────────────────────
+
+  function fmtT(s) {
+    s = Math.max(0, Math.round(Number(s) || 0));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  /** 'Hoje', 'Ontem', 'há 3 dias', 'Out 2'. ts em segundos; now em ms (injetável). */
+  function fmtDate(ts, now) {
+    var n = new Date(now == null ? Date.now() : now);
+    var d = new Date((Number(ts) || 0) * 1000);
+    var dia = function (x) { return Date.UTC(x.getFullYear(), x.getMonth(), x.getDate()); };
+    var dias = Math.round((dia(n) - dia(d)) / 86400000);
+    if (dias <= 0) return 'Hoje';
+    if (dias === 1) return 'Ontem';
+    if (dias < 7) return 'há ' + dias + ' dias';
+    return MON[d.getMonth()] + ' ' + d.getDate();
+  }
+
+  function daysAgo(ts, now) {
+    var n = now == null ? Date.now() : now;
+    return Math.floor((n - (Number(ts) || 0) * 1000) / 86400000);
+  }
+
+  function detectPlatform(url) {
+    var u = String(url || '').toLowerCase();
+    if (/instagram\.com|instagr\.am/.test(u)) return 'ig';
+    if (/tiktok\.com/.test(u)) return 'tt';
+    if (/facebook\.com|fb\.watch|fb\.com/.test(u)) return 'fb';
+    return null;
+  }
+
+  function hueColor(h) {
+    return h == null ? 'var(--cv-faint)' : 'oklch(0.64 0.17 ' + h + ')';
+  }
+
+  function emptyFilters() {
+    return { platforms: [], category: null, tags: [], tools: [], author: '', date: 'any', status: [],
+             favorites: false, collection: null };
+  }
+
+  /** Aplica os filtros. hits: null (sem busca) ou {id: trecho|null} vindo do servidor. */
+  function filterVideos(videos, f, hits, collections, now) {
+    var col = f.collection != null ? (collections || []).find(function (c) { return c.id === f.collection; }) : null;
+    return (videos || []).filter(function (v) {
+      if (f.platforms.length && f.platforms.indexOf(v.platform) < 0) return false;
+      if (f.category != null && f.category !== 'none' && v.category_id !== f.category) return false;
+      if (f.category === 'none' && v.category_id != null) return false;
+      if (f.status.length && f.status.indexOf(v.status) < 0) return false;
+      if (f.tags.length && !f.tags.every(function (t) { return (v.tags || []).indexOf(t) >= 0; })) return false;
+      if (f.tools.length && !f.tools.every(function (t) { return (v.tools || []).indexOf(t) >= 0; })) return false;
+      if (f.author && v.author !== f.author) return false;
+      if (f.date !== 'any' && daysAgo(v.saved_at, now) > Number(f.date)) return false;
+      if (f.favorites && !v.favorite) return false;
+      if (col && col.video_ids.indexOf(v.id) < 0) return false;
+      if (hits && !Object.prototype.hasOwnProperty.call(hits, String(v.id))) return false;
+      return true;
+    });
+  }
+
+  function catById(categories, id) {
+    return (categories || []).find(function (c) { return c.id === id; }) || null;
+  }
+
+  /** Ordena sem mutar. sort = 'chave:asc|desc'. Desempate: id mais novo primeiro. */
+  function sortVideos(list, sort, categories) {
+    var p = String(sort || 'saved:desc').split(':');
+    var key = p[0], m = p[1] === 'desc' ? -1 : 1;
+    var coll = new Intl.Collator('pt-BR', { sensitivity: 'base', numeric: true });
+    var val = function (v) {
+      if (key === 'title') return v.title || '';
+      if (key === 'category') { var c = catById(categories, v.category_id); return c ? c.name : '~'; }
+      if (key === 'platform') return PLAT[v.platform] || '';
+      if (key === 'tools') return (v.tools || []).join(', ') || '~';
+      if (key === 'status') return STATUS_ORDER[v.status] || 0;
+      if (key === 'fav') return v.favorite ? 1 : 0;
+      return Number(v.saved_at) || 0;
+    };
+    return (list || []).slice().sort(function (a, b) {
+      var x = val(a), y = val(b);
+      var r = (typeof x === 'string') ? coll.compare(x, y) : (x < y ? -1 : x > y ? 1 : 0);
+      return (r * m) || (b.id - a.id);
+    });
+  }
+
+  /** Grupos por categoria (na ordem das categorias; "Sem categoria" por último). */
+  function groupByCategory(list, categories) {
+    var defs = (categories || []).map(function (c) { return { key: c.id, name: c.name, hue: c.hue }; });
+    defs.push({ key: null, name: 'Sem categoria', hue: null });
+    return defs.map(function (g) {
+      return { key: g.key, name: g.name, hue: g.hue,
+               items: list.filter(function (v) { return (v.category_id == null ? null : v.category_id) === g.key; }) };
+    }).filter(function (g) { return g.items.length; });
+  }
+
+  function countLabel(shown, total) {
+    return shown + ' de ' + total + (total === 1 ? ' vídeo' : ' vídeos');
+  }
+
+  function plural(n, um, varios) { return n + ' ' + (n === 1 ? um : varios); }
+
+  function uniqSorted(arrs) {
+    var s = {};
+    arrs.forEach(function (a) { (a || []).forEach(function (x) { s[x] = 1; }); });
+    return Object.keys(s).sort(function (a, b) { return a.localeCompare(b, 'pt-BR'); });
+  }
+
+  /** Árvore de arquivos para Configurações: [{text, kind}] com pastas antes dos arquivos delas. */
+  function fileTree(root, files) {
+    var out = [{ text: String(root || '').replace(/\/$/, '') + '/', kind: 'root' }];
+    var last = null;
+    (files || []).slice().sort().forEach(function (rel) {
+      var parts = rel.split('/');
+      var dir = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+      if (dir && dir !== last) { out.push({ text: '  ' + dir + '/', kind: 'dir' }); last = dir; }
+      out.push({ text: (dir ? '    ' : '  ') + parts[parts.length - 1], kind: 'file' });
+    });
+    return out;
+  }
+
+  /** Estado das etapas do job para o modal: [{label, state}] (pending|active|done|error|cancelled). */
+  function jobSteps(job) {
+    return ((job && job.steps) || []).map(function (s) { return { key: s.key, label: s.label, state: s.state }; });
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  //  DOM
+  // ─────────────────────────────────────────────────────────────
+
+  function h(tag, props) {
+    var el = document.createElement(tag);
+    var p = props || {};
+    Object.keys(p).forEach(function (k) {
+      var v = p[k];
+      if (v == null || v === false) return;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k === 'style') Object.keys(v).forEach(function (s) { el.style.setProperty(s, v[s]); });
+      else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+      else if (k === 'value') el.value = v;
+      else if (k === 'checked' || k === 'disabled' || k === 'hidden') el[k] = !!v;
+      else el.setAttribute(k, v === true ? '' : String(v));
+    });
+    for (var i = 2; i < arguments.length; i++) add(el, arguments[i]);
+    return el;
+  }
+
+  function add(el, c) {
+    if (c == null || c === false) return;
+    if (Array.isArray(c)) { c.forEach(function (x) { add(el, x); }); return; }
+    el.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+  }
+
+  function clear(el) { while (el && el.firstChild) el.removeChild(el.firstChild); }
+
+  async function api(method, path, body) {
+    var opt = { method: method, headers: {} };
+    if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+    var r = await fetch(API + path, opt);
+    var data = null;
+    try { data = await r.json(); } catch (e) { data = null; }
+    if (!r.ok) {
+      var err = new Error((data && data.detail && typeof data.detail === 'string') ? data.detail
+        : 'Erro ' + r.status + '. Tente de novo.');
+      err.status = r.status; err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function toast(msg, type) {
+    if (typeof window.showToast === 'function') window.showToast(msg, type || '');
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  //  Estado
+  // ─────────────────────────────────────────────────────────────
+  var S = {
+    loaded: false, loadError: null, videos: [], categories: [], collections: [], settings: null, ai: {},
+    role: 'public', view: 'library', f: emptyFilters(), query: '', hits: null, searching: false,
+    sort: 'saved:desc', viewMode: 'grid', groupBy: false, collapsed: {}, drop: null, dropQ: '',
+    openId: null, detail: null, tab: 'transcript', newCatHue: 200,
+    add: null, undo: null, settingsInfo: null
+  };
+  var root = null, refs = {}, pollT = null, searchT = null, jobT = null, undoT = null;
+
+  function loadPrefs() {
+    try {
+      var p = JSON.parse(localStorage.getItem(PREF_KEY) || 'null');
+      if (p) {
+        if (p.viewMode === 'grid' || p.viewMode === 'list') S.viewMode = p.viewMode;
+        if (SORTS.some(function (s) { return s[0] === p.sort; })) S.sort = p.sort;
+        S.groupBy = !!p.groupBy;
+      }
+    } catch (e) { /* sem storage */ }
+  }
+  function savePrefs() {
+    try { localStorage.setItem(PREF_KEY, JSON.stringify({ viewMode: S.viewMode, sort: S.sort, groupBy: S.groupBy })); } catch (e) { /* sem storage */ }
+  }
+
+  function isAdmin() { return S.role === 'admin'; }
+  function cat(id) { return catById(S.categories, id); }
+  function videoById(id) { return S.videos.find(function (v) { return v.id === id; }) || null; }
+
+  async function load() {
+    try {
+      var d = await api('GET', '');
+      S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
+      S.settings = d.settings; S.ai = d.ai || {}; S.role = d.role || 'public'; S.loaded = true; S.loadError = null;
+    } catch (e) {
+      S.loadError = e.message;
+    }
+    render();
+    schedulePoll();
+  }
+
+  /** Enquanto algum vídeo processa, recarrega a lista (o card muda sozinho para pronto/erro). */
+  function schedulePoll() {
+    clearTimeout(pollT);
+    if (!S.videos.some(function (v) { return v.state === 'processing'; })) return;
+    pollT = setTimeout(async function () {
+      try {
+        var d = await api('GET', '');
+        var antes = {};
+        S.videos.forEach(function (v) { antes[v.id] = v.state; });
+        S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
+        if (S.query.trim()) runSearch();
+        render();
+        if (S.openId != null && antes[S.openId] === 'processing' && (videoById(S.openId) || {}).state !== 'processing') openDetail(S.openId, true);
+      } catch (e) { /* tenta de novo no próximo ciclo */ }
+      schedulePoll();
+    }, POLL_MS);
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  //  Montagem
+  // ─────────────────────────────────────────────────────────────
+  function mount(el) {
+    root = el;
+    loadPrefs();
+    var v = new URLSearchParams(location.search).get('v');
+    if (VIEWS.some(function (x) { return x[0] === v; })) S.view = v;
+    clear(root);
+    refs.title = h('h1', { class: 'vs-h1', text: 'Biblioteca' });
+    var head = h('div', { class: 'vs-head' },
+      h('div', { class: 'vs-head-txt' }, h('div', { class: 'vs-crumb', text: 'Meu acervo · Vídeos salvos' }), refs.title),
+      h('button', { type: 'button', class: 'vs-btn vs-btn-primary vs-btn-lg', onclick: openAdd }, '+ Adicionar vídeo'));
+    refs.tabs = h('div', { class: 'vs-tabs', role: 'tablist', 'aria-label': 'Seções de Vídeos salvos' });
+    refs.banner = h('div');
+    // topo da biblioteca fica montado: a busca não perde o foco a cada render
+    refs.pageTitle = h('h2', { class: 'vs-h2', hidden: true });
+    refs.count = h('div', { class: 'vs-count', 'aria-live': 'polite' });
+    refs.search = h('input', { class: 'vs-search', type: 'search', placeholder: 'Busque em títulos, transcrições, texto na tela, ferramentas…',
+      'aria-label': 'Buscar vídeos', oninput: onQuery });
+    refs.libTop = h('div', { class: 'vs-libtop', role: 'search' },
+      h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, refs.pageTitle, refs.count), refs.search);
+    refs.body = h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '24px' } });
+    root.appendChild(h('div', { class: 'vs-main' }, head, refs.tabs, refs.banner, refs.libTop, refs.body));
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('popstate', function () {
+      var vv = new URLSearchParams(location.search).get('v') || 'library';
+      S.view = VIEWS.some(function (x) { return x[0] === vv; }) ? vv : 'library';
+      render();
+    });
+    render();
+    load();
+  }
+
+  function onKey(e) {
+    if (e.key !== 'Escape') return;
+    if (S.drop) { S.drop = null; render(); return; }
+    if (S.add && !addBusy()) { closeAdd(); return; }
+    if (S.openId != null) closeDetail();
+  }
+
+  function setView(v, keepFilters) {
+    S.view = v;
+    if (!keepFilters) {
+      S.f = emptyFilters();
+      if (v === 'favorites') S.f.favorites = true;
+    }
+    var u = new URL(location.href);
+    if (v === 'library') u.searchParams.delete('v'); else u.searchParams.set('v', v);
+    history.pushState(null, '', u.pathname + u.search);
+    render();
+  }
+
+  function render() {
+    if (!root) return;
+    renderTabs();
+    renderBanner();
+    var lib = S.view === 'library' || S.view === 'favorites';
+    refs.libTop.hidden = !lib || !S.loaded;
+    clear(refs.body);
+    if (!S.loaded) {
+      refs.title.textContent = 'Vídeos salvos';
+      add(refs.body, S.loadError
+        ? h('div', { class: 'vs-alert vs-alert-err', role: 'alert' }, S.loadError,
+            h('button', { type: 'button', class: 'vs-btn', onclick: load }, 'Tentar de novo'))
+        : h('div', { class: 'vs-count', text: 'Carregando…' }));
+      return;
+    }
+    var label = (VIEWS.find(function (x) { return x[0] === S.view; }) || VIEWS[0])[1];
+    refs.title.textContent = label;
+    if (lib) renderLibrary();
+    else if (S.view === 'collections') renderCollections();
+    else if (S.view === 'categories') renderCategories();
+    else if (S.view === 'settings') renderSettings();
+  }
+
+  function renderTabs() {
+    clear(refs.tabs);
+    var counts = { library: S.videos.length, favorites: S.videos.filter(function (v) { return v.favorite; }).length,
+                   collections: S.collections.length, categories: S.categories.length, settings: '' };
+    VIEWS.forEach(function (x) {
+      if (x[0] === 'settings' && !isAdmin()) return;
+      var on = S.view === x[0] || (x[0] === 'collections' && S.view === 'library' && S.f.collection != null);
+      add(refs.tabs, h('button', { type: 'button', class: 'vs-tab', role: 'tab', 'aria-selected': on ? 'true' : 'false',
+        onclick: function () { setView(x[0]); } }, x[1],
+        S.loaded && counts[x[0]] !== '' ? h('span', { class: 'vs-tab-count', text: String(counts[x[0]]) }) : null));
+    });
+  }
+
+  function renderBanner() {
+    clear(refs.banner);
+    if (!S.loaded) return;
+    var t = S.ai.text || {}, tr = S.ai.transcribe || {};
+    var falta = [];
+    if (tr.ok === false) falta.push('transcrição');
+    if (t.ok === false) falta.push('análise (Claude)');
+    if (!falta.length) return;
+    add(refs.banner, h('div', { class: 'vs-banner', role: 'status' },
+      'A IA de ' + falta.join(' e ') + ' não está configurada. ' +
+      (t.ok === false ? 'Os vídeos são salvos com transcrição e frames, mas sem resumo e categoria. ' : ''),
+      isAdmin() ? h('a', { href: '/admin/ia', text: 'Abrir Configurações de IA →' })
+                : h('span', { text: 'Peça ao administrador para configurar.' })));
+  }
+
+  // ── Biblioteca ───────────────────────────────────────────────
+  function onQuery(e) {
+    S.query = e.target.value;
+    clearTimeout(searchT);
+    if (!S.query.trim()) { S.hits = null; render(); return; }
+    searchT = setTimeout(runSearch, 250);
+  }
+
+  async function runSearch() {
+    var q = S.query.trim();
+    if (!q) { S.hits = null; render(); return; }
+    try {
+      var d = await api('GET', '/search?q=' + encodeURIComponent(q));
+      if (S.query.trim() !== q) return;
+      S.hits = d.hits || {};
+    } catch (e) { S.hits = {}; }
+    render();
+  }
+
+  function setF(patch) {
+    Object.keys(patch).forEach(function (k) { S.f[k] = patch[k]; });
+    if (S.view !== 'library' && S.view !== 'favorites') S.view = 'library';
+    render();
+  }
+
+  function tog(key, val) {
+    var a = S.f[key];
+    S.f[key] = a.indexOf(val) >= 0 ? a.filter(function (x) { return x !== val; }) : a.concat([val]);
+    render();
+  }
+
+  function resetAll() {
+    S.query = ''; S.hits = null; refs.search.value = '';
+    var fav = S.view === 'favorites';
+    S.f = emptyFilters(); S.f.favorites = fav;
+    render();
+  }
+
+  function renderLibrary() {
+    var f = S.f, vids = S.videos;
+    var list = sortVideos(filterVideos(vids, f, S.hits, S.collections), S.sort, S.categories);
+    var col = f.collection != null ? S.collections.find(function (c) { return c.id === f.collection; }) : null;
+    var activeCat = f.category != null && f.category !== 'none' ? cat(f.category) : null;
+    var pageTitle = col ? col.name : (f.favorites && S.view !== 'favorites') ? 'Favoritos'
+      : activeCat ? activeCat.name : f.category === 'none' ? 'Sem categoria' : '';
+    refs.pageTitle.hidden = !pageTitle;
+    refs.pageTitle.textContent = pageTitle;
+    refs.count.textContent = S.view === 'favorites'
+      ? countLabel(list.length, vids.filter(function (v) { return v.favorite; }).length)
+      : countLabel(list.length, vids.length);
+    if (refs.search.value !== S.query) refs.search.value = S.query;
+
+    add(refs.body, filterBar(list));
+    if (S.drop) add(refs.body, h('div', { class: 'vs-scrim-click', onclick: function () { S.drop = null; render(); } }));
+
+    if (!list.length) {
+      var q = S.query.trim(), nActive = activeChips().length;
+      var t, p, a;
+      if (!vids.length) { t = 'Nenhum vídeo ainda'; p = 'Cole um link do Instagram, TikTok ou Facebook e a IA transcreve, captura os frames e organiza para você.'; a = ['Adicionar o primeiro vídeo', openAdd]; }
+      else if (q && !nActive) { t = 'Nenhum vídeo menciona “' + q + '”'; p = 'A busca olha títulos, resumos, transcrições e texto na tela. Tente uma palavra menor ou diferente.'; a = ['Limpar busca', resetAll]; }
+      else if (S.view === 'favorites' && !nActive && !q) { t = 'Nenhum favorito ainda'; p = 'Toque na estrela de um vídeo para guardar aqui.'; a = ['Ver biblioteca', function () { setView('library'); }]; }
+      else { t = 'Nenhum vídeo com esses filtros'; p = 'Remova um filtro ou limpe todos para ver mais vídeos.'; a = ['Limpar filtros', resetAll]; }
+      add(refs.body, h('div', { class: 'vs-empty' }, h('div', { class: 'vs-empty-t', text: t }), h('div', { class: 'vs-empty-p', text: p }),
+        h('button', { type: 'button', class: 'vs-btn', onclick: a[1] }, a[0])));
+      return;
+    }
+
+    var groups;
+    if (S.groupBy) {
+      groups = groupByCategory(list, S.categories).map(function (g) {
+        var k = g.key == null ? '_none' : String(g.key);
+        return { key: k, name: g.name, color: hueColor(g.hue), items: g.items, collapsible: true, open: !S.collapsed[k] };
+      });
+    } else {
+      groups = [{ key: 'all', name: pageTitle || (S.view === 'favorites' ? 'Favoritos' : 'Todos os vídeos'), color: 'var(--cv-blue)',
+                  items: list, collapsible: false, open: true, hint: sortName() }];
+    }
+    groups.forEach(function (g) { add(refs.body, groupSection(g)); });
+  }
+
+  function sortName() {
+    var p = S.sort.split(':');
+    var c = COLS.find(function (x) { return x[0] === p[0]; });
+    var nome = c ? c[1].replace('★', 'favoritos') : 'Salvo';
+    if (p[0] === 'saved') return 'Ordenado por ' + nome + (p[1] === 'desc' ? ', mais recentes primeiro' : ', mais antigos primeiro');
+    return 'Ordenado por ' + nome + (p[1] === 'asc' ? ' ↑' : ' ↓');
+  }
+
+  function activeChips() {
+    var f = S.f, out = [];
+    f.platforms.forEach(function (p) { out.push([PLAT[p], function () { tog('platforms', p); }]); });
+    f.status.forEach(function (k) { out.push([STATUS[k], function () { tog('status', k); }]); });
+    if (f.category != null) { var c = f.category === 'none' ? { name: 'Sem categoria' } : cat(f.category); if (c) out.push([c.name, function () { setF({ category: null }); }]); }
+    if (f.date !== 'any') out.push(['Últimos ' + f.date + ' dias', function () { setF({ date: 'any' }); }]);
+    if (f.author) out.push([f.author, function () { setF({ author: '' }); }]);
+    f.tools.forEach(function (t) { out.push([t, function () { tog('tools', t); }]); });
+    f.tags.forEach(function (t) { out.push(['#' + t, function () { tog('tags', t); }]); });
+    if (f.collection != null) { var col = S.collections.find(function (x) { return x.id === f.collection; }); if (col) out.push(['Coleção: ' + col.name, function () { setF({ collection: null }); }]); }
+    if (f.favorites && S.view !== 'favorites') out.push(['Favoritos', function () { setF({ favorites: false }); }]);
+    return out;
+  }
+
+  function filterBar() {
+    var f = S.f, vids = S.videos;
+    var cnt = function (fn) { return vids.filter(fn).length; };
+    var catCount = function (id) { return cnt(function (v) { return v.category_id === id; }); };
+    var groups = [
+      dropdown('plat', 'Plataforma', Object.keys(PLAT).map(function (p) { return { v: p, label: PLAT[p], n: cnt(function (v) { return v.platform === p; }) }; }),
+        function (v) { return f.platforms.indexOf(v) >= 0; }, function (v) { tog('platforms', v); }, f.platforms.length, function () { setF({ platforms: [] }); }),
+      dropdown('cat', 'Categoria', S.categories.map(function (c) { return { v: c.id, label: c.name, n: catCount(c.id), dot: hueColor(c.hue) }; })
+          .concat([{ v: 'none', label: 'Sem categoria', n: cnt(function (v) { return v.category_id == null; }), dot: hueColor(null) }]),
+        function (v) { return f.category === v; }, function (v) { setF({ category: f.category === v ? null : v }); }, f.category != null ? 1 : 0,
+        function () { setF({ category: null }); }, false, true),
+      dropdown('status', 'Status', Object.keys(STATUS).map(function (k) { return { v: k, label: STATUS[k], n: cnt(function (v) { return v.status === k; }) }; }),
+        function (v) { return f.status.indexOf(v) >= 0; }, function (v) { tog('status', v); }, f.status.length, function () { setF({ status: [] }); }),
+      dropdown('date', 'Salvo', [['7', 'Últimos 7 dias'], ['30', 'Últimos 30 dias'], ['90', 'Últimos 90 dias']].map(function (x) {
+          return { v: x[0], label: x[1], n: cnt(function (v) { return daysAgo(v.saved_at) <= Number(x[0]); }) }; }),
+        function (v) { return f.date === v; }, function (v) { setF({ date: f.date === v ? 'any' : v }); }, f.date !== 'any' ? 1 : 0,
+        function () { setF({ date: 'any' }); }, false, true),
+      dropdown('author', 'Autor', uniqSorted(vids.map(function (v) { return v.author ? [v.author] : []; })).map(function (a) {
+          return { v: a, label: a, n: cnt(function (v) { return v.author === a; }) }; }),
+        function (v) { return f.author === v; }, function (v) { setF({ author: f.author === v ? '' : v }); }, f.author ? 1 : 0,
+        function () { setF({ author: '' }); }, true, true),
+      dropdown('tools', 'Ferramentas', uniqSorted(vids.map(function (v) { return v.tools; })).map(function (x) {
+          return { v: x, label: x, n: cnt(function (v) { return (v.tools || []).indexOf(x) >= 0; }) }; }),
+        function (v) { return f.tools.indexOf(v) >= 0; }, function (v) { tog('tools', v); }, f.tools.length, function () { setF({ tools: [] }); }, true),
+      dropdown('tags', 'Tags da IA', uniqSorted(vids.map(function (v) { return v.tags; })).map(function (x) {
+          return { v: x, label: '#' + x, n: cnt(function (v) { return (v.tags || []).indexOf(x) >= 0; }) }; }),
+        function (v) { return f.tags.indexOf(v) >= 0; }, function (v) { tog('tags', v); }, f.tags.length, function () { setF({ tags: [] }); }, true)
+    ];
+    var chips = activeChips().map(function (c) {
+      return h('button', { type: 'button', class: 'vs-chip-on', 'aria-label': 'Remover filtro ' + c[0], onclick: c[1] }, c[0], h('span', { text: '×', 'aria-hidden': 'true' }));
+    });
+    var sel = h('select', { class: 'vs-select', 'aria-label': 'Ordenar', onchange: function (e) { S.sort = e.target.value; savePrefs(); render(); } },
+      SORTS.map(function (s) { return h('option', { value: s[0], text: s[1] }); }));
+    sel.value = S.sort;
+    return h('div', { class: 'vs-filters' }, groups, chips,
+      (chips.length || S.query.trim()) ? h('button', { type: 'button', class: 'vs-clear', onclick: resetAll }, 'Limpar tudo') : null,
+      h('button', { type: 'button', class: 'vs-toggle', 'aria-pressed': S.groupBy ? 'true' : 'false',
+        onclick: function () { S.groupBy = !S.groupBy; savePrefs(); render(); } }, 'Por categoria'),
+      S.groupBy ? [h('button', { type: 'button', class: 'vs-link', onclick: function () { S.collapsed = {}; render(); } }, 'Expandir tudo'),
+                   h('button', { type: 'button', class: 'vs-link', onclick: function () {
+                     S.collapsed = {}; S.categories.forEach(function (c) { S.collapsed[String(c.id)] = true; }); S.collapsed._none = true; render(); } }, 'Recolher tudo')] : null,
+      h('div', { class: 'vs-spacer' }), sel,
+      h('div', { class: 'vs-seg', role: 'group', 'aria-label': 'Modo de exibição' },
+        h('button', { type: 'button', 'aria-pressed': S.viewMode === 'grid' ? 'true' : 'false', onclick: function () { S.viewMode = 'grid'; savePrefs(); render(); } }, 'Grade'),
+        h('button', { type: 'button', 'aria-pressed': S.viewMode === 'list' ? 'true' : 'false', onclick: function () { S.viewMode = 'list'; savePrefs(); render(); } }, 'Lista')));
+  }
+
+  function dropdown(key, title, opts, isOn, onPick, count, onClear, search, single) {
+    var open = S.drop === key;
+    var btn = h('button', { type: 'button', class: 'vs-drop-btn' + (count ? ' is-on' : ''), 'aria-haspopup': 'true', 'aria-expanded': open ? 'true' : 'false',
+      onclick: function () { S.drop = open ? null : key; S.dropQ = ''; render(); } },
+      title, count ? h('span', { class: 'vs-badge', text: String(count) }) : null, h('span', { class: 'vs-chev', 'aria-hidden': 'true' }));
+    var wrap = h('div', { class: 'vs-drop' }, btn);
+    if (!open) return wrap;
+    var qq = S.dropQ.toLowerCase();
+    var items = opts.filter(function (o) { return !search || !qq || o.label.toLowerCase().indexOf(qq) >= 0; });
+    var pop = h('div', { class: 'vs-pop', role: 'group', 'aria-label': title });
+    if (search) {
+      var inp = h('input', { type: 'search', placeholder: 'Buscar…', value: S.dropQ, 'aria-label': 'Buscar em ' + title,
+        oninput: function (e) { S.dropQ = e.target.value; render(); var n = root.querySelector('.vs-pop input'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } } });
+      add(pop, inp);
+      setTimeout(function () { if (document.activeElement === document.body || !document.activeElement) inp.focus(); }, 0);
+    }
+    items.forEach(function (o) {
+      var on = isOn(o.v);
+      add(pop, h('button', { type: 'button', class: 'vs-opt', role: single ? 'menuitemradio' : 'menuitemcheckbox', 'aria-checked': on ? 'true' : 'false',
+        onclick: function () { onPick(o.v); if (single) { S.drop = null; render(); } } },
+        h('span', { class: 'vs-cb' + (single ? ' is-radio' : '') + (on ? ' is-on' : ''), text: on ? '✓' : '', 'aria-hidden': 'true' }),
+        o.dot ? h('span', { class: 'vs-cat-dot', style: { background: o.dot, width: '8px', height: '8px' } }) : null,
+        h('span', { class: 'vs-opt-label', text: o.label }), h('span', { class: 'vs-opt-n', text: String(o.n) })));
+    });
+    if (!items.length) add(pop, h('div', { class: 'vs-pop-empty', text: 'Nada encontrado' }));
+    if (count) {
+      add(pop, h('div', { class: 'vs-pop-sep' }));
+      add(pop, h('button', { type: 'button', class: 'vs-opt', style: { color: 'var(--cv-blue)', 'font-weight': '600', 'font-size': '12px' },
+        onclick: function () { onClear(); S.drop = null; render(); } }, 'Limpar ' + title));
+    }
+    add(wrap, pop);
+    requestAnimationFrame(function () {
+      var r = pop.getBoundingClientRect();
+      if (r.right > window.innerWidth - 8) pop.style.left = Math.min(0, window.innerWidth - 8 - r.right) + 'px';
+    });
+    return wrap;
+  }
+
+  function groupSection(g) {
+    var head = h('button', { type: 'button', class: 'vs-group-head' + (g.collapsible ? ' is-collapsible' : ''),
+      'aria-expanded': g.collapsible ? (g.open ? 'true' : 'false') : null,
+      style: g.collapsible ? { background: 'color-mix(in oklch, ' + g.color + ' 10%, var(--cv-surface))',
+                               'border-bottom-color': g.open ? 'color-mix(in oklch, ' + g.color + ' 28%, var(--cv-surface))' : 'transparent' } : null,
+      onclick: g.collapsible ? function () { S.collapsed[g.key] = !S.collapsed[g.key]; render(); } : null },
+      g.collapsible ? h('span', { class: 'vs-group-chev', text: g.open ? '▾' : '▸', 'aria-hidden': 'true' }) : null,
+      h('span', { class: 'vs-group-dot', style: { background: g.color } }),
+      h('span', { class: 'vs-group-name', text: g.name }),
+      h('span', { class: 'vs-pill-count', text: plural(g.items.length, 'vídeo', 'vídeos') }),
+      h('span', { class: 'vs-group-hint', text: g.collapsible ? (g.open ? 'Recolher' : 'Expandir') : (g.hint || '') }));
+    var sec = h('section', { class: 'vs-group', 'aria-label': g.name }, head);
+    if (!g.open) return sec;
+    add(sec, S.viewMode === 'list' ? listTable(g.items) : h('div', { class: 'vs-grid', role: 'list' }, g.items.map(gridCard)));
+    return sec;
+  }
+
+  function coverImg(v) {
+    return v.has_cover ? h('img', { src: API + '/' + v.id + '/frames/frame-01.jpg', alt: '', loading: 'lazy' }) : null;
+  }
+
+  function catPill(v) {
+    var c = cat(v.category_id), col = hueColor(c ? c.hue : null);
+    return h('span', { class: 'vs-cat', style: { background: 'color-mix(in oklch, ' + col + ' 11%, var(--cv-surface))',
+      'border-color': 'color-mix(in oklch, ' + col + ' 28%, var(--cv-surface))' } },
+      h('span', { class: 'vs-cat-dot', style: { background: col } }), c ? c.name : 'Sem categoria');
+  }
+
+  function snippetBox(v, compact) {
+    if (!S.hits) return null;
+    var sn = S.hits[String(v.id)];
+    if (!sn) return null;
+    var mk = [sn.before ? '…' + sn.before : '…', h('mark', { text: sn.match }), (sn.after || '') + '…'];
+    return compact ? h('div', { style: { 'font-size': '12px', color: 'var(--cv-fg2)' } }, h('b', { style: { color: 'var(--cv-blue)' }, text: sn.where + ' ' }), mk)
+      : h('div', { class: 'vs-snip' }, h('div', { class: 'vs-snip-where', text: sn.where }), mk);
+  }
+
+  function favBtn(v, cls) {
+    return h('button', { type: 'button', class: cls + (v.favorite ? ' is-on' : ''), 'aria-pressed': v.favorite ? 'true' : 'false',
+      'aria-label': v.favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos',
+      onclick: function (e) { e.stopPropagation(); patchVideo(v.id, { favorite: !v.favorite }); } }, v.favorite ? '★' : '☆');
+  }
+
+  function gridCard(v) {
+    var cover = h('div', { class: 'vs-cover' }, coverImg(v));
+    if (v.state === 'processing') {
+      add(cover, h('div', { class: 'vs-cover-msg' }, h('span', { class: 'vs-spin', 'aria-hidden': 'true' }), 'Processando…'));
+    } else if (v.state === 'error') {
+      add(cover, h('div', { class: 'vs-cover-msg is-error' }, 'Não deu certo', h('span', { text: v.error || '' })));
+    }
+    add(cover, h('div', { class: 'vs-cover-tl' }, h('span', { class: 'vs-tag-plat', text: PLAT[v.platform] }),
+      v.is_new && v.state === 'ready' ? h('span', { class: 'vs-tag-new', text: 'Novo' }) : null));
+    if (v.state === 'ready') {
+      add(cover, favBtn(v, 'vs-fav'));
+      if (v.duration) add(cover, h('span', { class: 'vs-dur', text: fmtT(v.duration) }));
+      add(cover, h('span', { class: 'vs-status vs-status-' + v.status, text: STATUS[v.status] }));
+    }
+    var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.url);
+    return h('div', { role: 'listitem' }, h('button', { type: 'button', class: 'vs-card', onclick: function () { openDetail(v.id); },
+      'aria-label': 'Abrir ' + title }, cover,
+      h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'min-width': '0' } },
+        h('div', { class: 'vs-card-title', text: title }),
+        h('div', { class: 'vs-card-meta' }, v.state === 'ready' ? catPill(v) : null, v.author ? h('span', { text: v.author }) : null),
+        snippetBox(v))));
+  }
+
+  function listTable(items) {
+    var p = S.sort.split(':'), sKey = p[0], sDir = p[1];
+    var head = h('div', { class: 'vs-row vs-row-head', role: 'row' }, h('div', { role: 'columnheader' }),
+      COLS.map(function (c) {
+        var on = sKey === c[0];
+        return h('div', { role: 'columnheader', 'aria-sort': on ? (sDir === 'asc' ? 'ascending' : 'descending') : 'none',
+          style: c[0] === 'fav' ? { 'justify-content': 'center' } : null },
+          h('button', { type: 'button', class: on ? 'is-on' : '', onclick: function () {
+            S.sort = c[0] + ':' + (on ? (sDir === 'asc' ? 'desc' : 'asc') : c[2]); savePrefs(); render(); } },
+            c[1], h('span', { class: 'vs-arrow', text: on ? (sDir === 'asc' ? '↑' : '↓') : '' })));
+      }));
+    var rows = items.map(function (v) {
+      var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.url);
+      return h('div', { class: 'vs-row vs-row-item', role: 'row', tabindex: '0', onclick: function () { openDetail(v.id); },
+        onkeydown: function (e) { if (e.key === 'Enter') openDetail(v.id); } },
+        h('div', { role: 'cell', style: { padding: '8px 8px 8px 20px' } }, h('div', { class: 'vs-thumb-s' }, coverImg(v))),
+        h('div', { role: 'cell', style: { padding: '10px 8px', display: 'flex', 'flex-direction': 'column', gap: '4px' } },
+          h('div', { style: { display: 'flex', 'align-items': 'center', gap: '8px' } }, h('span', { class: 'vs-row-title', text: title }),
+            v.state === 'processing' ? h('span', { class: 'vs-spin', 'aria-label': 'Processando' }) : null,
+            v.state === 'error' ? h('span', { class: 'vs-status', style: { background: 'var(--cv-danger-bg)', color: 'var(--cv-danger)' }, text: 'Erro' }) : null,
+            v.is_new && v.state === 'ready' ? h('span', { class: 'vs-tag-new', style: { padding: '1px 8px' }, text: 'Novo' }) : null),
+          h('div', { class: 'vs-row-sub', text: [v.author, v.duration ? fmtT(v.duration) : ''].filter(Boolean).join(' · ') }),
+          snippetBox(v, true)),
+        h('div', { role: 'cell' }, v.state === 'ready' ? catPill(v) : null),
+        h('div', { role: 'cell', text: PLAT[v.platform] }),
+        h('div', { role: 'cell', style: { 'font-size': '12px', color: 'var(--cv-muted)' }, text: (v.tools || []).join(', ') || '—' }),
+        h('div', { role: 'cell' }, v.state === 'ready' ? h('span', { class: 'vs-status vs-status-' + v.status, text: STATUS[v.status] }) : null),
+        h('div', { role: 'cell', style: { 'font-size': '12px', color: 'var(--cv-muted)', 'font-variant-numeric': 'tabular-nums' }, text: fmtDate(v.saved_at) }),
+        h('div', { role: 'cell', style: { display: 'flex', 'justify-content': 'center' } }, v.state === 'ready' ? favBtn(v, 'vs-fav-s') : null));
+    });
+    return h('div', { class: 'vs-table-wrap' }, h('div', { class: 'vs-table', role: 'table', 'aria-label': 'Vídeos' }, head, rows));
+  }
+
+  async function patchVideo(id, patch) {
+    var v = videoById(id);
+    var antes = v ? Object.assign({}, v) : null;
+    if (v) Object.assign(v, patch);
+    if (S.detail && S.detail.id === id) Object.assign(S.detail, patch);
+    render(); renderDetail();
+    try {
+      await api('PATCH', '/' + id, patch);
+      if (S.detail && S.detail.id === id && Object.keys(patch).some(function (k) { return k !== 'is_new'; })) refreshDetailMd(id);
+    } catch (e) {
+      if (v && antes) Object.assign(v, antes);
+      toast(e.message, 'error');
+      render(); renderDetail();
+    }
+  }
+
+  // ── Coleções ─────────────────────────────────────────────────
+  function renderCollections() {
+    var inp = h('input', { class: 'vs-input', placeholder: 'Nome da nova coleção', 'aria-label': 'Nome da nova coleção', style: { flex: '1', 'min-width': '200px' } });
+    var criar = async function () {
+      var n = inp.value.trim();
+      if (!n) { inp.focus(); return; }
+      try { var c = await api('POST', '/collections', { name: n }); S.collections.push(c); render(); toast('Coleção criada.', 'success'); }
+      catch (e) { toast(e.message, 'error'); }
+    };
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') criar(); });
+    var favIds = S.videos.filter(function (v) { return v.favorite; }).map(function (v) { return v.id; });
+    var cards = [{ id: 'fav', name: 'Favoritos', video_ids: favIds }].concat(S.collections).map(function (c) {
+      var vs = c.video_ids.map(videoById).filter(Boolean);
+      var prev = vs.slice(0, 3).map(function (v) { return v.title; }).filter(Boolean).join(' · ') || 'Vazia. Adicione vídeos pela página de qualquer vídeo.';
+      var mos = h('div', { class: 'vs-col-mosaic', 'aria-hidden': 'true' }, [0, 1, 2].map(function (i) { return h('div', null, vs[i] ? coverImg(vs[i]) : null); }));
+      var abrir = function () { if (c.id === 'fav') setView('favorites'); else { S.view = 'library'; S.f = emptyFilters(); S.f.collection = c.id; render(); } };
+      var card = h('div', { class: 'vs-col-card', role: 'button', tabindex: '0', onclick: abrir, onkeydown: function (e) { if (e.key === 'Enter') abrir(); } },
+        mos, h('div', { class: 'vs-col-row' }, h('div', { class: 'vs-col-name', text: c.name }), h('div', { class: 'vs-small', text: plural(vs.length, 'vídeo', 'vídeos') })),
+        h('div', { class: 'vs-col-prev', text: prev }));
+      if (c.id !== 'fav') {
+        add(card, h('div', { style: { display: 'flex', gap: '6px' } },
+          h('button', { type: 'button', class: 'vs-btn vs-btn-ghost', onclick: function (e) { e.stopPropagation(); renameCollection(c); } }, 'Renomear'),
+          h('button', { type: 'button', class: 'vs-btn vs-btn-ghost vs-btn-danger', onclick: function (e) { e.stopPropagation(); deleteCollection(c); } }, 'Excluir')));
+      }
+      return card;
+    });
+    add(refs.body, h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '28px' } },
+      h('p', { class: 'vs-lead', text: 'Agrupe vídeos por projeto ou objetivo. Um vídeo pode estar em várias coleções.' }),
+      h('div', { class: 'vs-inline-form' }, inp, h('button', { type: 'button', class: 'vs-btn vs-btn-dark', style: { height: '44px' }, onclick: criar }, 'Criar')),
+      h('div', { class: 'vs-cols' }, cards)));
+  }
+
+  async function renameCollection(c) {
+    var n = typeof window.showPrompt === 'function'
+      ? await window.showPrompt({ title: 'Renomear coleção', initialValue: c.name, confirmText: 'Salvar' })
+      : window.prompt('Novo nome', c.name);
+    if (!n || !n.trim() || n.trim() === c.name) return;
+    try { await api('PATCH', '/collections/' + c.id, { name: n.trim() }); c.name = n.trim(); render(); }
+    catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function deleteCollection(c) {
+    var ok = typeof window.showConfirm === 'function'
+      ? await window.showConfirm({ title: 'Excluir coleção?', message: '“' + c.name + '” sai da lista. Os vídeos continuam na biblioteca.', confirmText: 'Excluir', danger: true })
+      : window.confirm('Excluir a coleção?');
+    if (!ok) return;
+    try {
+      await api('DELETE', '/collections/' + c.id);
+      S.collections = S.collections.filter(function (x) { return x.id !== c.id; });
+      S.videos.forEach(function (v) { v.collections = (v.collections || []).filter(function (x) { return x !== c.id; }); });
+      render();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  // ── Categorias ───────────────────────────────────────────────
+  function renderCategories() {
+    var admin = isAdmin();
+    var catCount = function (id) { return S.videos.filter(function (v) { return v.category_id === id; }).length; };
+    var wrap = h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '32px', 'max-width': '980px' } },
+      h('p', { class: 'vs-lead', text: 'A IA lê cada descrição para decidir onde um vídeo novo entra. Escreva como se orientasse um assistente: o que entra e o que não entra.' }));
+    if (admin) {
+      var nome = h('input', { class: 'vs-input', placeholder: 'Nome, ex.: Edição de vídeo', 'aria-label': 'Nome da nova categoria' });
+      var desc = h('textarea', { class: 'vs-textarea', rows: '3', 'aria-label': 'Descrição da nova categoria',
+        placeholder: 'Explique o que entra aqui, ex.: tutoriais de CapCut, Premiere ou DaVinci; truques de edição, transições, correção de cor.' });
+      var sw = h('div', { style: { display: 'flex', gap: '8px', 'flex-wrap': 'wrap' }, role: 'group', 'aria-label': 'Cor' }, HUES.map(function (hh) {
+        return h('button', { type: 'button', class: 'vs-swatch', style: { background: hueColor(hh) }, 'aria-label': 'Cor ' + hh,
+          'aria-pressed': S.newCatHue === hh ? 'true' : 'false', onclick: function () { S.newCatHue = hh;
+            sw.querySelectorAll('.vs-swatch').forEach(function (b, i) { b.setAttribute('aria-pressed', HUES[i] === hh ? 'true' : 'false'); }); } });
+      }));
+      var criar = async function () {
+        if (!nome.value.trim()) { nome.focus(); return; }
+        try {
+          var c = await api('POST', '/categories', { name: nome.value.trim(), description: desc.value.trim(), hue: S.newCatHue });
+          S.categories.push(c); render(); toast('Categoria criada.', 'success');
+        } catch (e) { toast(e.message, 'error'); }
+      };
+      add(wrap, h('div', { class: 'vs-box' }, h('div', { class: 'vs-eyebrow', text: 'Nova categoria' }), nome, desc,
+        h('div', { style: { display: 'flex', 'flex-wrap': 'wrap', 'align-items': 'center', gap: '10px' } },
+          h('span', { style: { 'font-size': '14px', color: 'var(--cv-muted)' }, text: 'Cor' }), sw, h('div', { class: 'vs-spacer' }),
+          h('button', { type: 'button', class: 'vs-btn vs-btn-primary vs-btn-lg', onclick: criar }, 'Adicionar categoria'))));
+    }
+    var lista = h('div', { style: { display: 'flex', 'flex-direction': 'column', 'border-top': '1px solid var(--cv-line)' } });
+    if (!S.categories.length) add(lista, h('div', { class: 'vs-empty-p', style: { padding: '22px 0' }, text: 'Nenhuma categoria. A IA cria uma quando um vídeo não se encaixa em nada.' }));
+    S.categories.forEach(function (c) {
+      var salvar = async function (campo, valor) {
+        var body = {}; body[campo] = valor;
+        try { var nc = await api('PATCH', '/categories/' + c.id, body); Object.assign(c, nc); renderTabs(); }
+        catch (e) { toast(e.message, 'error'); render(); }
+      };
+      var nomeEl = admin
+        ? h('input', { class: 'vs-cat-name', value: c.name, 'aria-label': 'Nome da categoria', onchange: function (e) { if (e.target.value.trim() && e.target.value.trim() !== c.name) salvar('name', e.target.value.trim()); else e.target.value = c.name; } })
+        : h('div', { class: 'vs-cat-name', text: c.name });
+      var descEl = admin
+        ? h('textarea', { class: 'vs-cat-desc', rows: '2', value: c.description, 'aria-label': 'Descrição de ' + c.name, onchange: function (e) { salvar('description', e.target.value); } })
+        : h('div', { class: 'vs-cat-desc', text: c.description || '(sem descrição)' });
+      add(lista, h('div', { class: 'vs-cat-row' },
+        h('div', { style: { flex: '1 1 200px', display: 'flex', 'flex-direction': 'column', gap: '8px' } },
+          h('div', { style: { display: 'flex', 'align-items': 'center', gap: '10px' } },
+            h('span', { style: { width: '12px', height: '12px', 'border-radius': '50%', background: hueColor(c.hue), 'flex-shrink': '0' } }), nomeEl),
+          h('div', { class: 'vs-small' }, plural(catCount(c.id), 'vídeo', 'vídeos'), c.created_by === 'ai' ? [' · ', h('span', { class: 'vs-ai-badge', text: 'criada pela IA' })] : null)),
+        descEl,
+        h('div', { style: { display: 'flex', gap: '8px', 'align-items': 'flex-start' } },
+          h('button', { type: 'button', class: 'vs-btn', onclick: function () { S.view = 'library'; S.f = emptyFilters(); S.f.category = c.id; render(); } }, 'Ver vídeos'),
+          admin ? h('button', { type: 'button', class: 'vs-btn vs-btn-ghost vs-btn-danger', onclick: function () { deleteCategory(c); } }, 'Excluir') : null)));
+    });
+    add(wrap, lista);
+    add(refs.body, wrap);
+  }
+
+  async function deleteCategory(c) {
+    try {
+      var out = await api('DELETE', '/categories/' + c.id);
+      S.categories = S.categories.filter(function (x) { return x.id !== c.id; });
+      S.videos.forEach(function (v) { if (v.category_id === c.id) v.category_id = null; });
+      render();
+      showUndo('“' + c.name + '” excluída', async function () {
+        try {
+          var nc = await api('POST', '/categories/restore', { category: out.category, video_ids: out.video_ids });
+          S.categories.push(nc);
+          S.categories.sort(function (a, b) { return a.id - b.id; });
+          S.videos.forEach(function (v) { if (out.video_ids.indexOf(v.id) >= 0 && v.category_id == null) v.category_id = nc.id; });
+          render();
+        } catch (e) { toast(e.message, 'error'); }
+      });
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  function showUndo(msg, undo) {
+    hideUndo();
+    var el = h('div', { class: 'vs-toast cv', role: 'status', 'aria-live': 'polite' }, h('span', { text: msg }),
+      h('button', { type: 'button', onclick: function () { hideUndo(); undo(); } }, 'Desfazer'));
+    document.body.appendChild(el);
+    S.undo = el;
+    undoT = setTimeout(hideUndo, 10000);
+  }
+  function hideUndo() {
+    clearTimeout(undoT);
+    if (S.undo && S.undo.parentNode) S.undo.parentNode.removeChild(S.undo);
+    S.undo = null;
+  }
+
+  // ── Configurações (admin) ────────────────────────────────────
+  async function renderSettings() {
+    if (!isAdmin()) { add(refs.body, h('div', { class: 'vs-empty-p', text: 'Só o administrador muda as configurações.' })); return; }
+    var box = h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '24px', 'max-width': '880px' } },
+      h('p', { class: 'vs-lead', text: 'A transcrição e a análise usam as chaves das Configurações de IA. Aqui você ajusta as instruções da análise e onde cada vídeo é salvo como arquivo Markdown.' }));
+    add(refs.body, box);
+    var info = S.settingsInfo;
+    if (!info) {
+      add(box, h('div', { class: 'vs-count', text: 'Carregando…' }));
+      try { S.settingsInfo = await api('GET', '/settings'); } catch (e) { toast(e.message, 'error'); return; }
+      if (S.view === 'settings') render();
+      return;
+    }
+    var st = info.settings, ai = info.ai || {};
+    var aiLine = function (b, nome) {
+      var x = ai[b] || {};
+      var ok = !!x.ok;
+      return h('div', { class: 'vs-ai-line', style: { color: ok ? 'var(--cv-ok)' : 'var(--cv-danger)' } },
+        h('span', { class: 'vs-ai-dot', style: { background: ok ? 'var(--cv-ok)' : 'var(--cv-danger)' } }),
+        nome + ': ' + (ok ? (x.provider_label || x.provider || '') + (x.model ? ' · ' + x.model : '') : 'não configurada'));
+    };
+    var lang = h('input', { class: 'vs-input', value: st.language || 'auto', spellcheck: 'false' });
+    var prompt = h('textarea', { class: 'vs-textarea', rows: '4', value: st.prompt || '' });
+    var spath = h('input', { class: 'vs-input', value: st.storage_path || '', placeholder: info.storage_root, spellcheck: 'false' });
+    var pattern = h('input', { class: 'vs-input', value: st.file_pattern || '', placeholder: '{category}/{date}-{slug}.md', spellcheck: 'false' });
+    var saved = h('span', { role: 'status', 'aria-live': 'polite', style: { 'font-size': '14px', color: 'var(--cv-muted)' }, text: '' });
+    var tree = h('div', { class: 'vs-tree' }, fileTree(info.storage_root, info.files).map(function (n) {
+      return h('div', { class: n.kind === 'root' ? 'is-root' : n.kind === 'dir' ? 'is-dir' : '', text: n.text });
+    }));
+    var salvar = async function (e) {
+      var b = e.currentTarget; b.disabled = true; saved.textContent = 'Salvando…';
+      try {
+        var out = await api('PUT', '/settings', { language: lang.value, prompt: prompt.value, storage_path: spath.value, file_pattern: pattern.value });
+        S.settings = out.settings; S.settingsInfo = null;
+        var n = new Date();
+        toast(out.rewritten ? 'Configurações salvas. ' + plural(out.rewritten, 'arquivo regravado', 'arquivos regravados') + '.' : 'Configurações salvas.', 'success');
+        render();
+        saved.textContent = 'Salvo às ' + n.getHours() + ':' + String(n.getMinutes()).padStart(2, '0');
+      } catch (err) { saved.textContent = ''; toast(err.message, 'error'); }
+      b.disabled = false;
+    };
+    var field = function (label, input, hint) { return h('label', { class: 'vs-field' }, label, input, hint ? h('span', { class: 'vs-hint', text: hint }) : null); };
+    add(box, h('section', { class: 'vs-section' },
+      h('div', { class: 'vs-step' }, 'Etapa 1 · Transcrição'), h('h2', { text: 'Whisper' }),
+      h('p', { text: 'Transforma o áudio de cada vídeo em uma transcrição com tempos. Provedor, modelo e chave ficam em Configurações de IA.' }),
+      aiLine('transcribe', 'Transcrição'),
+      h('div', { class: 'vs-grid2' }, field('Idioma', lang, 'auto, pt, en, es…'))));
+    add(box, h('section', { class: 'vs-section' },
+      h('div', { class: 'vs-step' }, 'Etapa 2 · Análise'), h('h2', { text: 'Claude' }),
+      h('p', { text: 'Lê a transcrição e os frames-chave, escreve o resumo, lê o texto na tela, extrai ferramentas e links e escolhe a categoria com base nas descrições das suas categorias.' }),
+      aiLine('text', 'Análise'),
+      field('Instruções extras', prompt, 'Enviadas em toda análise. As descrições da página Categorias vão junto automaticamente.'),
+      h('div', null, h('a', { class: 'vs-btn', href: '/admin/ia' }, 'Abrir Configurações de IA'))));
+    add(box, h('section', { class: 'vs-section' },
+      h('div', { class: 'vs-step' }, 'Etapa 3 · Armazenamento'), h('h2', { text: 'Arquivos Markdown' }),
+      h('p', { text: 'Cada vídeo é salvo como um arquivo .md com metadados no topo, para que qualquer IA leia a biblioteca inteira como texto.' }),
+      h('div', { class: 'vs-grid2' },
+        field('Pasta da biblioteca', spath, 'Pasta no servidor. Em branco: ' + info.storage_root),
+        field('Padrão do nome do arquivo', pattern, 'Use {category}, {date}, {slug}, {platform}, {id}.')),
+      h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px' } },
+        h('div', { style: { display: 'flex', 'justify-content': 'space-between', gap: '12px' } },
+          h('span', { class: 'vs-field', text: 'Arquivos na biblioteca' }), h('span', { class: 'vs-small', text: plural(info.files.length, 'arquivo', 'arquivos') })),
+        tree),
+      h('div', { style: { display: 'flex', 'flex-wrap': 'wrap', gap: '10px', 'align-items': 'center', 'padding-top': '16px', 'border-top': '1px solid var(--cv-line)' } },
+        h('a', { class: 'vs-btn vs-btn-primary', href: API + '/library.md', download: 'library.md' }, 'Baixar library.md'),
+        h('span', { style: { 'font-size': '14px', color: 'var(--cv-muted)' }, text: 'Um arquivo com todos os vídeos, para colar em qualquer chat de IA.' }))));
+    add(box, h('div', { style: { display: 'flex', 'align-items': 'center', gap: '12px', 'flex-wrap': 'wrap' } },
+      h('button', { type: 'button', class: 'vs-btn vs-btn-dark', style: { height: '48px', padding: '0 24px', 'font-size': '16px' }, onclick: salvar }, 'Salvar configurações'), saved));
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  //  Painel do vídeo
+  // ─────────────────────────────────────────────────────────────
+  var overlay = null, lastFocus = null;
+
+  async function openDetail(id, silent) {
+    var v = videoById(id);
+    if (!v) return;
+    if (!silent) lastFocus = document.activeElement;
+    S.openId = id;
+    if (!silent) S.tab = 'transcript';
+    S.detail = Object.assign({ loading: true }, v);
+    renderDetail();
+    if (v.is_new && v.state === 'ready') patchVideo(id, { is_new: false });
+    try {
+      var d = await api('GET', '/' + id);
+      if (S.openId !== id) return;
+      S.detail = d;
+    } catch (e) {
+      if (S.openId !== id) return;
+      S.detail = Object.assign({}, v, { loadError: e.message });
+    }
+    renderDetail();
+  }
+
+  async function refreshDetailMd(id) {
+    try { var d = await api('GET', '/' + id); if (S.detail && S.detail.id === id) { S.detail.markdown = d.markdown; S.detail.md_rel = d.md_rel; S.detail.md_path = d.md_path; if (S.tab === 'md') renderDetail(); } }
+    catch (e) { /* mantém o anterior */ }
+  }
+
+  function closeDetail() {
+    S.openId = null; S.detail = null;
+    if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    overlay = null;
+    document.body.style.overflow = '';
+    if (lastFocus && lastFocus.focus) { try { lastFocus.focus(); } catch (e) { /* elemento sumiu */ } }
+  }
+
+  function renderDetail() {
+    if (S.openId == null || !S.detail) return;
+    var d = S.detail;
+    var scroll = overlay ? overlay.querySelector('.vs-drawer').scrollTop : 0;
+    if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    var meta = [PLAT[d.platform].toUpperCase(), d.author, 'SALVO ' + fmtDate(d.saved_at).toUpperCase()].filter(Boolean).join(' · ');
+    var body = h('div', { class: 'vs-drawer-body' });
+    var drawer = h('div', { class: 'vs-drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': d.title || 'Vídeo' },
+      h('div', { class: 'vs-drawer-bar' }, h('div', { class: 'vs-small', text: meta }),
+        h('button', { type: 'button', class: 'vs-btn', onclick: closeDetail }, 'Fechar')), body);
+    overlay = h('div', { class: 'vs-overlay cv' }, h('div', { class: 'vs-overlay-scrim', onclick: closeDetail }), drawer);
+    document.body.appendChild(overlay);
+    document.body.style.overflow = 'hidden';
+
+    if (d.state === 'processing') {
+      add(body, h('div', { class: 'vs-alert vs-alert-warn' }, h('span', { class: 'vs-spin' }), 'Este vídeo ainda está sendo processado. O painel atualiza sozinho quando terminar.'));
+      add(body, h('a', { href: d.url, target: '_blank', rel: 'noopener noreferrer', text: d.url }));
+      drawer.scrollTop = scroll; focusDrawer(drawer); return;
+    }
+    if (d.state === 'error') {
+      add(body, h('div', { class: 'vs-alert vs-alert-err', role: 'alert' }, 'Não deu para processar este vídeo: ' + (d.error || 'erro desconhecido') + '.'));
+      add(body, h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap' } },
+        h('button', { type: 'button', class: 'vs-btn vs-btn-primary', onclick: function () { retryVideo(d.id); } }, 'Tentar de novo'),
+        h('a', { class: 'vs-btn', href: d.url, target: '_blank', rel: 'noopener noreferrer' }, 'Abrir link ↗'),
+        h('button', { type: 'button', class: 'vs-btn vs-btn-ghost vs-btn-danger', onclick: function () { deleteVideo(d); } }, 'Excluir')));
+      drawer.scrollTop = scroll; focusDrawer(drawer); return;
+    }
+    if (d.loadError) add(body, h('div', { class: 'vs-alert vs-alert-err', role: 'alert', text: d.loadError }));
+
+    var media = h('div', { class: 'vs-d-media' });
+    if (d.has_video) {
+      add(media, h('video', { src: API + '/' + d.id + '/video', controls: true, preload: 'metadata', playsinline: true,
+        poster: d.has_cover ? API + '/' + d.id + '/frames/frame-01.jpg' : null }));
+    } else {
+      add(media, h('div', { class: 'vs-cover' }, coverImg(d)));
+    }
+    add(media, h('a', { href: d.url, target: '_blank', rel: 'noopener noreferrer', style: { 'font-size': '14px', 'font-weight': '600', color: 'var(--cv-blue)' } }, 'Abrir no ' + PLAT[d.platform] + ' ↗'));
+
+    var catSel = h('select', { class: 'vs-select', style: { height: '40px' }, 'aria-label': 'Categoria',
+      onchange: function (e) { patchVideo(d.id, { category_id: e.target.value === '' ? null : Number(e.target.value) }); } },
+      h('option', { value: '', text: 'Sem categoria' }), S.categories.map(function (c) { return h('option', { value: String(c.id), text: c.name }); }));
+    catSel.value = d.category_id == null ? '' : String(d.category_id);
+    var stBar = h('div', { class: 'vs-statusbar', role: 'group', 'aria-label': 'Status' }, Object.keys(STATUS).map(function (k) {
+      return h('button', { type: 'button', class: 'st-' + k, 'aria-pressed': d.status === k ? 'true' : 'false', onclick: function () { patchVideo(d.id, { status: k }); } }, STATUS[k]);
+    }));
+    var colChips = h('div', { class: 'vs-chips' },
+      h('button', { type: 'button', class: 'vs-chip is-fav', 'aria-pressed': d.favorite ? 'true' : 'false', onclick: function () { patchVideo(d.id, { favorite: !d.favorite }); } }, d.favorite ? '★ Favorito' : '☆ Favorito'),
+      S.collections.map(function (c) {
+        var on = c.video_ids.indexOf(d.id) >= 0;
+        return h('button', { type: 'button', class: 'vs-chip', 'aria-pressed': on ? 'true' : 'false', onclick: function () { toggleCollection(c, d.id, !on); } }, (on ? '✓ ' : '+ ') + c.name);
+      }));
+    var info = h('div', { class: 'vs-d-info' }, h('h2', { class: 'vs-d-title', text: d.title || 'Sem título' }));
+    if (d.analysis_error) {
+      add(info, h('div', { class: 'vs-alert vs-alert-warn', role: 'status' }, 'A análise pela IA não rodou: ' + d.analysis_error,
+        h('button', { type: 'button', class: 'vs-btn', onclick: function () { reanalyze(d.id); } }, 'Analisar de novo')));
+    }
+    if (d.summary) add(info, h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } },
+      h('div', { class: 'vs-step' }, 'Resumo da IA'), h('p', { class: 'vs-d-sum', text: d.summary })));
+    add(info, h('div', { class: 'vs-grid2', style: { 'grid-template-columns': 'repeat(auto-fit,minmax(180px,1fr))' } },
+      h('label', { class: 'vs-d-label' }, 'Categoria', catSel), h('div', { class: 'vs-d-label' }, 'Status', stBar)));
+    add(info, h('div', { class: 'vs-d-label' }, 'Coleções', colChips));
+    if ((d.tags || []).length) add(info, h('div', { class: 'vs-d-label' }, 'Tags da IA', h('div', { class: 'vs-chips' }, d.tags.map(function (t) {
+      return h('button', { type: 'button', class: 'vs-tagchip', onclick: function () { closeDetail(); S.view = 'library'; S.f = emptyFilters(); S.f.tags = [t]; render(); } }, '#' + t);
+    }))));
+    add(body, h('div', { class: 'vs-d-top' }, media, info));
+
+    // abas
+    var tabs = [['transcript', 'Transcrição'], ['frames', 'Frames-chave'], ['ocr', 'Texto na tela'], ['links', 'Links e ferramentas'], ['md', 'Arquivo Markdown']];
+    var tabBar = h('div', { class: 'vs-d-tabs', role: 'tablist' }, tabs.map(function (t) {
+      return h('button', { type: 'button', role: 'tab', 'aria-selected': S.tab === t[0] ? 'true' : 'false', onclick: function () { S.tab = t[0]; renderDetail(); } }, t[1]);
+    }));
+    var pane = h('div', { role: 'tabpanel' });
+    if (d.loading) add(pane, h('div', { class: 'vs-count', text: 'Carregando…' }));
+    else if (S.tab === 'transcript') {
+      var vid = media.querySelector('video');
+      add(pane, (d.transcript || []).length ? h('div', { style: { 'max-width': '720px' } }, d.transcript.map(function (l) {
+        return h('div', { class: 'vs-tline' }, h('button', { type: 'button', class: 'vs-tline-t', title: 'Tocar deste ponto',
+          onclick: function () { if (vid) { vid.currentTime = l.start; vid.play(); } } }, fmtT(l.start)), h('span', { class: 'vs-tline-x', text: l.text }));
+      })) : h('div', { class: 'vs-empty-p', text: 'Sem fala neste vídeo.' }));
+    } else if (S.tab === 'frames') {
+      add(pane, (d.frames || []).length ? h('div', { class: 'vs-frames' }, d.frames.map(function (f) {
+        return h('div', null, h('div', { class: 'vs-frame-img' }, h('img', { src: API + '/' + d.id + '/frames/' + f.file, alt: f.caption || ('Frame em ' + fmtT(f.t)), loading: 'lazy' }),
+          h('span', { text: fmtT(f.t) })), h('div', { class: 'vs-frame-cap', text: f.caption || '' }));
+      })) : h('div', { class: 'vs-empty-p', text: 'Nenhum frame capturado.' }));
+    } else if (S.tab === 'ocr') {
+      add(pane, (d.ocr || []).length ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '10px', 'max-width': '720px' } },
+        d.ocr.map(function (o) { return h('div', { class: 'vs-ocr', text: o }); })) : h('div', { class: 'vs-empty-p', text: 'Nenhum texto lido na tela.' }));
+    } else if (S.tab === 'links') {
+      add(pane, h('div', { style: { display: 'flex', 'flex-wrap': 'wrap', gap: '36px' } },
+        h('div', { style: { flex: '1 1 260px', display: 'flex', 'flex-direction': 'column', gap: '10px' } }, h('div', { class: 'vs-eyebrow', text: 'Ferramentas citadas' }),
+          h('div', { class: 'vs-chips' }, (d.tools || []).length ? d.tools.map(function (t) {
+            return h('button', { type: 'button', class: 'vs-btn', onclick: function () { closeDetail(); S.view = 'library'; S.f = emptyFilters(); S.f.tools = [t]; render(); } }, t);
+          }) : h('span', { class: 'vs-empty-p', text: 'Nenhuma.' }))),
+        h('div', { style: { flex: '1 1 260px', display: 'flex', 'flex-direction': 'column', gap: '10px' } }, h('div', { class: 'vs-eyebrow', text: 'Links' }),
+          (d.links || []).length ? d.links.map(function (u) {
+            var href = /^https?:\/\//i.test(u) ? u : 'https://' + u;
+            return h('a', { href: href, target: '_blank', rel: 'noopener noreferrer', style: { 'font-size': '16px', padding: '10px 0', 'border-bottom': '1px solid var(--cv-hover)', color: 'var(--cv-blue)' }, text: u });
+          }) : h('span', { class: 'vs-empty-p', text: 'Nenhum link citado.' }))));
+    } else if (S.tab === 'md') {
+      var copyBtn = h('button', { type: 'button', class: 'vs-btn', onclick: function () {
+        if (navigator.clipboard) navigator.clipboard.writeText(d.markdown || '').then(function () { copyBtn.textContent = 'Copiado'; setTimeout(function () { copyBtn.textContent = 'Copiar'; }, 1500); });
+      } }, 'Copiar');
+      add(pane, h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } },
+        h('div', { style: { display: 'flex', 'flex-wrap': 'wrap', 'align-items': 'center', gap: '10px' } },
+          h('span', { class: 'vs-md-path', text: d.md_path || d.md_rel || '' }), h('div', { class: 'vs-spacer' }), copyBtn,
+          h('a', { class: 'vs-btn vs-btn-primary', href: API + '/' + d.id + '/markdown' }, 'Baixar .md')),
+        h('pre', { class: 'vs-pre', text: d.markdown || '' })));
+    }
+    add(body, h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '20px' } }, tabBar, pane));
+    add(body, h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap', 'border-top': '1px solid var(--cv-line)', 'padding-top': '20px' } },
+      h('button', { type: 'button', class: 'vs-btn', onclick: function () { reanalyze(d.id); } }, 'Analisar de novo com a IA'),
+      h('button', { type: 'button', class: 'vs-btn vs-btn-ghost vs-btn-danger', onclick: function () { deleteVideo(d); } }, 'Excluir vídeo')));
+    drawer.scrollTop = scroll;
+    focusDrawer(drawer);
+  }
+
+  function focusDrawer(drawer) {
+    if (!drawer.contains(document.activeElement)) { var b = drawer.querySelector('.vs-drawer-bar button'); if (b) b.focus({ preventScroll: true }); }
+  }
+
+  async function toggleCollection(c, vid, on) {
+    try {
+      await api(on ? 'PUT' : 'DELETE', '/collections/' + c.id + '/videos/' + vid);
+      if (on) c.video_ids.push(vid); else c.video_ids = c.video_ids.filter(function (x) { return x !== vid; });
+      renderDetail(); render(); refreshDetailMd(vid);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function deleteVideo(d) {
+    var ok = typeof window.showConfirm === 'function'
+      ? await window.showConfirm({ title: 'Excluir vídeo?', message: '“' + (d.title || d.url) + '” sai da biblioteca, com transcrição, frames e o arquivo .md. Não dá para desfazer.', confirmText: 'Excluir', danger: true })
+      : window.confirm('Excluir o vídeo?');
+    if (!ok) return;
+    try {
+      await api('DELETE', '/' + d.id);
+      S.videos = S.videos.filter(function (v) { return v.id !== d.id; });
+      S.collections.forEach(function (c) { c.video_ids = c.video_ids.filter(function (x) { return x !== d.id; }); });
+      closeDetail(); render(); toast('Vídeo excluído.', 'success');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function retryVideo(id) {
+    try {
+      var r = await api('POST', '/' + id + '/retry');
+      var v = videoById(id); if (v) { v.state = 'processing'; v.error = null; }
+      closeDetail(); render(); schedulePoll();
+      startAddTracking(r, (v || {}).url || '');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function reanalyze(id) {
+    try {
+      var r = await api('POST', '/' + id + '/reanalyze');
+      toast('Analisando de novo…');
+      var poll = async function () {
+        try {
+          var j = await api('GET', '/jobs/' + r.job_id);
+          if (j.status === 'running') { setTimeout(poll, JOB_POLL_MS * 2); return; }
+          if (j.status === 'done' && !(j.result || {}).analysis_error) toast('Análise atualizada.', 'success');
+          else toast((j.result || {}).analysis_error || j.error || 'A análise não terminou.', 'error');
+        } catch (e) { toast(e.message, 'error'); }
+        var d = await api('GET', ''); S.videos = d.videos || []; S.categories = d.categories || []; render();
+        if (S.openId === id) openDetail(id, true);
+      };
+      setTimeout(poll, JOB_POLL_MS);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  //  Adicionar vídeo
+  // ─────────────────────────────────────────────────────────────
+  var addEl = null;
+  function addBusy() { return !!(S.add && S.add.job && S.add.job.status === 'running'); }
+
+  function openAdd() {
+    lastFocus = document.activeElement;
+    S.add = { url: '', job: null, jobId: null, videoId: null, error: null, dup: null };
+    renderAdd();
+  }
+
+  function closeAdd() {
+    clearTimeout(jobT);
+    S.add = null;
+    if (addEl && addEl.parentNode) addEl.parentNode.removeChild(addEl);
+    addEl = null;
+    if (lastFocus && lastFocus.focus) { try { lastFocus.focus(); } catch (e) { /* sumiu */ } }
+  }
+
+  function startAddTracking(r, url) {
+    S.add = { url: url, job: { status: 'running', steps: [] }, jobId: r.job_id, videoId: r.video_id, error: null, dup: null };
+    renderAdd();
+    pollJob();
+  }
+
+  async function submitAdd() {
+    var a = S.add;
+    if (!a || !detectPlatform(a.url)) return;
+    a.error = null; a.dup = null; a.sending = true; renderAdd();
+    try {
+      var r = await api('POST', '', { url: a.url.trim() });
+      var v = { id: r.video_id, url: a.url.trim(), platform: detectPlatform(a.url), state: 'processing', title: '', author: '', tags: [], tools: [],
+                collections: [], status: 'pending', favorite: false, is_new: true, saved_at: Date.now() / 1000, category_id: null, has_cover: false };
+      S.videos.unshift(v); render(); schedulePoll();
+      startAddTracking(r, a.url.trim());
+    } catch (e) {
+      a.sending = false;
+      if (e.status === 409 && e.data && e.data.video_id) a.dup = e.data.video_id;
+      a.error = e.message; renderAdd();
+    }
+  }
+
+  async function pollJob() {
+    clearTimeout(jobT);
+    var a = S.add;
+    if (!a || !a.jobId) return;
+    try {
+      var j = await api('GET', '/jobs/' + a.jobId);
+      if (S.add !== a) return;
+      a.job = j;
+      if (j.status !== 'running') {
+        var d = await api('GET', '');
+        S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
+        render();
+        if (j.status === 'done') {
+          try { a.added = await api('GET', '/' + a.videoId); } catch (e) { a.added = videoById(a.videoId); }
+        }
+      }
+      renderAdd();
+      if (j.status === 'running') jobT = setTimeout(pollJob, JOB_POLL_MS);
+    } catch (e) {
+      if (S.add !== a) return;
+      a.error = e.message; renderAdd();
+      jobT = setTimeout(pollJob, JOB_POLL_MS * 3);
+    }
+  }
+
+  function renderAdd() {
+    var a = S.add;
+    if (!a) return;
+    if (addEl && addEl.parentNode) addEl.parentNode.removeChild(addEl);
+    var busy = addBusy();
+    var box = h('div', { class: 'vs-modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'vs-add-title' });
+    addEl = h('div', { class: 'vs-modal-wrap cv' }, h('div', { class: 'vs-overlay-scrim', onclick: function () { if (!busy) closeAdd(); } }), box);
+    add(box, h('div', { style: { display: 'flex', 'justify-content': 'space-between', 'align-items': 'flex-start', gap: '12px' } },
+      h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px' } },
+        h('h2', { class: 'vs-modal-title', id: 'vs-add-title', text: 'Adicionar vídeo' }),
+        h('div', { style: { 'font-size': '14px', color: 'var(--cv-muted)' }, text: 'Cole um link do Instagram, TikTok ou Facebook.' })),
+      h('button', { type: 'button', class: 'vs-btn', onclick: closeAdd, title: busy ? 'O processamento continua em segundo plano' : null }, 'Fechar')));
+
+    if (!a.job) {
+      var detect = h('div', { style: { 'font-size': '14px' }, 'aria-live': 'polite' });
+      var errBox = h('div');
+      var go = h('button', { type: 'button', class: 'vs-btn vs-btn-primary', style: { height: '50px', 'font-size': '16px' }, onclick: submitAdd },
+        a.sending ? 'Enviando…' : 'Transcrever e categorizar');
+      // só rótulo, erro e botão mudam enquanto digita: o campo nunca é recriado
+      var sync = function () {
+        var plat = detectPlatform(a.url);
+        detect.textContent = !a.url ? 'Aguardando um link' : plat ? 'Detectado: ' + PLAT[plat] : 'Não é um link do Instagram, TikTok ou Facebook';
+        detect.style.color = plat ? 'var(--cv-blue)' : 'var(--cv-muted)';
+        go.disabled = !plat || !!a.sending;
+        clear(errBox);
+        if (a.error) add(errBox, h('div', { class: 'vs-alert vs-alert-err', role: 'alert' }, a.error,
+          a.dup ? h('button', { type: 'button', class: 'vs-btn', onclick: function () { var id = a.dup; closeAdd(); openDetail(id); } }, 'Abrir o vídeo') : null));
+      };
+      var inp = h('input', { class: 'vs-input vs-add-url', style: { height: '50px' }, value: a.url, placeholder: 'https://www.instagram.com/reel/…',
+        'aria-label': 'Link do vídeo', inputmode: 'url', autocomplete: 'off',
+        oninput: function (e) { a.url = e.target.value; a.error = null; a.dup = null; sync(); },
+        onkeydown: function (e) { if (e.key === 'Enter') submitAdd(); } });
+      sync();
+      add(box, h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, inp, detect, errBox, go));
+      document.body.appendChild(addEl);
+      var n = addEl.querySelector('.vs-add-url');
+      n.focus();
+      n.setSelectionRange(n.value.length, n.value.length);
+      return;
+    }
+
+    var j = a.job;
+    var steps = jobSteps(j);
+    add(box, h('div', { class: 'vs-small', style: { 'word-break': 'break-all' }, text: a.url }));
+    add(box, h('div', { 'aria-live': 'polite' }, steps.map(function (s) {
+      var icon = s.state === 'done' ? h('span', { class: 'vs-stepdone', text: '✓' })
+        : s.state === 'active' ? h('span', { class: 'vs-spin' })
+        : (s.state === 'error' || s.state === 'cancelled') ? h('span', { class: 'vs-steperr', text: '!' })
+        : h('span', { class: 'vs-stepwait' });
+      var note = s.state === 'active' && j.sub ? j.sub.label : '';
+      return h('div', { class: 'vs-steprow' }, h('span', { class: 'vs-stepicon' }, icon),
+        h('span', { class: 'vs-steplabel', style: { color: s.state === 'pending' ? 'var(--cv-faint)' : 'var(--cv-fg)', 'font-weight': s.state === 'active' ? '600' : '400' }, text: s.label }),
+        h('span', { class: 'vs-stepnote', text: note }));
+    })));
+    if (busy) {
+      add(box, h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap', 'align-items': 'center' } },
+        h('span', { style: { 'font-size': '13px', color: 'var(--cv-muted)', flex: '1' }, text: 'Pode fechar: o vídeo continua sendo processado e aparece na biblioteca.' }),
+        h('button', { type: 'button', class: 'vs-btn vs-btn-ghost', onclick: async function () {
+          try { await api('POST', '/jobs/' + a.jobId + '/cancel'); } catch (e) { toast(e.message, 'error'); } } }, 'Cancelar')));
+    } else if (j.status === 'done') {
+      var ad = a.added || {};
+      var c = cat(ad.category_id);
+      var warn = j.warnings || [];
+      add(box, h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '16px' } },
+        h('div', { class: 'vs-eyebrow', style: { color: 'var(--cv-blue)' }, text: 'Indexado · ' + steps.length + ' de ' + steps.length + ' etapas' }),
+        h('div', { style: { display: 'flex', gap: '16px' } },
+          h('div', { class: 'vs-thumb-s', style: { width: '64px', height: '110px', 'flex-shrink': '0' } }, ad.has_cover ? coverImg(ad) : null),
+          h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'min-width': '0' } },
+            h('div', { style: { display: 'flex', 'align-items': 'center', gap: '7px', 'font-size': '14px', color: 'var(--cv-muted)' } },
+              h('span', { class: 'vs-cat-dot', style: { background: hueColor(c ? c.hue : null) } }),
+              h('span', { style: { color: 'var(--cv-fg)', 'font-weight': '500' }, text: c ? c.name : 'Sem categoria' }),
+              ad.author ? ['·', h('span', { text: ad.author })] : null),
+            h('div', { style: { 'font-size': '18px', 'font-weight': '600', 'line-height': '1.3' }, text: ad.title || '' }),
+            ad.summary ? h('div', { style: { 'font-size': '14px', color: 'var(--cv-fg2)', 'line-height': '1.45' }, text: ad.summary }) : null,
+            h('div', { class: 'vs-small', text: plural((ad.transcript || []).length, 'linha de transcrição', 'linhas de transcrição') + ' · ' +
+              plural((ad.frames || []).length, 'frame', 'frames') + ' · ' + plural((ad.tags || []).length, 'tag', 'tags') }))),
+        warn.length ? h('div', { class: 'vs-alert vs-alert-warn', role: 'status', text: warn.join(' ') }) : null,
+        h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap' } },
+          h('button', { type: 'button', class: 'vs-btn vs-btn-primary', style: { flex: '1', height: '46px', 'font-size': '16px' },
+            onclick: function () { var id = a.videoId; closeAdd(); if (S.view !== 'library') setView('library'); openDetail(id); } }, 'Abrir vídeo'),
+          h('button', { type: 'button', class: 'vs-btn', style: { flex: '1', height: '46px', 'font-size': '16px' }, onclick: openAdd }, 'Adicionar outro'))));
+    } else {
+      add(box, h('div', { class: 'vs-alert vs-alert-err', role: 'alert', text: j.status === 'cancelled' ? 'Processamento cancelado.' : (j.error || 'Não deu certo.') }));
+      add(box, h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap' } },
+        h('button', { type: 'button', class: 'vs-btn vs-btn-primary', onclick: function () { retryVideo(a.videoId); } }, 'Tentar de novo'),
+        h('button', { type: 'button', class: 'vs-btn', onclick: openAdd }, 'Adicionar outro link')));
+    }
+    document.body.appendChild(addEl);
+    var fb = addEl.querySelector('.vs-modal button');
+    if (fb && !addEl.contains(document.activeElement)) fb.focus({ preventScroll: true });
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  var VS = { mount: mount, load: load };
+  if (typeof window !== 'undefined') window.VideosSalvos = VS;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { fmtT: fmtT, fmtDate: fmtDate, daysAgo: daysAgo, detectPlatform: detectPlatform, hueColor: hueColor,
+      emptyFilters: emptyFilters, filterVideos: filterVideos, sortVideos: sortVideos, groupByCategory: groupByCategory,
+      countLabel: countLabel, plural: plural, uniqSorted: uniqSorted, fileTree: fileTree, jobSteps: jobSteps };
+  }
+})();
