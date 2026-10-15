@@ -139,7 +139,7 @@ def test_equipe_nao_recebe_marcador_de_admin_no_body():
 # ── páginas ──────────────────────────────────────────────────────────────────
 # id: (rota, id do card, arquivo js, modais próprios, aba antiga do SPA)
 # _ABERTAS: páginas que a equipe também acessa (as outras são admin-only).
-_ABERTAS = {"transcricoes", "download", "biblioteca", "carrosseis"}
+_ABERTAS = {"transcricoes", "download", "biblioteca", "carrosseis", "videos-salvos"}
 _EXTRAIDAS = {
     "enviar": ("/enviar", "card-send", "js/pages/enviar.js", [], "send"),
     "transcricoes": ("/transcricoes", "card-transcriptions", "js/pages/transcricoes.js",
@@ -155,6 +155,7 @@ _EXTRAIDAS = {
     "biblioteca": ("/biblioteca", "card-media", "js/pages/biblioteca.js", [], "media"),
     "integracoes": ("/integracoes", "card-api", "js/pages/integracoes.js", ["integ-secret-overlay"], "api"),
     "carrosseis": ("/carrosseis", "card-carousel", "js/pages/carrosseis.js", [], "carousel"),
+    "videos-salvos": ("/videos-salvos", "card-saved", "js/pages/videos-salvos.js", [], "saved"),
 }
 _IDS_EXTRAIDAS = sorted(_EXTRAIDAS)
 

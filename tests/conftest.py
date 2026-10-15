@@ -1,4 +1,4 @@
-"""Proteções da suíte para os dados reais do app (.whisper_data/carousels).
+"""Proteções da suíte para os dados reais do app (.whisper_data/carousels e /videos).
 
 Jobs de carrossel rodam em threads. Se um teste terminar com um job ainda rodando, a
 fixture devolve o caminho de dados para o real e o job grava lá. Por isso:
@@ -10,14 +10,30 @@ import time
 
 import pytest
 
-_REAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".whisper_data", "carousels")
+_DADOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".whisper_data")
+_REAL = os.path.join(_DADOS, "carousels")
+_REAL_VIDEOS = os.path.join(_DADOS, "videos")
 
 
-def _listar():
+def _listar(pasta=_REAL):
     try:
-        return set(os.listdir(_REAL))
+        return set(os.listdir(pasta))
     except OSError:
         return set()
+
+
+def _assinatura_videos():
+    """Nome, tamanho e mtime de tudo em .whisper_data/videos (banco e mídia)."""
+    out = set()
+    for raiz, _dirs, arquivos in os.walk(_REAL_VIDEOS):
+        for f in arquivos:
+            p = os.path.join(raiz, f)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            out.add((os.path.relpath(p, _REAL_VIDEOS), st.st_size, st.st_mtime))
+    return out
 
 
 def _esperar_jobs(timeout=20.0):
@@ -43,7 +59,10 @@ def _jobs_terminam_antes_do_teardown():
 @pytest.fixture(autouse=True, scope="session")
 def _dados_reais_intocados():
     antes = _listar()
+    antes_videos = _assinatura_videos()
     yield
     _esperar_jobs()
     novos = _listar() - antes
     assert not novos, f"a suíte gravou na pasta real de carrosséis: {sorted(novos)}"
+    mudou = _assinatura_videos() ^ antes_videos
+    assert not mudou, f"a suíte mexeu na pasta real de Vídeos salvos: {sorted(mudou)[:5]}"
