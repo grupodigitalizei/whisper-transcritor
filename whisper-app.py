@@ -72,6 +72,9 @@ from carousel import config as carousel_config, store as carousel_store, jobs as
                      usage as carousel_usage, script as carousel_script
 from carousel.create import run_create as _carousel_run_create
 from carousel.schema import CarouselUpdate, valid_cid as _carousel_valid_cid
+import videos                                      # aba Vídeos salvos (pacote próprio, banco SQLite)
+from videos import db as videos_db, repo as videos_repo, markdown as videos_md, \
+                   pipeline as videos_pipeline
 from fastapi import APIRouter, Depends, FastAPI, File, Header, Query, UploadFile, HTTPException, Form, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse, \
                               RedirectResponse, Response
@@ -110,6 +113,7 @@ TEMPLATES_DIR = os.path.join(SCRIPT_DIR, "templates")
 LOGIN_FILE   = os.path.join(SCRIPT_DIR, "login.html")
 STATIC_DIR   = os.path.join(SCRIPT_DIR, "static")
 CAROUSELS_DIR = os.path.join(DATA_DIR, "carousels")
+VIDEOS_DIR   = os.path.join(DATA_DIR, "videos")
 
 # O .env (chaves da Anthropic/Gamma etc.) é lido AQUI, antes de qualquer leitura
 # de os.environ abaixo. Não sobrescreve variáveis já definidas no ambiente.
@@ -1478,6 +1482,15 @@ async def _lifespan(_app: FastAPI):
         carousel_identities.migrate_embedded()
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
         print(f"[carrosséis] não inicializou: {type(exc).__name__}")
+    # Vídeos salvos: banco SQLite (cria/migra as tabelas), categorias iniciais e
+    # o que ficou "processando" no último desligamento vira erro com "Tentar de novo".
+    try:
+        _configure_videos()
+        videos_db.set_base_dir(VIDEOS_DIR)
+        videos_repo.seed_categories()
+        videos_repo.reset_stale()
+    except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
+        print(f"[vídeos salvos] não inicializou: {type(exc).__name__}: {exc}")
     yield
     subscriptions.stop_poller()
     try:
@@ -1508,6 +1521,7 @@ _PAGES = {
     "biblioteca": ("/biblioteca", "Biblioteca de Mídia", False, "biblioteca"),
     "integracoes": ("/integracoes", "API e Integrações", True, "integracoes"),
     "carrosseis": ("/carrosseis", "Carrosséis", False, "carrosseis"),
+    "videos-salvos": ("/videos-salvos", "Vídeos salvos", False, "videos-salvos"),
     "admin-ia": ("/admin/ia", "Configurações de IA", True, "admin-ia"),
 }
 # Aba do antigo SPA -> página que a substituiu. O nav usa a rota limpa e o
@@ -1516,7 +1530,7 @@ _TAB_TO_PAGE = {"send": "enviar", "transcriptions": "transcricoes", "public": "p
                 "storage": "armazenamento", "compress": "comprimir",
                 "subs": "assinaturas", "social": "redes-sociais",
                 "advanced": "download", "media": "biblioteca", "api": "integracoes",
-                "carousel": "carrosseis"}
+                "carousel": "carrosseis", "saved": "videos-salvos"}
 # Quem não é admin e abre uma página admin-only é levado para cá (as APIs
 # continuam respondendo 403; o redirect só evita um beco sem saída na tela).
 _PAGE_FALLBACK = "/transcricoes"
@@ -1543,6 +1557,8 @@ _NAV_ICONS = {
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>'),
     'carousel': (
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>'),
+    'saved': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>'),
     'storage': (
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>'),
     'compress': (
@@ -1560,6 +1576,7 @@ _NAV = [
         _nav_item("send", "Enviar", "card-send", True),
         _nav_item("transcriptions", "Transcrições", "card-transcriptions"),
         _nav_item("public", "Transcrições Públicas", "card-transcriptions", True),
+        _nav_item("saved", "Vídeos salvos", "card-saved"),
         _nav_item("media", "Biblioteca de Mídia", "card-media"),
     ]},
     {"label": "Trazer conteúdo", "empty_for_public": False, "items": [
@@ -1675,7 +1692,8 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
 _QUERY_KEY_NAMES = ("api_key", "access_token", "token", "key")
 _V1_CREATE_PATHS = {"/api/v1/transcriptions", "/api/v1/transcriptions/from-url"}
 _BEARER_FORBIDDEN_PREFIXES = ("/api/auth/", "/api/integracoes/", "/api/admin/ia",
-                              "/api/carousel")   # cobre também -share e -identities
+                              "/api/carousel",   # cobre também -share e -identities
+                              "/api/videos-salvos")
 _COOKIE_ADMIN_ONLY_PREFIXES = ("/api/v1/", "/api/integracoes/")
 
 def _query_tem_chave(params) -> bool:
@@ -7448,6 +7466,465 @@ app.include_router(_car_router)
 app.include_router(_car_share_router)
 app.include_router(_car_ident_router)
 app.include_router(_car_admin_router)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  VÍDEOS SALVOS — reels do IG/TikTok/FB transcritos e organizados
+# ═══════════════════════════════════════════════════════════════
+# Dados no banco SQLite de videos/ (.whisper_data/videos/videos.db), arquivos de
+# cada vídeo em .whisper_data/videos/media/<id>/ e um .md por vídeo na pasta da
+# biblioteca. Admin e equipe usam (cada papel vê os próprios vídeos e coleções;
+# o admin vê todos). Categorias e configurações do módulo: só o admin edita.
+_VS_MAX_PROCESSING = 3          # links processando ao mesmo tempo, por papel
+_vs_job_owner: dict = {}
+
+
+def _videos_download(url, dest):
+    """Adaptador do download para o pacote videos (o pacote segura o _download_sem)."""
+    if not SOCIAL_MULTI_OK:
+        raise RuntimeError("O download de redes sociais não está disponível nesta instalação.")
+    res = social_medialink.download_all(url, dest=dest, audio_only=False,
+                                        extras={"metadata": True})
+    files = [f for f in (res.get("files") or [res.get("file")]) if f and os.path.isfile(f)]
+    row = res.get("row") or {}
+    return {"files": files, "title": res.get("title") or row.get("title") or "",
+            "caption": row.get("caption") or "", "author": _videos_author(dest, row),
+            "duration": row.get("duration_s") or 0}
+
+
+def _videos_author(dest, row) -> str:
+    """@ do perfil. No Instagram o uploader_id do yt-dlp é numérico; o nome de usuário
+    vem em `channel` no .info.json gravado ao lado do vídeo."""
+    info = {}
+    try:
+        for f in os.listdir(dest):
+            if f.endswith(".info.json"):
+                with open(os.path.join(dest, f), encoding="utf-8") as fh:
+                    info = json.load(fh) or {}
+                break
+    except (OSError, ValueError):
+        info = {}
+    for cand in (info.get("channel"), info.get("uploader_id"), row.get("username"), info.get("uploader")):
+        c = str(cand or "").strip().lstrip("@")
+        if c and not c.isdigit() and " " not in c:
+            return c
+    return str(row.get("username") or "").strip()
+
+
+def _configure_videos() -> None:
+    videos.configure(download=_videos_download, validate_url=_carousel_validate_url,
+                     download_sem=_download_sem)
+
+
+def _vs_owner_filter(role: str):
+    """None = todos (admin)."""
+    return None if role == auth.ROLE_ADMIN else role
+
+
+def _vs_video_or_404(vid: int, request: Request) -> dict:
+    role = _role_of(request)
+    v = videos_repo.get_video(vid)
+    if v is None or (role != auth.ROLE_ADMIN and v["owner"] != role):
+        raise HTTPException(404, "Vídeo não encontrado.")
+    return v
+
+
+def _vs_collection_or_404(col_id: int, request: Request) -> None:
+    if videos_repo.collection_owner(col_id) != _role_of(request):
+        raise HTTPException(404, "Coleção não encontrada.")
+
+
+def _vs_invalid(e: Exception):
+    raise HTTPException(400, str(e)) from None
+
+
+def _vs_sync_md(vid: int) -> None:
+    """Regrava o .md depois de uma mudança; falha de disco não desfaz a mudança no banco."""
+    try:
+        videos_md.sync(vid)
+    except Exception as exc:   # noqa: BLE001
+        print(f"[vídeos salvos] .md do vídeo {vid} não foi gravado: {type(exc).__name__}")
+
+
+def _vs_ai_status() -> dict:
+    st = carousel_ai.status()
+    return {"text": st.get("text") or {}, "transcribe": st.get("transcribe") or {}}
+
+
+def _vs_start_job(kind: str, vid: int, role: str, target) -> str:
+    jid = carousel_jobs.start(kind, target, carousel_id=f"video-{vid}")
+    _vs_job_owner[jid] = role
+    with videos_db.write() as c:
+        c.execute("UPDATE videos SET job_id = ? WHERE id = ?", (jid, vid))
+    return jid
+
+
+def _vs_count_processing(role: str) -> int:
+    return sum(1 for v in videos_repo.list_videos(role) if v["state"] == "processing")
+
+
+class VSAdd(BaseModel):
+    url: str = Field(..., max_length=2000)
+
+
+class VSPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: "str | None" = None
+    favorite: "bool | None" = None
+    is_new: "bool | None" = None
+    title: "str | None" = Field(None, max_length=200)
+    category_id: "int | str | None" = None
+
+
+class VSCategory(BaseModel):
+    name: str = Field(..., max_length=120)
+    description: str = Field("", max_length=1000)
+    hue: "int | None" = Field(None, ge=0, le=360)
+
+
+class VSCategoryPatch(BaseModel):
+    name: "str | None" = Field(None, max_length=120)
+    description: "str | None" = Field(None, max_length=1000)
+    hue: "int | None" = Field(None, ge=0, le=360)
+
+
+class VSCategoryRestore(BaseModel):
+    category: dict
+    video_ids: list = []
+
+
+class VSCollection(BaseModel):
+    name: str = Field(..., max_length=120)
+
+
+class VSSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prompt: "str | None" = Field(None, max_length=4000)
+    language: "str | None" = Field(None, max_length=10)
+    storage_path: "str | None" = Field(None, max_length=1000)
+    file_pattern: "str | None" = Field(None, max_length=300)
+
+
+_vs_router = APIRouter(prefix="/api/videos-salvos")
+
+
+@_vs_router.get("")
+async def api_vs_bootstrap(request: Request):
+    """Tudo o que a tela precisa para abrir: vídeos (sem transcrição), categorias,
+    coleções do papel, status da IA e, para o admin, as configurações."""
+    role = _role_of(request)
+
+    def _ler():
+        return {
+            "videos": videos_repo.list_videos(_vs_owner_filter(role)),
+            "categories": videos_repo.list_categories(),
+            "collections": videos_repo.list_collections(role),
+            "settings": videos_repo.get_settings() if role == auth.ROLE_ADMIN else None,
+            "ai": _vs_ai_status(),
+            "role": "admin" if role == auth.ROLE_ADMIN else "public",
+        }
+    return await run_in_threadpool(_ler)
+
+
+@_vs_router.get("/search")
+async def api_vs_search(request: Request, q: str = Query("", max_length=200)):
+    role = _role_of(request)
+    hits = await run_in_threadpool(videos_repo.search, _vs_owner_filter(role), q)
+    return {"q": q, "hits": {str(k): v for k, v in hits.items()}}
+
+
+@_vs_router.post("")
+async def api_vs_add(body: VSAdd, request: Request):
+    role = _role_of(request)
+    url = (body.url or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        url = "https://" + url
+    if videos_repo.detect_platform(url) is None:
+        raise HTTPException(400, "Cole um link do Instagram, TikTok ou Facebook.")
+    try:
+        _carousel_validate_url(url)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    existente = videos_repo.find_by_key(role, videos_repo.url_key(url))
+    if existente is not None:
+        return JSONResponse({"detail": "Este vídeo já está na sua biblioteca.",
+                             "video_id": existente, "duplicate": True}, status_code=409)
+    if _vs_count_processing(role) >= _VS_MAX_PROCESSING:
+        raise HTTPException(429, "Já há vídeos sendo processados. Espere um terminar.")
+    try:
+        vid = videos_repo.create_processing(role, url)
+    except videos_repo.Duplicate as e:
+        return JSONResponse({"detail": "Este vídeo já está na sua biblioteca.",
+                             "video_id": e.video_id, "duplicate": True}, status_code=409)
+    except videos_repo.Invalid as e:
+        _vs_invalid(e)
+    jid = _vs_start_job("video", vid, role,
+                        lambda job: videos_pipeline.run(job, vid, url, role))
+    return {"video_id": vid, "job_id": jid}
+
+
+@_vs_router.get("/jobs/{job_id}")
+async def api_vs_job(job_id: str, request: Request):
+    role = _role_of(request)
+    j = carousel_jobs.get(job_id)
+    if not j or (role != auth.ROLE_ADMIN and _vs_job_owner.get(job_id) != role) \
+            or not str(j.get("carousel_id") or "").startswith("video-"):
+        raise HTTPException(404, "Tarefa não encontrada.")
+    return {k: j.get(k) for k in ("id", "status", "steps", "sub", "elapsed", "error",
+                                  "warnings", "result")}
+
+
+@_vs_router.post("/jobs/{job_id}/cancel")
+async def api_vs_job_cancel(job_id: str, request: Request):
+    role = _role_of(request)
+    j = carousel_jobs.get(job_id)
+    if not j or (role != auth.ROLE_ADMIN and _vs_job_owner.get(job_id) != role) \
+            or not str(j.get("carousel_id") or "").startswith("video-"):
+        raise HTTPException(404, "Tarefa não encontrada.")
+    return {"ok": bool(carousel_jobs.cancel(job_id))}
+
+
+@_vs_router.get("/library.md")
+async def api_vs_library_md(request: Request):
+    role = _role_of(request)
+    texto = await run_in_threadpool(videos_md.library_md, _vs_owner_filter(role))
+    return Response(texto, media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="library.md"'})
+
+
+# ── categorias (leitura: todos; escrita: admin) ────────────────
+@_vs_router.post("/categories")
+async def api_vs_cat_create(body: VSCategory, request: Request):
+    _require_admin(request)
+    try:
+        return videos_repo.create_category(body.name, body.description, body.hue)
+    except videos_repo.Invalid as e:
+        _vs_invalid(e)
+
+
+@_vs_router.patch("/categories/{cat_id}")
+async def api_vs_cat_update(cat_id: int, body: VSCategoryPatch, request: Request):
+    _require_admin(request)
+    try:
+        cat = videos_repo.update_category(cat_id, body.name, body.description, body.hue)
+    except videos_repo.NotFound:
+        raise HTTPException(404, "Categoria não encontrada.") from None
+    except videos_repo.Invalid as e:
+        _vs_invalid(e)
+    if body.name is not None:
+        await run_in_threadpool(videos_md.sync_all)     # {category} pode estar no caminho
+    return cat
+
+
+@_vs_router.delete("/categories/{cat_id}")
+async def api_vs_cat_delete(cat_id: int, request: Request):
+    _require_admin(request)
+    try:
+        out = videos_repo.delete_category(cat_id)
+    except videos_repo.NotFound:
+        raise HTTPException(404, "Categoria não encontrada.") from None
+    for vid in out["video_ids"]:
+        await run_in_threadpool(_vs_sync_md, vid)
+    return out
+
+
+@_vs_router.post("/categories/restore")
+async def api_vs_cat_restore(body: VSCategoryRestore, request: Request):
+    _require_admin(request)
+    try:
+        cat = videos_repo.restore_category(body.category, body.video_ids)
+    except videos_repo.Invalid as e:
+        _vs_invalid(e)
+    for vid in body.video_ids:
+        if str(vid).isdigit():
+            await run_in_threadpool(_vs_sync_md, int(vid))
+    return cat
+
+
+# ── coleções (por papel) ───────────────────────────────────────
+@_vs_router.post("/collections")
+async def api_vs_col_create(body: VSCollection, request: Request):
+    try:
+        return videos_repo.create_collection(_role_of(request), body.name)
+    except videos_repo.Invalid as e:
+        _vs_invalid(e)
+
+
+@_vs_router.patch("/collections/{col_id}")
+async def api_vs_col_rename(col_id: int, body: VSCollection, request: Request):
+    _vs_collection_or_404(col_id, request)
+    try:
+        videos_repo.rename_collection(col_id, body.name)
+    except videos_repo.Invalid as e:
+        _vs_invalid(e)
+    return {"ok": True}
+
+
+@_vs_router.delete("/collections/{col_id}")
+async def api_vs_col_delete(col_id: int, request: Request):
+    _vs_collection_or_404(col_id, request)
+    videos_repo.delete_collection(col_id)
+    return {"ok": True}
+
+
+@_vs_router.put("/collections/{col_id}/videos/{vid}")
+async def api_vs_col_add(col_id: int, vid: int, request: Request):
+    _vs_collection_or_404(col_id, request)
+    _vs_video_or_404(vid, request)
+    videos_repo.set_in_collection(col_id, vid, True)
+    await run_in_threadpool(_vs_sync_md, vid)
+    return {"ok": True}
+
+
+@_vs_router.delete("/collections/{col_id}/videos/{vid}")
+async def api_vs_col_remove(col_id: int, vid: int, request: Request):
+    _vs_collection_or_404(col_id, request)
+    _vs_video_or_404(vid, request)
+    videos_repo.set_in_collection(col_id, vid, False)
+    await run_in_threadpool(_vs_sync_md, vid)
+    return {"ok": True}
+
+
+# ── configurações do módulo (admin) ────────────────────────────
+@_vs_router.get("/settings")
+async def api_vs_settings(request: Request):
+    _require_admin(request)
+    settings = videos_repo.get_settings()
+    arvore = await run_in_threadpool(videos_md.file_tree, None)
+    return {"settings": settings, "storage_root": videos_md.storage_root(settings),
+            "files": arvore["files"], "ai": _vs_ai_status()}
+
+
+@_vs_router.put("/settings")
+async def api_vs_settings_save(body: VSSettings, request: Request):
+    _require_admin(request)
+    antes = videos_repo.get_settings()
+    raiz_antiga = videos_md.storage_root(antes)
+    patch = body.model_dump(exclude_none=True)
+    if "storage_path" in patch and patch["storage_path"].strip():
+        alvo = os.path.abspath(os.path.expanduser(patch["storage_path"].strip()))
+        try:
+            os.makedirs(alvo, exist_ok=True)
+            ok = os.access(alvo, os.W_OK)
+        except OSError:
+            ok = False
+        if not ok:
+            raise HTTPException(400, "Não consigo gravar nessa pasta do servidor.")
+    try:
+        novo = videos_repo.save_settings(patch)
+    except videos_repo.Invalid as e:
+        _vs_invalid(e)
+    mudou_caminho = (videos_md.storage_root(novo) != raiz_antiga
+                     or novo["file_pattern"] != antes["file_pattern"])
+    movidos = 0
+    if mudou_caminho:
+        movidos = await run_in_threadpool(videos_md.sync_all, novo, raiz_antiga)
+    return {"settings": novo, "storage_root": videos_md.storage_root(novo), "rewritten": movidos}
+
+
+# ── um vídeo ───────────────────────────────────────────────────
+@_vs_router.get("/{vid}")
+async def api_vs_get(vid: int, request: Request):
+    v = _vs_video_or_404(vid, request)
+    out = await run_in_threadpool(videos_md.render, vid)
+    v["markdown"] = out[0] if out else ""
+    v["md_rel"] = out[2] if out else ""
+    v.pop("video_file", None)
+    v["has_video"] = bool(videos_repo.get_video(vid).get("video_file"))
+    return v
+
+
+@_vs_router.patch("/{vid}")
+async def api_vs_patch(vid: int, body: VSPatch, request: Request):
+    _vs_video_or_404(vid, request)
+    try:
+        videos_repo.patch_video(vid, body.model_dump(exclude_unset=True))
+    except videos_repo.NotFound:
+        raise HTTPException(404, "Vídeo não encontrado.") from None
+    except videos_repo.Invalid as e:
+        _vs_invalid(e)
+    campos = body.model_dump(exclude_unset=True)
+    if set(campos) - {"is_new"}:
+        await run_in_threadpool(_vs_sync_md, vid)
+    return {"ok": True}
+
+
+@_vs_router.delete("/{vid}")
+async def api_vs_delete(vid: int, request: Request):
+    v = _vs_video_or_404(vid, request)
+    if v["state"] == "processing" and v.get("job_id"):
+        carousel_jobs.cancel(v["job_id"])
+    apagado = videos_repo.delete_video(vid)
+    if apagado:
+        videos_md.remove_for(apagado.get("md_path"))
+        videos_pipeline.remove_media(vid)
+    return {"ok": True}
+
+
+@_vs_router.post("/{vid}/retry")
+async def api_vs_retry(vid: int, request: Request):
+    """Vídeo em erro: roda o pipeline inteiro de novo (mesmo id, mesmo link)."""
+    v = _vs_video_or_404(vid, request)
+    if v["state"] == "processing":
+        raise HTTPException(409, "Este vídeo já está sendo processado.")
+    if v["state"] != "error":
+        raise HTTPException(409, "Só um vídeo com erro pode ser processado de novo.")
+    videos_repo.set_state(vid, "processing")
+    jid = _vs_start_job("video", vid, v["owner"],
+                        lambda job: videos_pipeline.run(job, vid, v["url"], v["owner"]))
+    return {"video_id": vid, "job_id": jid}
+
+
+@_vs_router.post("/{vid}/reanalyze")
+async def api_vs_reanalyze(vid: int, request: Request):
+    """Refaz só a análise pela IA (resumo, categoria, tags, texto na tela) e o .md."""
+    v = _vs_video_or_404(vid, request)
+    if v["state"] != "ready":
+        raise HTTPException(409, "O vídeo precisa estar pronto para ser analisado de novo.")
+    if v.get("job_id") and (carousel_jobs.get(v["job_id"]) or {}).get("status") == "running":
+        raise HTTPException(409, "Já há uma análise em andamento.")
+    jid = _vs_start_job("video-reanalyze", vid, v["owner"],
+                        lambda job: videos_pipeline.run_reanalyze(job, vid, v["owner"]))
+    return {"video_id": vid, "job_id": jid}
+
+
+@_vs_router.get("/{vid}/frames/{name}")
+async def api_vs_frame(vid: int, name: str, request: Request):
+    _vs_video_or_404(vid, request)
+    if not re.fullmatch(r"frame-\d{2}\.jpg", name):
+        raise HTTPException(404, "Frame não encontrado.")
+    path = videos_pipeline.frame_path(vid, name)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Frame não encontrado.")
+    return FileResponse(path, media_type="image/jpeg",
+                        headers={"Cache-Control": "private, max-age=86400"})
+
+
+@_vs_router.get("/{vid}/video")
+async def api_vs_video(vid: int, request: Request):
+    v = _vs_video_or_404(vid, request)
+    nome = videos_repo.get_video(vid).get("video_file") or ""
+    if not re.fullmatch(r"video\.(mp4|mov|webm|mkv|m4v)", nome):
+        raise HTTPException(404, "Vídeo não disponível.")
+    path = os.path.join(videos_pipeline.media_dir(vid), nome)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Vídeo não disponível.")
+    return FileResponse(path, headers={"Cache-Control": "private, max-age=3600"})
+
+
+@_vs_router.get("/{vid}/markdown")
+async def api_vs_markdown(vid: int, request: Request):
+    _vs_video_or_404(vid, request)
+    out = await run_in_threadpool(videos_md.render, vid)
+    if not out:
+        raise HTTPException(404, "Vídeo não encontrado.")
+    texto, _abs, rel = out
+    nome = os.path.basename(rel) or f"video-{vid}.md"
+    return Response(texto, media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(nome)}"})
+
+
+app.include_router(_vs_router)
 
 # ── Entry point ────────────────────────────────────────────────
 # ── API pública v1: registro de jobs e gancho de webhook ───────

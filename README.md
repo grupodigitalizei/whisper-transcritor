@@ -334,6 +334,35 @@ status ("ego lite conectado") no topo da aba.
 
 ---
 
+## 🔖 Vídeos salvos
+
+Biblioteca de reels do **Instagram, TikTok e Facebook**: cole o link e o app
+baixa o vídeo, transcreve (Whisper), captura 6 frames-chave e manda transcrição
++ frames para a IA de texto (Claude), que escreve título e resumo, lê o texto
+da tela, extrai ferramentas e links, cria tags e escolhe a categoria pelas
+descrições da página **Categorias**. Cada vídeo também vira um `.md` com
+metadados no topo.
+
+- **Página:** `/videos-salvos` (admin e equipe; cada papel vê os próprios
+  vídeos e coleções, o admin vê todos). Seções: Biblioteca, Favoritos,
+  Coleções, Categorias e Configurações (só admin).
+- **IA:** usa as chaves e modelos de **Configurações de IA** (`/admin/ia`). O
+  custo entra no relatório de uso como "Vídeos salvos — análise" e
+  "Vídeos salvos — transcrição". Sem chave de texto, o vídeo é salvo com
+  transcrição e frames, e o botão **Analisar de novo** roda a análise depois.
+- **Banco:** SQLite em `.whisper_data/videos/videos.db` (criado e migrado no
+  boot, `PRAGMA user_version`). Tabelas: `categories`, `videos`, `video_tags`,
+  `video_tools`, `transcript_lines`, `video_frames`, `ocr_lines`,
+  `video_links`, `collections`, `collection_items`, `settings`.
+- **Arquivos:** vídeo e frames em `.whisper_data/videos/media/<id>/`; os `.md`
+  em `.whisper_data/videos/markdown/` (ou na pasta escolhida em
+  Configurações, com o padrão `{category}/{date}-{slug}.md`).
+- **Código:** pacote `videos/` (`db.py`, `repo.py`, `pipeline.py`,
+  `analyze.py`, `markdown.py`) e rotas `/api/videos-salvos/*` no
+  `whisper-app.py`.
+
+---
+
 ## 📂 Estrutura do projeto
 
 ```

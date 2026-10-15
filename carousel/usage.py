@@ -32,9 +32,9 @@ DAYS = (7, 30, 90)
 USER_LABELS = {"admin": "Administrador", "public": "Equipe"}
 FEATURES = {
     "text": ["Gerar carrossel", "Ações da aba IA", "Reescrever carrossel", "Legenda",
-             "Capas alternativas", "Teste de prompt"],
+             "Capas alternativas", "Teste de prompt", "Vídeos salvos — análise"],
     "image": ["Fotos na criação", "Gerar imagem no editor"],
-    "transcribe": ["Transcrição de vídeo/áudio"],
+    "transcribe": ["Transcrição de vídeo/áudio", "Vídeos salvos — transcrição"],
 }
 ALL_FEATURES = sorted({f for fs in FEATURES.values() for f in fs})
 WEEKDAYS = ("seg", "ter", "qua", "qui", "sex", "sáb", "dom")
