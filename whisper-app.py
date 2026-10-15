@@ -1612,6 +1612,7 @@ async def _lifespan(_app: FastAPI):
         videos_db.set_base_dir(VIDEOS_DIR)
         videos_repo.seed_categories()
         videos_repo.reset_stale()
+        _vs_dispatch()          # retoma a fila que ficou do último desligamento
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
         print(f"[vídeos salvos] não inicializou: {type(exc).__name__}: {exc}")
     yield
@@ -7891,8 +7892,67 @@ def _vs_check_cap(role: str) -> None:
         raise HTTPException(429, "Já há vídeos sendo processados. Espere um terminar.")
 
 
+# ── Fila de processamento ──────────────────────────────────────
+# Links entram como "queued"; o despachante passa para "processing" enquanto o
+# papel tiver vaga (_VS_MAX_PROCESSING ao mesmo tempo) e chama de novo sempre que
+# um vídeo termina. Assim dá para colar 30 links de uma vez sem estourar o teto
+# de downloads/transcrições/IA nem precisar ficar reenviando.
+_VS_MAX_QUEUE = 200            # fila + processando, por papel
+_VS_BATCH_MAX = 50             # links por envio em lote
+_vs_dispatch_lock = threading.Lock()
+
+
+def _vs_start_pipeline(vid: int, url: str, owner: str) -> str:
+    def _target(job):
+        try:
+            return videos_pipeline.run(job, vid, url, owner)
+        finally:
+            # o vídeo já saiu de "processing": abre a vaga para o próximo da fila.
+            # Roda aqui, dentro do job, e não numa thread solta: quem espera o job
+            # (desligamento, testes) também espera o despacho.
+            _vs_dispatch(owner)
+    return _vs_start_job("video", vid, owner, _target)
+
+
+def _vs_dispatch(owner: "str | None" = None) -> None:
+    """Põe para rodar os próximos da fila enquanto houver vaga. Nunca levanta."""
+    try:
+        with _vs_dispatch_lock:
+            donos = [owner] if owner else videos_repo.owners_with_queue()
+            for dono in donos:
+                vagas = _VS_MAX_PROCESSING - _vs_count_processing(dono)
+                for item in videos_repo.next_queued(dono, vagas):
+                    if not videos_repo.claim(item["id"]):
+                        continue
+                    try:
+                        _vs_start_pipeline(item["id"], item["url"], dono)
+                    except Exception as exc:   # noqa: BLE001 — não deixa preso em "processing"
+                        videos_repo.set_state(item["id"], "error",
+                                              f"Não deu para começar: {type(exc).__name__}")
+    except Exception as exc:   # noqa: BLE001 — o despachante não pode derrubar a rota
+        print(f"[vídeos salvos] despachante falhou: {type(exc).__name__}: {exc}")
+
+
+def _vs_room(role: str) -> int:
+    c = videos_repo.queue_counts(role)
+    return max(0, _VS_MAX_QUEUE - c["queued"] - c["processing"])
+
+
+def _vs_norm_url(raw: str) -> str:
+    url = (raw or "").strip().rstrip(").,;'\"]>")
+    if url and not url.lower().startswith(("http://", "https://")):
+        url = "https://" + url
+    return url
+
+
 class VSAdd(BaseModel):
     url: str = Field(..., max_length=2000)
+
+
+class VSBatch(BaseModel):
+    urls: list[str] = Field(..., min_length=1, max_length=50)
+    collection_id: "int | None" = None
+    new_collection: "str | None" = Field(None, max_length=120)
 
 
 class VSPatch(BaseModel):
@@ -7977,17 +8037,108 @@ async def api_vs_add(body: VSAdd, request: Request):
     if existente is not None:
         return JSONResponse({"detail": "Este vídeo já está na sua biblioteca.",
                              "video_id": existente, "duplicate": True}, status_code=409)
-    _vs_check_cap(role)
+    if _vs_room(role) <= 0:
+        raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
     try:
-        vid = videos_repo.create_processing(role, url)
+        vid = videos_repo.create_processing(role, url, state="queued")
     except videos_repo.Duplicate as e:
         return JSONResponse({"detail": "Este vídeo já está na sua biblioteca.",
                              "video_id": e.video_id, "duplicate": True}, status_code=409)
     except videos_repo.Invalid as e:
         _vs_invalid(e)
-    jid = _vs_start_job("video", vid, role,
-                        lambda job: videos_pipeline.run(job, vid, url, role))
-    return {"video_id": vid, "job_id": jid}
+    _vs_dispatch(role)
+    v = videos_repo.get_video(vid) or {}
+    return {"video_id": vid, "job_id": v.get("job_id") if v.get("state") == "processing" else None,
+            "queued": v.get("state") == "queued"}
+
+
+@_vs_router.post("/batch")
+async def api_vs_batch(body: VSBatch, request: Request):
+    """Vários links de uma vez: cada um vira um vídeo na fila e é baixado,
+    transcrito, lido pela IA e categorizado na sua vez. Opcionalmente todos
+    (inclusive os que já estavam na biblioteca) entram numa coleção."""
+    role = _role_of(request)
+    # coleção primeiro: erro aqui não pode deixar metade dos links na fila
+    col_id = None
+    if body.new_collection and body.new_collection.strip():
+        nome = body.new_collection.strip()
+        existente = next((c for c in videos_repo.list_collections(role)
+                          if c["name"].lower() == nome.lower()), None)
+        if existente:
+            col_id = existente["id"]
+        else:
+            try:
+                col_id = videos_repo.create_collection(role, nome)["id"]
+            except videos_repo.Invalid as e:
+                _vs_invalid(e)
+    elif body.collection_id is not None:
+        _vs_collection_or_404(body.collection_id, request)
+        col_id = body.collection_id
+
+    vistos: dict = {}
+    pedidos = []
+    for raw in body.urls:
+        url = _vs_norm_url(raw)
+        if not url:
+            continue
+        if videos_repo.detect_platform(url) is None:
+            pedidos.append({"url": raw, "status": "invalid",
+                            "detail": "Não é um link do Instagram, TikTok ou Facebook."})
+            continue
+        chave = videos_repo.url_key(url)
+        if chave in vistos:
+            continue                                   # repetido no mesmo envio
+        vistos[chave] = True
+        pedidos.append({"url": url, "status": "pending", "key": chave})
+
+    def _validar(itens):                               # DNS fora do loop async
+        for it in itens:
+            if it["status"] != "pending":
+                continue
+            try:
+                _carousel_validate_url(it["url"])
+            except ValueError as e:
+                it.update(status="invalid", detail=str(e))
+    await run_in_threadpool(_validar, pedidos)
+
+    vaga = _vs_room(role)
+    criados = []
+    for it in pedidos:
+        if it["status"] != "pending":
+            continue
+        existente = videos_repo.find_by_key(role, it["key"])
+        if existente is not None:
+            it.update(status="duplicate", video_id=existente,
+                      detail="Já estava na sua biblioteca.")
+            continue
+        if vaga <= 0:
+            it.update(status="full", detail=f"Fila cheia ({_VS_MAX_QUEUE}). Envie de novo depois.")
+            continue
+        try:
+            vid = videos_repo.create_processing(role, it["url"], state="queued")
+        except videos_repo.Duplicate as e:
+            it.update(status="duplicate", video_id=e.video_id, detail="Já estava na sua biblioteca.")
+            continue
+        except videos_repo.Invalid as e:
+            it.update(status="invalid", detail=str(e))
+            continue
+        vaga -= 1
+        criados.append(vid)
+        it.update(status="queued", video_id=vid)
+
+    if col_id is not None:
+        for it in pedidos:
+            if it.get("video_id"):
+                videos_repo.set_in_collection(col_id, it["video_id"], True)
+                if it["status"] == "duplicate":      # já pronto: o .md passa a citar a coleção
+                    await run_in_threadpool(_vs_sync_md, it["video_id"])
+    _vs_dispatch(role)
+    for it in pedidos:
+        it.pop("key", None)
+    return {"results": pedidos, "collection_id": col_id,
+            "queued": sum(1 for it in pedidos if it["status"] == "queued"),
+            "duplicates": sum(1 for it in pedidos if it["status"] == "duplicate"),
+            "invalid": sum(1 for it in pedidos if it["status"] in ("invalid", "full"))}
 
 
 @_vs_router.get("/jobs/{job_id}")
@@ -8206,11 +8357,13 @@ async def api_vs_retry(vid: int, request: Request):
         raise HTTPException(409, "Este vídeo já está sendo processado.")
     if v["state"] != "error":
         raise HTTPException(409, "Só um vídeo com erro pode ser processado de novo.")
-    _vs_check_cap(v["owner"])
-    videos_repo.set_state(vid, "processing")
-    jid = _vs_start_job("video", vid, v["owner"],
-                        lambda job: videos_pipeline.run(job, vid, v["url"], v["owner"]))
-    return {"video_id": vid, "job_id": jid}
+    if _vs_room(v["owner"]) <= 0:
+        raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
+    videos_repo.set_state(vid, "queued")        # volta para a fila: respeita o teto de vagas
+    _vs_dispatch(v["owner"])
+    nv = videos_repo.get_video(vid) or {}
+    return {"video_id": vid, "job_id": nv.get("job_id") if nv.get("state") == "processing" else None,
+            "queued": nv.get("state") == "queued"}
 
 
 @_vs_router.post("/{vid}/reanalyze")

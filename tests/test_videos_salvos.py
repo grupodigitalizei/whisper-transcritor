@@ -123,14 +123,40 @@ def esperar(job_id):
 
 
 # ── banco ─────────────────────────────────────────────────────────────────
-def test_banco_cria_todas_as_tabelas_na_versao_1():
-    assert db.schema_version() == db.SCHEMA_VERSION == 1
+def test_banco_cria_todas_as_tabelas_na_versao_atual():
+    assert db.schema_version() == db.SCHEMA_VERSION == 2
     with db.read() as c:
         nomes = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"categories", "videos", "video_tags", "video_tools", "transcript_lines", "video_frames",
                 "ocr_lines", "video_links", "collections", "collection_items", "settings"} <= nomes
         assert c.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+
+def test_migracao_v1_para_v2_preserva_dados_e_aceita_fila(tmp_path):
+    """Banco de produção nasceu na v1: a v2 recria a tabela videos (CHECK com
+    "queued") sem perder linhas nem os filhos ligados por chave estrangeira."""
+    db.set_base_dir(tmp_path / "v1")
+    conn = sqlite3.connect(db.db_path())
+    conn.executescript(db._V1)
+    conn.execute("PRAGMA user_version = 1")
+    conn.execute("INSERT INTO videos (owner, url, url_key, platform, state, saved_at, updated_at) "
+                 "VALUES ('admin', 'https://www.instagram.com/p/X1/', 'instagram.com/p/x1', 'ig', 'ready', 1, 1)")
+    conn.execute("INSERT INTO transcript_lines (video_id, idx, start, text) VALUES (1, 0, 0, 'oi')")
+    conn.commit()
+    conn.close()
+    assert db.schema_version() == 2
+    v = repo.get_video(1)
+    assert v["state"] == "ready" and v["url"] == "https://www.instagram.com/p/X1/"
+    with db.read() as c:
+        assert c.execute("SELECT COUNT(*) FROM transcript_lines").fetchone()[0] == 1
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    vid = repo.create_processing("admin", TT, state="queued")
+    assert repo.get_video(vid)["state"] == "queued"
+    repo.delete_video(1)
+    with db.read() as c:
+        assert c.execute("SELECT COUNT(*) FROM transcript_lines").fetchone()[0] == 0
 
 
 def test_banco_mais_novo_que_o_app_e_recusado(tmp_path):
@@ -469,11 +495,148 @@ def test_tentar_de_novo_so_para_video_com_erro(mp4):
     assert repo.get_video(vid)["state"] == "ready"
 
 
-def test_limite_de_processamentos_simultaneos():
+def test_acima_do_teto_o_link_entra_na_fila():
     for i in range(3):
         repo.create_processing("public", f"https://www.tiktok.com/@a/video/{i}")
     st, d = req("public", "POST", "/api/videos-salvos", {"url": "https://www.tiktok.com/@a/video/99"})
+    assert st == 200 and d["queued"] is True and d["job_id"] is None
+    assert repo.get_video(d["video_id"])["state"] == "queued"
+
+
+def test_fila_cheia_recusa(monkeypatch):
+    monkeypatch.setattr(wa, "_VS_MAX_QUEUE", 2)
+    for i in range(2):
+        repo.create_processing("public", f"https://www.tiktok.com/@a/video/{i}", state="queued")
+    st, d = req("public", "POST", "/api/videos-salvos", {"url": "https://www.tiktok.com/@a/video/99"})
     assert st == 429
+
+
+@pytest.fixture
+def preso(monkeypatch):
+    """Pipeline que só termina quando o teste manda: mostra o teto de 3 na prática.
+    Solta tudo no fim, antes do env voltar o banco para a pasta real."""
+    import threading
+    soltar = threading.Event()
+    começados = []
+
+    def run(job, vid, url, owner):
+        começados.append(vid)
+        soltar.wait(20)
+        repo.set_state(vid, "ready")
+    monkeypatch.setattr(wa.videos_pipeline, "run", run)
+    yield soltar, começados
+    soltar.set()
+    from conftest import _esperar_jobs
+    _esperar_jobs()
+
+
+def test_lote_processa_tres_por_vez_e_esvazia_a_fila(preso, monkeypatch):
+    import time
+    soltar, começados = preso
+    urls = [f"https://www.tiktok.com/@a/video/{i}" for i in range(5)]
+    st, r = req("public", "POST", "/api/videos-salvos/batch", {"urls": urls})
+    assert st == 200 and r["queued"] == 5 and r["duplicates"] == 0 and r["invalid"] == 0
+    estados = [repo.get_video(it["video_id"])["state"] for it in r["results"]]
+    assert estados.count("processing") == 3 and estados.count("queued") == 2
+    assert estados[:3] == ["processing"] * 3            # ordem de chegada
+    soltar.set()
+    fim = time.time() + 20
+    while time.time() < fim and any(repo.get_video(it["video_id"])["state"] != "ready" for it in r["results"]):
+        time.sleep(0.05)
+    assert [repo.get_video(it["video_id"])["state"] for it in r["results"]] == ["ready"] * 5
+    assert sorted(começados) == sorted(it["video_id"] for it in r["results"])
+
+
+def test_lote_separa_duplicado_invalido_e_repetido(preso, monkeypatch):
+    preso[0].set()
+    ja = repo.create_processing("public", TT)
+    repo.set_state(ja, "ready")
+    st, r = req("public", "POST", "/api/videos-salvos/batch", {"urls": [
+        TT, "https://youtube.com/watch?v=1", "instagram.com/reel/AbC1/,", IG, IG + "&x=1"]})
+    assert st == 200
+    por = {it["status"]: it for it in r["results"]}
+    assert [it["status"] for it in r["results"]] == ["duplicate", "invalid", "queued", "queued"]
+    assert por["duplicate"]["video_id"] == ja
+    assert r["results"][2]["url"] == "https://instagram.com/reel/AbC1/"
+    assert (r["queued"], r["duplicates"], r["invalid"]) == (2, 1, 1)
+
+
+def test_lote_com_fila_cheia_marca_o_resto(preso, monkeypatch):
+    monkeypatch.setattr(wa, "_VS_MAX_QUEUE", 2)
+    urls = [f"https://www.tiktok.com/@a/video/{i}" for i in range(4)]
+    st, r = req("public", "POST", "/api/videos-salvos/batch", {"urls": urls})
+    assert st == 200 and [it["status"] for it in r["results"]] == ["queued", "queued", "full", "full"]
+
+
+def test_lote_organiza_em_colecao_nova_e_existente(preso, monkeypatch):
+    preso[0].set()
+    ja = repo.create_processing("public", TT)
+    repo.set_state(ja, "ready")
+    st, r = req("public", "POST", "/api/videos-salvos/batch",
+                {"urls": [TT, IG], "new_collection": "Edição"})
+    assert st == 200 and r["collection_id"]
+    col = next(c for c in repo.list_collections("public") if c["id"] == r["collection_id"])
+    assert col["name"] == "Edição" and set(col["video_ids"]) == {it["video_id"] for it in r["results"]}
+    # mesmo nome de novo reaproveita a coleção em vez de criar outra
+    st, r2 = req("public", "POST", "/api/videos-salvos/batch",
+                 {"urls": ["https://www.tiktok.com/@b/video/5"], "new_collection": "edição"})
+    assert st == 200 and r2["collection_id"] == r["collection_id"]
+    assert len(repo.list_collections("public")) == 1
+
+
+def test_lote_nao_usa_colecao_de_outro_papel(preso, monkeypatch):
+    preso[0].set()
+    col = repo.create_collection("admin", "Do admin")
+    st, _ = req("public", "POST", "/api/videos-salvos/batch", {"urls": [TT], "collection_id": col["id"]})
+    assert st == 404
+    assert repo.list_videos("public") == []          # nada entrou na fila antes do erro
+
+
+def test_lote_limites_do_corpo():
+    assert req("public", "POST", "/api/videos-salvos/batch", {"urls": []})[0] == 422
+    urls = [f"https://www.tiktok.com/@a/video/{i}" for i in range(51)]
+    assert req("public", "POST", "/api/videos-salvos/batch", {"urls": urls})[0] == 422
+    assert req(None, "POST", "/api/videos-salvos/batch", {"urls": [TT]})[0] in (401, 403)
+
+
+def test_despachante_no_boot_retoma_a_fila(preso, monkeypatch):
+    soltar, começados = preso
+    ids = [repo.create_processing("admin", f"https://www.tiktok.com/@a/video/{i}", state="queued")
+           for i in range(4)]
+    repo.reset_stale()                                 # fila sobrevive ao reinício
+    assert all(repo.get_video(i)["state"] == "queued" for i in ids)
+    wa._vs_dispatch()
+    assert [repo.get_video(i)["state"] for i in ids] == ["processing"] * 3 + ["queued"]
+    soltar.set()
+
+
+def test_despachante_nao_deixa_preso_se_o_job_nao_comeca(monkeypatch):
+    vid = repo.create_processing("admin", TT, state="queued")
+    def quebra(*a, **k):
+        raise RuntimeError("sem vaga")
+    monkeypatch.setattr(wa, "_vs_start_pipeline", quebra)
+    wa._vs_dispatch("admin")
+    v = repo.get_video(vid)
+    assert v["state"] == "error" and "começar" in v["error"]
+
+
+def test_video_na_fila_pode_ser_tirado(preso, monkeypatch):
+    for i in range(3):
+        repo.create_processing("public", f"https://www.tiktok.com/@a/video/{i}")
+    vid = repo.create_processing("public", TT, state="queued")
+    assert req("public", "DELETE", f"/api/videos-salvos/{vid}")[0] == 200
+    assert repo.get_video(vid) is None
+
+
+def test_tentar_de_novo_sem_vaga_volta_para_a_fila(preso, monkeypatch):
+    for i in range(3):
+        repo.create_processing("public", f"https://www.tiktok.com/@a/video/{i}")
+    vid = repo.create_processing("public", TT)
+    repo.set_state(vid, "error", "x", job_id="velho")
+    st, r = req("public", "POST", f"/api/videos-salvos/{vid}/retry")
+    assert st == 200 and r["queued"] is True and r["job_id"] is None
+    assert repo.get_video(vid)["state"] == "queued"
+    assert repo.claim(vid) and repo.get_video(vid)["job_id"] is None   # não mostra o job antigo
 
 
 def test_custo_da_ia_entra_no_relatorio_com_nome_proprio():
@@ -516,6 +679,7 @@ out.col = m.filterVideos(vids, Object.assign(m.emptyFilters(), {collection: 7}),
 out.az = m.sortVideos(vids, 'title:asc', []).map(v => v.id);
 out.grupos = m.groupByCategory(vids, [{id: 2, name: 'C', hue: 1}]).map(g => g.name);
 out.arvore = m.fileTree('/lib', ['b/x.md', 'a.md']).map(n => n.kind);
+out.links = m.parseLinks('https://www.instagram.com/p/A1/, instagram.com/p/A1\n(https://www.tiktok.com/@x/video/1). lixo https://youtube.com/x;https://fb.watch/abc\n\n');
 console.log(JSON.stringify(out));
 """
     r = subprocess.run(["node", "-e", script, os.path.join(_ROOT, "static", "videos-salvos.js")],
@@ -526,3 +690,7 @@ console.log(JSON.stringify(out));
     assert o["data30"] == [1] and o["semCat"] == [2] and o["hits"] == [2] and o["col"] == [2]
     assert o["az"] == [2, 1] and o["grupos"] == ["C", "Sem categoria"]
     assert o["arvore"] == ["root", "file", "dir", "file"]
+    assert o["links"]["valid"] == [{"url": "https://www.instagram.com/p/A1/", "platform": "ig"},
+                                   {"url": "https://www.tiktok.com/@x/video/1", "platform": "tt"},
+                                   {"url": "https://fb.watch/abc", "platform": "fb"}]
+    assert o["links"]["invalid"] == [{"raw": "lixo"}, {"raw": "https://youtube.com/x"}]

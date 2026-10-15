@@ -317,7 +317,11 @@ def find_by_key(owner: str, key: str) -> int | None:
         return r[0] if r else None
 
 
-def create_processing(owner: str, url: str) -> int:
+def create_processing(owner: str, url: str, state: str = "processing") -> int:
+    """Cria a linha do vídeo. state="queued" põe na fila (entrada em lote); o
+    despachante do app passa para "processing" quando houver vaga."""
+    if state not in ("processing", "queued"):
+        raise Invalid("estado inicial inválido")
     plat = detect_platform(url)
     if plat is None:
         raise Invalid("Não é um link do Instagram, TikTok ou Facebook.")
@@ -328,8 +332,42 @@ def create_processing(owner: str, url: str) -> int:
         if r:
             raise Duplicate(r[0])
         cur = c.execute("INSERT INTO videos(owner, url, url_key, platform, state, saved_at, updated_at) "
-                        "VALUES(?, ?, ?, ?, 'processing', ?, ?)", (owner, url.strip(), key, plat, t, t))
+                        "VALUES(?, ?, ?, ?, ?, ?, ?)", (owner, url.strip(), key, plat, state, t, t))
         return cur.lastrowid
+
+
+# ── Fila ───────────────────────────────────────────────────────────────────
+def queue_counts(owner: str) -> dict:
+    """{"queued": n, "processing": n} do dono."""
+    with db.read() as c:
+        out = {"queued": 0, "processing": 0}
+        for r in c.execute("SELECT state, COUNT(*) FROM videos WHERE owner = ? "
+                           "AND state IN ('queued', 'processing') GROUP BY state", (owner,)):
+            out[r[0]] = r[1]
+        return out
+
+
+def owners_with_queue() -> list[str]:
+    with db.read() as c:
+        return [r[0] for r in c.execute("SELECT DISTINCT owner FROM videos WHERE state = 'queued'")]
+
+
+def next_queued(owner: str, limit: int) -> list[dict]:
+    """Os mais antigos da fila do dono (ordem de chegada)."""
+    if limit <= 0:
+        return []
+    with db.read() as c:
+        return [{"id": r[0], "url": r[1]} for r in c.execute(
+            "SELECT id, url FROM videos WHERE owner = ? AND state = 'queued' "
+            "ORDER BY saved_at, id LIMIT ?", (owner, int(limit)))]
+
+
+def claim(video_id: int) -> bool:
+    """queued → processing de forma atômica: só um despachante consegue."""
+    with db.write() as c:
+        cur = c.execute("UPDATE videos SET state = 'processing', error = NULL, job_id = NULL, "
+                        "updated_at = ? WHERE id = ? AND state = 'queued'", (_now(), video_id))
+        return cur.rowcount == 1
 
 
 def owner_of(video_id: int) -> str | None:
@@ -535,7 +573,8 @@ def delete_video(video_id: int) -> dict | None:
 
 
 def reset_stale(msg: str = "O app foi reiniciado no meio do processamento. Tente de novo.") -> int:
-    """Jobs não sobrevivem ao reinício: o que ficou 'processing' vira erro."""
+    """Jobs não sobrevivem ao reinício: o que ficou 'processing' vira erro.
+    O que estava 'queued' continua na fila e o despachante retoma no boot."""
     with db.write() as c:
         cur = c.execute("UPDATE videos SET state = 'error', error = ?, updated_at = ? "
                         "WHERE state = 'processing'", (msg, _now()))

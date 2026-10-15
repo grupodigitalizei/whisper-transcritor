@@ -5,7 +5,7 @@ uvicorn e dos jobs). Escritas passam por um RLock do processo; WAL deixa as leit
 correrem em paralelo. O esquema evolui por PRAGMA user_version: cada entrada de
 MIGRATIONS leva o banco da versão i para i+1, dentro de uma transação.
 
-Tabelas (versão 1):
+Tabelas (versão 1; a versão 2 acrescenta o estado "queued" em videos):
   categories        categoria global (a IA lê `description` para decidir onde o vídeo entra)
   videos            um reel salvo: dono (papel), link, plataforma, textos da IA, status do
                     usuário (pending/watched/applied), estado do processamento
@@ -167,7 +167,53 @@ CREATE TABLE settings (
 );
 """
 
-MIGRATIONS: list[str] = [_V1]
+# Versão 2: estado "queued" (entrada em lote — vários links esperam a vez na
+# fila). O SQLite não altera CHECK de coluna, então a tabela videos é recriada
+# pelo procedimento oficial (criar nova, copiar, apagar a velha, renomear), com
+# as chaves estrangeiras desligadas durante a troca (ver _migrate).
+_V2 = """
+CREATE TABLE videos_v2 (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner           TEXT    NOT NULL,
+    url             TEXT    NOT NULL,
+    url_key         TEXT    NOT NULL,
+    platform        TEXT    NOT NULL CHECK (platform IN ('ig', 'tt', 'fb')),
+    author          TEXT    NOT NULL DEFAULT '',
+    title           TEXT    NOT NULL DEFAULT '',
+    caption         TEXT    NOT NULL DEFAULT '',
+    summary         TEXT    NOT NULL DEFAULT '',
+    category_id     INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    status          TEXT    NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending', 'watched', 'applied')),
+    favorite        INTEGER NOT NULL DEFAULT 0,
+    is_new          INTEGER NOT NULL DEFAULT 1,
+    duration        REAL    NOT NULL DEFAULT 0,
+    language        TEXT    NOT NULL DEFAULT '',
+    state           TEXT    NOT NULL DEFAULT 'queued'
+                            CHECK (state IN ('queued', 'processing', 'ready', 'error')),
+    error           TEXT,
+    analysis_error  TEXT,
+    job_id          TEXT,
+    video_file      TEXT,
+    md_path         TEXT,
+    saved_at        REAL    NOT NULL,
+    updated_at      REAL    NOT NULL,
+    UNIQUE (owner, url_key)
+);
+INSERT INTO videos_v2 (id, owner, url, url_key, platform, author, title, caption, summary,
+                       category_id, status, favorite, is_new, duration, language, state, error,
+                       analysis_error, job_id, video_file, md_path, saved_at, updated_at)
+    SELECT id, owner, url, url_key, platform, author, title, caption, summary,
+           category_id, status, favorite, is_new, duration, language, state, error,
+           analysis_error, job_id, video_file, md_path, saved_at, updated_at FROM videos;
+DROP TABLE videos;
+ALTER TABLE videos_v2 RENAME TO videos;
+CREATE INDEX idx_videos_owner_saved ON videos(owner, saved_at DESC);
+CREATE INDEX idx_videos_category ON videos(category_id);
+CREATE INDEX idx_videos_queue ON videos(state, saved_at, id)
+"""
+
+MIGRATIONS: list[str] = [_V1, _V2]
 SCHEMA_VERSION = len(MIGRATIONS)
 
 
@@ -184,17 +230,28 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if atual > SCHEMA_VERSION:
         raise RuntimeError(f"Banco de Vídeos salvos na versão {atual}, mais nova que este app "
                            f"({SCHEMA_VERSION}). Atualize o app.")
-    for versao in range(atual, SCHEMA_VERSION):
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            # comando a comando: executescript() faria COMMIT implícito no meio
-            for stmt in _split(MIGRATIONS[versao]):
-                conn.execute(stmt)
-            conn.execute(f"PRAGMA user_version = {versao + 1}")
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+    if atual >= SCHEMA_VERSION:
+        return
+    # Recriar uma tabela (passo da versão 2) com chaves estrangeiras ligadas
+    # apagaria em cascata as tabelas filhas. O PRAGMA só vale fora de transação.
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        for versao in range(atual, SCHEMA_VERSION):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # comando a comando: executescript() faria COMMIT implícito no meio
+                for stmt in _split(MIGRATIONS[versao]):
+                    conn.execute(stmt)
+                ruins = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if ruins:
+                    raise RuntimeError(f"migração {versao + 1} deixou referências quebradas: {ruins[:3]}")
+                conn.execute(f"PRAGMA user_version = {versao + 1}")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
 
 
 def _split(script: str) -> list[str]:

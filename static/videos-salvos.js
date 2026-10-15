@@ -64,6 +64,30 @@
     return null;
   }
 
+  /**
+   * Quebra um texto colado em links de vídeo: separa por espaço, vírgula, ponto e
+   * vírgula ou quebra de linha, tira pontuação grudada no fim, completa https:// e
+   * descarta repetidos. Devolve { valid: [{url, platform}], invalid: [{raw}] }.
+   */
+  function parseLinks(text) {
+    var valid = [], invalid = [], vistos = {};
+    String(text || '').split(/[\s,;]+/).forEach(function (raw) {
+      var t = raw.replace(/^[<("'\[]+/, '').replace(/[).,;'">\]]+$/, '');
+      if (!t) return;
+      var url = /^https?:\/\//i.test(t) ? t : 'https://' + t;
+      var plat = detectPlatform(url);
+      var chave = url.replace(/^https?:\/\/(www\.|m\.)?/i, '').replace(/[?#].*$/, '').replace(/\/+$/, '').toLowerCase();
+      if (!plat) {
+        if (!vistos['?' + t]) { vistos['?' + t] = 1; invalid.push({ raw: t }); }
+        return;
+      }
+      if (vistos[chave]) return;
+      vistos[chave] = 1;
+      valid.push({ url: url, platform: plat });
+    });
+    return { valid: valid, invalid: invalid };
+  }
+
   function hueColor(h) {
     return h == null ? 'var(--cv-faint)' : 'oklch(0.64 0.17 ' + h + ')';
   }
@@ -251,7 +275,7 @@
   /** Enquanto algum vídeo processa, recarrega a lista (o card muda sozinho para pronto/erro). */
   function schedulePoll() {
     clearTimeout(pollT);
-    if (!S.videos.some(function (v) { return v.state === 'processing'; })) return;
+    if (!S.videos.some(function (v) { return v.state === 'processing' || v.state === 'queued'; })) return;
     pollT = setTimeout(async function () {
       try {
         var d = await api('GET', '');
@@ -260,7 +284,8 @@
         S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
         if (S.query.trim()) runSearch();
         render();
-        if (S.openId != null && antes[S.openId] === 'processing' && (videoById(S.openId) || {}).state !== 'processing') openDetail(S.openId, true);
+        var agora = (videoById(S.openId) || {}).state;
+        if (S.openId != null && agora && antes[S.openId] !== agora) openDetail(S.openId, true);
       } catch (e) { /* tenta de novo no próximo ciclo */ }
       schedulePoll();
     }, POLL_MS);
@@ -358,6 +383,12 @@
   function renderBanner() {
     clear(refs.banner);
     if (!S.loaded) return;
+    var proc = S.videos.filter(function (v) { return v.state === 'processing'; }).length;
+    var fila = S.videos.filter(function (v) { return v.state === 'queued'; }).length;
+    if (proc || fila) {
+      add(refs.banner, h('div', { class: 'vs-banner vs-banner-info', role: 'status' }, h('span', { class: 'vs-spin', 'aria-hidden': 'true' }),
+        [proc ? 'Processando ' + proc : '', fila ? fila + ' na fila' : ''].filter(Boolean).join(' · ')));
+    }
     var t = S.ai.text || {}, tr = S.ai.transcribe || {};
     var falta = [];
     if (tr.ok === false) falta.push('transcrição');
@@ -602,7 +633,9 @@
 
   function gridCard(v) {
     var cover = h('div', { class: 'vs-cover' }, coverImg(v));
-    if (v.state === 'processing') {
+    if (v.state === 'queued') {
+      add(cover, h('div', { class: 'vs-cover-msg' }, h('span', { class: 'vs-stepwait', 'aria-hidden': 'true' }), 'Na fila'));
+    } else if (v.state === 'processing') {
       add(cover, h('div', { class: 'vs-cover-msg' }, h('span', { class: 'vs-spin', 'aria-hidden': 'true' }), 'Processando…'));
     } else if (v.state === 'error') {
       add(cover, h('div', { class: 'vs-cover-msg is-error' }, 'Não deu certo', h('span', { text: v.error || '' })));
@@ -614,7 +647,7 @@
       if (v.duration) add(cover, h('span', { class: 'vs-dur', text: fmtT(v.duration) }));
       add(cover, h('span', { class: 'vs-status vs-status-' + v.status, text: STATUS[v.status] }));
     }
-    var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.url);
+    var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.state === 'queued' ? 'Na fila · ' + v.url : v.url);
     return h('div', { role: 'listitem' }, h('button', { type: 'button', class: 'vs-card', onclick: function () { openDetail(v.id); },
       'aria-label': 'Abrir ' + title }, cover,
       h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'min-width': '0' } },
@@ -635,13 +668,14 @@
             c[1], h('span', { class: 'vs-arrow', text: on ? (sDir === 'asc' ? '↑' : '↓') : '' })));
       }));
     var rows = items.map(function (v) {
-      var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.url);
+      var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.state === 'queued' ? 'Na fila · ' + v.url : v.url);
       return h('div', { class: 'vs-row vs-row-item', role: 'row', tabindex: '0', onclick: function () { openDetail(v.id); },
         onkeydown: function (e) { if (e.key === 'Enter') openDetail(v.id); } },
         h('div', { role: 'cell', style: { padding: '8px 8px 8px 20px' } }, h('div', { class: 'vs-thumb-s' }, coverImg(v))),
         h('div', { role: 'cell', style: { padding: '10px 8px', display: 'flex', 'flex-direction': 'column', gap: '4px' } },
           h('div', { style: { display: 'flex', 'align-items': 'center', gap: '8px' } }, h('span', { class: 'vs-row-title', text: title }),
             v.state === 'processing' ? h('span', { class: 'vs-spin', 'aria-label': 'Processando' }) : null,
+            v.state === 'queued' ? h('span', { class: 'vs-status', text: 'Na fila' }) : null,
             v.state === 'error' ? h('span', { class: 'vs-status', style: { background: 'var(--cv-danger-bg)', color: 'var(--cv-danger)' }, text: 'Erro' }) : null,
             v.is_new && v.state === 'ready' ? h('span', { class: 'vs-tag-new', style: { padding: '1px 8px' }, text: 'Novo' }) : null),
           h('div', { class: 'vs-row-sub', text: [v.author, v.duration ? fmtT(v.duration) : ''].filter(Boolean).join(' · ') }),
@@ -935,6 +969,13 @@
     document.body.appendChild(overlay);
     document.body.style.overflow = 'hidden';
 
+    if (d.state === 'queued') {
+      add(body, h('div', { class: 'vs-alert vs-alert-warn' }, 'Este vídeo está na fila. Até 3 são processados ao mesmo tempo; o painel atualiza sozinho quando ele começar.'));
+      add(body, h('a', { href: d.url, target: '_blank', rel: 'noopener noreferrer', text: d.url }));
+      add(body, h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap' } },
+        h('button', { type: 'button', class: 'vs-btn vs-btn-ghost vs-btn-danger', onclick: function () { deleteVideo(d); } }, 'Tirar da fila')));
+      drawer.scrollTop = scroll; focusDrawer(drawer); return;
+    }
     if (d.state === 'processing') {
       add(body, h('div', { class: 'vs-alert vs-alert-warn' }, h('span', { class: 'vs-spin' }), 'Este vídeo ainda está sendo processado. O painel atualiza sozinho quando terminar.'));
       add(body, h('a', { href: d.url, target: '_blank', rel: 'noopener noreferrer', text: d.url }));
@@ -1065,9 +1106,10 @@
   async function retryVideo(id) {
     try {
       var r = await api('POST', '/' + id + '/retry');
-      var v = videoById(id); if (v) { v.state = 'processing'; v.error = null; }
+      var v = videoById(id); if (v) { v.state = r.queued ? 'queued' : 'processing'; v.error = null; }
       closeDetail(); render(); schedulePoll();
-      startAddTracking(r, (v || {}).url || '');
+      lastFocus = document.activeElement;
+      startTracking(id, (v || {}).url || '');
     } catch (e) { toast(e.message, 'error'); }
   }
 
@@ -1090,14 +1132,23 @@
   }
 
   // ─────────────────────────────────────────────────────────────
-  //  Adicionar vídeo
+  //  Adicionar vídeos (um ou vários links)
   // ─────────────────────────────────────────────────────────────
   var addEl = null;
-  function addBusy() { return !!(S.add && S.add.job && S.add.job.status === 'running'); }
+  var BATCH_MAX = 50;
+  var SINGLE_POLL_MS = 1500;
+  var BATCH_POLL_MS = 2500;
+
+  function addBusy() {
+    var a = S.add;
+    if (!a || a.mode !== 'single') return false;
+    var v = a.video || videoById(a.videoId);
+    return !!(v && (v.state === 'queued' || v.state === 'processing'));
+  }
 
   function openAdd() {
     lastFocus = document.activeElement;
-    S.add = { url: '', job: null, jobId: null, videoId: null, error: null, dup: null };
+    S.add = { mode: 'input', text: '', col: '', newCol: '', error: null, dup: null, sending: false };
     renderAdd();
   }
 
@@ -1109,119 +1160,243 @@
     if (lastFocus && lastFocus.focus) { try { lastFocus.focus(); } catch (e) { /* sumiu */ } }
   }
 
-  function startAddTracking(r, url) {
-    S.add = { url: url, job: { status: 'running', steps: [] }, jobId: r.job_id, videoId: r.video_id, error: null, dup: null };
+  async function reloadList() {
+    var d = await api('GET', '');
+    S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
+    render();
+  }
+
+  function startTracking(videoId, url) {
+    S.add = { mode: 'single', url: url, videoId: videoId, video: null, job: null, added: null, error: null };
     renderAdd();
-    pollJob();
+    pollSingle();
   }
 
   async function submitAdd() {
     var a = S.add;
-    if (!a || !detectPlatform(a.url)) return;
+    if (!a || a.mode !== 'input' || a.sending) return;
+    var p = parseLinks(a.text);
+    var enviar = p.valid.slice(0, BATCH_MAX);
+    if (!enviar.length) return;
+    var body = { urls: enviar.map(function (x) { return x.url; }) };
+    if (a.col === '__new') { if (a.newCol.trim()) body.new_collection = a.newCol.trim(); }
+    else if (a.col) body.collection_id = Number(a.col);
     a.error = null; a.dup = null; a.sending = true; renderAdd();
     try {
-      var r = await api('POST', '', { url: a.url.trim() });
-      var v = { id: r.video_id, url: a.url.trim(), platform: detectPlatform(a.url), state: 'processing', title: '', author: '', tags: [], tools: [],
-                collections: [], status: 'pending', favorite: false, is_new: true, saved_at: Date.now() / 1000, category_id: null, has_cover: false };
-      S.videos.unshift(v); render(); schedulePoll();
-      startAddTracking(r, a.url.trim());
+      var r = await api('POST', '/batch', body);
+      await reloadList();
+      schedulePoll();
+      var res = r.results || [];
+      var semColecao = !body.collection_id && !body.new_collection;
+      if (enviar.length === 1 && res.length === 1 && res[0].status === 'queued') {
+        startTracking(res[0].video_id, res[0].url);
+        return;
+      }
+      if (enviar.length === 1 && res.length === 1 && res[0].status === 'duplicate' && semColecao) {
+        a.sending = false; a.error = 'Este vídeo já está na sua biblioteca.'; a.dup = res[0].video_id;
+        renderAdd();
+        return;
+      }
+      S.add = { mode: 'batch', collectionId: r.collection_id, jobs: {},
+                items: res.concat(p.invalid.map(function (x) {
+                  return { url: x.raw, status: 'invalid', detail: 'Não é um link do Instagram, TikTok ou Facebook.' };
+                })).concat(p.valid.slice(BATCH_MAX).map(function (x) {
+                  return { url: x.url, status: 'full', detail: 'Mais de ' + BATCH_MAX + ' links: envie este de novo.' };
+                })) };
+      renderAdd();
+      pollBatch();
     } catch (e) {
       a.sending = false;
-      if (e.status === 409 && e.data && e.data.video_id) a.dup = e.data.video_id;
-      a.error = e.message; renderAdd();
+      a.error = e.message;
+      renderAdd();
     }
   }
 
-  async function pollJob() {
+  async function pollSingle() {
     clearTimeout(jobT);
     var a = S.add;
-    if (!a || !a.jobId) return;
+    if (!a || a.mode !== 'single') return;
     try {
-      var j = await api('GET', '/jobs/' + a.jobId);
+      var v = await api('GET', '/' + a.videoId);
       if (S.add !== a) return;
-      a.job = j;
-      if (j.status !== 'running') {
-        var d = await api('GET', '');
-        S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
-        render();
-        if (j.status === 'done') {
-          try { a.added = await api('GET', '/' + a.videoId); } catch (e) { a.added = videoById(a.videoId); }
-        }
+      a.video = v;
+      a.job = null;
+      if (v.state === 'processing' && v.job_id) {
+        try { a.job = await api('GET', '/jobs/' + v.job_id); } catch (e) { a.job = null; }
+      }
+      if (v.state === 'ready' || v.state === 'error') {
+        a.added = v;
+        await reloadList();
       }
       renderAdd();
-      if (j.status === 'running') jobT = setTimeout(pollJob, JOB_POLL_MS);
+      if (v.state === 'queued' || v.state === 'processing') jobT = setTimeout(pollSingle, SINGLE_POLL_MS);
     } catch (e) {
       if (S.add !== a) return;
-      a.error = e.message; renderAdd();
-      jobT = setTimeout(pollJob, JOB_POLL_MS * 3);
+      a.error = e.message;
+      renderAdd();
+      jobT = setTimeout(pollSingle, SINGLE_POLL_MS * 3);
     }
+  }
+
+  function batchPending(a) {
+    return a.items.some(function (it) {
+      var v = it.status === 'queued' && it.video_id ? videoById(it.video_id) : null;
+      return !!(v && (v.state === 'queued' || v.state === 'processing'));
+    });
+  }
+
+  async function pollBatch() {
+    clearTimeout(jobT);
+    var a = S.add;
+    if (!a || a.mode !== 'batch') return;
+    try {
+      await reloadList();
+      if (S.add !== a) return;
+      var vivos = a.items.map(function (it) { return it.video_id ? videoById(it.video_id) : null; })
+        .filter(function (v) { return v && v.state === 'processing' && v.job_id; });
+      for (var i = 0; i < vivos.length; i++) {
+        try { a.jobs[vivos[i].id] = await api('GET', '/jobs/' + vivos[i].job_id); } catch (e) { /* tenta de novo */ }
+      }
+      if (S.add !== a) return;
+      renderAdd();
+      if (batchPending(a)) jobT = setTimeout(pollBatch, BATCH_POLL_MS);
+    } catch (e) {
+      if (S.add === a) jobT = setTimeout(pollBatch, BATCH_POLL_MS * 2);
+    }
+  }
+
+  function activeStepLabel(job) {
+    var st = jobSteps(job).find(function (s) { return s.state === 'active'; });
+    if (!st) return 'Processando…';
+    return st.label + (job.sub && job.sub.label ? ' · ' + job.sub.label : '');
+  }
+
+  function addHeader(box, titulo, sub, busy) {
+    add(box, h('div', { style: { display: 'flex', 'justify-content': 'space-between', 'align-items': 'flex-start', gap: '12px' } },
+      h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px' } },
+        h('h2', { class: 'vs-modal-title', id: 'vs-add-title', text: titulo }),
+        h('div', { style: { 'font-size': '14px', color: 'var(--cv-muted)' }, text: sub })),
+      h('button', { type: 'button', class: 'vs-btn', onclick: closeAdd,
+        title: busy ? 'O processamento continua em segundo plano' : null }, 'Fechar')));
   }
 
   function renderAdd() {
     var a = S.add;
     if (!a) return;
     if (addEl && addEl.parentNode) addEl.parentNode.removeChild(addEl);
-    var busy = addBusy();
-    var box = h('div', { class: 'vs-modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'vs-add-title' });
-    addEl = h('div', { class: 'vs-modal-wrap cv' }, h('div', { class: 'vs-overlay-scrim', onclick: function () { if (!busy) closeAdd(); } }), box);
-    add(box, h('div', { style: { display: 'flex', 'justify-content': 'space-between', 'align-items': 'flex-start', gap: '12px' } },
-      h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px' } },
-        h('h2', { class: 'vs-modal-title', id: 'vs-add-title', text: 'Adicionar vídeo' }),
-        h('div', { style: { 'font-size': '14px', color: 'var(--cv-muted)' }, text: 'Cole um link do Instagram, TikTok ou Facebook.' })),
-      h('button', { type: 'button', class: 'vs-btn', onclick: closeAdd, title: busy ? 'O processamento continua em segundo plano' : null }, 'Fechar')));
-
-    if (!a.job) {
-      var detect = h('div', { style: { 'font-size': '14px' }, 'aria-live': 'polite' });
-      var errBox = h('div');
-      var go = h('button', { type: 'button', class: 'vs-btn vs-btn-primary', style: { height: '50px', 'font-size': '16px' }, onclick: submitAdd },
-        a.sending ? 'Enviando…' : 'Transcrever e categorizar');
-      // só rótulo, erro e botão mudam enquanto digita: o campo nunca é recriado
-      var sync = function () {
-        var plat = detectPlatform(a.url);
-        detect.textContent = !a.url ? 'Aguardando um link' : plat ? 'Detectado: ' + PLAT[plat] : 'Não é um link do Instagram, TikTok ou Facebook';
-        detect.style.color = plat ? 'var(--cv-blue)' : 'var(--cv-muted)';
-        go.disabled = !plat || !!a.sending;
-        clear(errBox);
-        if (a.error) add(errBox, h('div', { class: 'vs-alert vs-alert-err', role: 'alert' }, a.error,
-          a.dup ? h('button', { type: 'button', class: 'vs-btn', onclick: function () { var id = a.dup; closeAdd(); openDetail(id); } }, 'Abrir o vídeo') : null));
-      };
-      var inp = h('input', { class: 'vs-input vs-add-url', style: { height: '50px' }, value: a.url, placeholder: 'https://www.instagram.com/reel/…',
-        'aria-label': 'Link do vídeo', inputmode: 'url', autocomplete: 'off',
-        oninput: function (e) { a.url = e.target.value; a.error = null; a.dup = null; sync(); },
-        onkeydown: function (e) { if (e.key === 'Enter') submitAdd(); } });
-      sync();
-      add(box, h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, inp, detect, errBox, go));
-      document.body.appendChild(addEl);
+    var busy = addBusy() || (a.mode === 'batch' && batchPending(a));
+    var box = h('div', { class: 'vs-modal' + (a.mode !== 'single' ? ' vs-modal-wide' : ''), role: 'dialog',
+      'aria-modal': 'true', 'aria-labelledby': 'vs-add-title' });
+    addEl = h('div', { class: 'vs-modal-wrap cv' },
+      h('div', { class: 'vs-overlay-scrim', onclick: function () { if (!busy) closeAdd(); } }), box);
+    if (a.mode === 'input') renderAddInput(box, a);
+    else if (a.mode === 'single') renderAddSingle(box, a, busy);
+    else renderAddBatch(box, a, busy);
+    document.body.appendChild(addEl);
+    if (a.mode === 'input') {
       var n = addEl.querySelector('.vs-add-url');
       n.focus();
       n.setSelectionRange(n.value.length, n.value.length);
+    } else {
+      var fb = addEl.querySelector('.vs-modal button');
+      if (fb && !addEl.contains(document.activeElement)) fb.focus({ preventScroll: true });
+    }
+  }
+
+  function renderAddInput(box, a) {
+    addHeader(box, 'Adicionar vídeos', 'Cole um ou mais links do Instagram, TikTok ou Facebook — um por linha.', false);
+    var resumo = h('div', { class: 'vs-small', 'aria-live': 'polite' });
+    var lista = h('div', { class: 'vs-linklist' });
+    var errBox = h('div');
+    var go = h('button', { type: 'button', class: 'vs-btn vs-btn-primary', style: { height: '50px', 'font-size': '16px' }, onclick: submitAdd });
+    var novaCol = h('input', { class: 'vs-input', placeholder: 'Nome da nova coleção', 'aria-label': 'Nome da nova coleção',
+      value: a.newCol, hidden: a.col !== '__new', oninput: function (e) { a.newCol = e.target.value; } });
+    var sel = h('select', { class: 'vs-select', style: { height: '44px', width: '100%' }, 'aria-label': 'Coleção',
+      onchange: function (e) { a.col = e.target.value; novaCol.hidden = a.col !== '__new'; if (a.col === '__new') novaCol.focus(); } },
+      h('option', { value: '', text: 'Não colocar em coleção' }),
+      S.collections.map(function (c) { return h('option', { value: String(c.id), text: c.name }); }),
+      h('option', { value: '__new', text: '+ Nova coleção…' }));
+    sel.value = a.col;
+    // só resumo, lista, erro e botão mudam enquanto digita: o campo nunca é recriado
+    var sync = function () {
+      var p = parseLinks(a.text);
+      var n = Math.min(p.valid.length, BATCH_MAX);
+      resumo.textContent = !p.valid.length && !p.invalid.length ? 'Aguardando links'
+        : plural(p.valid.length, 'link válido', 'links válidos')
+          + (p.invalid.length ? ' · ' + plural(p.invalid.length, 'ignorado', 'ignorados') : '')
+          + (p.valid.length > BATCH_MAX ? ' · só os primeiros ' + BATCH_MAX + ' vão agora' : '');
+      resumo.style.color = p.valid.length ? 'var(--cv-blue)' : 'var(--cv-muted)';
+      clear(lista);
+      if (p.valid.length + p.invalid.length > 1) {
+        p.valid.slice(0, BATCH_MAX).forEach(function (x) {
+          add(lista, h('div', { class: 'vs-linkrow' }, h('span', { class: 'vs-tag-plat vs-tag-sm', text: PLAT[x.platform] }),
+            h('span', { class: 'vs-linkurl', text: x.url })));
+        });
+        p.invalid.forEach(function (x) {
+          add(lista, h('div', { class: 'vs-linkrow is-off' }, h('span', { class: 'vs-tag-plat vs-tag-sm', text: 'ignorado' }),
+            h('span', { class: 'vs-linkurl', text: x.raw })));
+        });
+      }
+      go.textContent = a.sending ? 'Enviando…' : (n > 1 ? 'Transcrever e categorizar ' + n + ' vídeos' : 'Transcrever e categorizar');
+      go.disabled = !n || !!a.sending;
+      clear(errBox);
+      if (a.error) add(errBox, h('div', { class: 'vs-alert vs-alert-err', role: 'alert' }, a.error,
+        a.dup ? h('button', { type: 'button', class: 'vs-btn', onclick: function () { var id = a.dup; closeAdd(); openDetail(id); } }, 'Abrir o vídeo') : null));
+    };
+    var inp = h('textarea', { class: 'vs-textarea vs-add-url', rows: '5', value: a.text,
+      placeholder: 'https://www.instagram.com/reel/…\nhttps://www.tiktok.com/@perfil/video/…',
+      'aria-label': 'Links dos vídeos', autocomplete: 'off', spellcheck: 'false',
+      oninput: function (e) { a.text = e.target.value; a.error = null; a.dup = null; sync(); },
+      onkeydown: function (e) { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submitAdd(); } } });
+    sync();
+    add(box, h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } },
+      inp, resumo, lista,
+      h('label', { class: 'vs-d-label' }, 'Organizar em uma coleção (opcional)', sel, novaCol),
+      errBox, go,
+      h('div', { class: 'vs-small', text: 'Os vídeos entram numa fila e são processados até 3 ao mesmo tempo. Dá para fechar esta janela.' })));
+  }
+
+  function renderAddSingle(box, a, busy) {
+    var v = a.video || videoById(a.videoId) || {};
+    addHeader(box, 'Adicionar vídeo', 'Cole um link do Instagram, TikTok ou Facebook.', busy);
+    add(box, h('div', { class: 'vs-small', style: { 'word-break': 'break-all' }, text: a.url || v.url || '' }));
+    if (a.error && !v.state) {
+      add(box, h('div', { class: 'vs-alert vs-alert-err', role: 'alert', text: a.error }));
       return;
     }
-
-    var j = a.job;
-    var steps = jobSteps(j);
-    add(box, h('div', { class: 'vs-small', style: { 'word-break': 'break-all' }, text: a.url }));
-    add(box, h('div', { 'aria-live': 'polite' }, steps.map(function (s) {
-      var icon = s.state === 'done' ? h('span', { class: 'vs-stepdone', text: '✓' })
-        : s.state === 'active' ? h('span', { class: 'vs-spin' })
-        : (s.state === 'error' || s.state === 'cancelled') ? h('span', { class: 'vs-steperr', text: '!' })
-        : h('span', { class: 'vs-stepwait' });
-      var note = s.state === 'active' && j.sub ? j.sub.label : '';
-      return h('div', { class: 'vs-steprow' }, h('span', { class: 'vs-stepicon' }, icon),
-        h('span', { class: 'vs-steplabel', style: { color: s.state === 'pending' ? 'var(--cv-faint)' : 'var(--cv-fg)', 'font-weight': s.state === 'active' ? '600' : '400' }, text: s.label }),
-        h('span', { class: 'vs-stepnote', text: note }));
-    })));
-    if (busy) {
+    if (v.state === 'queued' || !v.state) {
+      add(box, h('div', { class: 'vs-steprow' }, h('span', { class: 'vs-stepicon' }, h('span', { class: 'vs-spin' })),
+        h('span', { class: 'vs-steplabel', style: { 'font-weight': '600' }, text: 'Na fila' }),
+        h('span', { class: 'vs-stepnote', text: 'começa quando abrir uma vaga' })));
+      add(box, h('div', { style: { 'font-size': '13px', color: 'var(--cv-muted)' },
+        text: 'Até 3 vídeos são processados ao mesmo tempo. Pode fechar: ele continua na fila e aparece na biblioteca.' }));
+      return;
+    }
+    if (v.state === 'processing') {
+      var j = a.job || { steps: [] };
+      var steps = jobSteps(j);
+      add(box, h('div', { 'aria-live': 'polite' }, steps.length ? steps.map(function (s) {
+        var icon = s.state === 'done' ? h('span', { class: 'vs-stepdone', text: '✓' })
+          : s.state === 'active' ? h('span', { class: 'vs-spin' })
+          : (s.state === 'error' || s.state === 'cancelled') ? h('span', { class: 'vs-steperr', text: '!' })
+          : h('span', { class: 'vs-stepwait' });
+        var note = s.state === 'active' && j.sub ? j.sub.label : '';
+        return h('div', { class: 'vs-steprow' }, h('span', { class: 'vs-stepicon' }, icon),
+          h('span', { class: 'vs-steplabel', style: { color: s.state === 'pending' ? 'var(--cv-faint)' : 'var(--cv-fg)', 'font-weight': s.state === 'active' ? '600' : '400' }, text: s.label }),
+          h('span', { class: 'vs-stepnote', text: note }));
+      }) : h('div', { class: 'vs-steprow' }, h('span', { class: 'vs-stepicon' }, h('span', { class: 'vs-spin' })),
+        h('span', { class: 'vs-steplabel', text: 'Começando…' }))));
       add(box, h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap', 'align-items': 'center' } },
         h('span', { style: { 'font-size': '13px', color: 'var(--cv-muted)', flex: '1' }, text: 'Pode fechar: o vídeo continua sendo processado e aparece na biblioteca.' }),
-        h('button', { type: 'button', class: 'vs-btn vs-btn-ghost', onclick: async function () {
-          try { await api('POST', '/jobs/' + a.jobId + '/cancel'); } catch (e) { toast(e.message, 'error'); } } }, 'Cancelar')));
-    } else if (j.status === 'done') {
-      var ad = a.added || {};
+        v.job_id ? h('button', { type: 'button', class: 'vs-btn vs-btn-ghost', onclick: async function () {
+          try { await api('POST', '/jobs/' + v.job_id + '/cancel'); } catch (e) { toast(e.message, 'error'); } } }, 'Cancelar') : null));
+      return;
+    }
+    if (v.state === 'ready') {
+      var ad = a.added || v;
       var c = cat(ad.category_id);
-      var warn = j.warnings || [];
       add(box, h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '16px' } },
-        h('div', { class: 'vs-eyebrow', style: { color: 'var(--cv-blue)' }, text: 'Indexado · ' + steps.length + ' de ' + steps.length + ' etapas' }),
+        h('div', { class: 'vs-eyebrow', style: { color: 'var(--cv-blue)' }, text: 'Indexado' }),
         h('div', { style: { display: 'flex', gap: '16px' } },
           h('div', { class: 'vs-thumb-s', style: { width: '64px', height: '110px', 'flex-shrink': '0' } }, ad.has_cover ? coverImg(ad) : null),
           h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'min-width': '0' } },
@@ -1233,20 +1408,73 @@
             ad.summary ? h('div', { style: { 'font-size': '14px', color: 'var(--cv-fg2)', 'line-height': '1.45' }, text: ad.summary }) : null,
             h('div', { class: 'vs-small', text: plural((ad.transcript || []).length, 'linha de transcrição', 'linhas de transcrição') + ' · ' +
               plural((ad.frames || []).length, 'frame', 'frames') + ' · ' + plural((ad.tags || []).length, 'tag', 'tags') }))),
-        warn.length ? h('div', { class: 'vs-alert vs-alert-warn', role: 'status', text: warn.join(' ') }) : null,
+        ad.analysis_error ? h('div', { class: 'vs-alert vs-alert-warn', role: 'status', text: 'A análise pela IA não rodou: ' + ad.analysis_error }) : null,
         h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap' } },
           h('button', { type: 'button', class: 'vs-btn vs-btn-primary', style: { flex: '1', height: '46px', 'font-size': '16px' },
             onclick: function () { var id = a.videoId; closeAdd(); if (S.view !== 'library') setView('library'); openDetail(id); } }, 'Abrir vídeo'),
-          h('button', { type: 'button', class: 'vs-btn', style: { flex: '1', height: '46px', 'font-size': '16px' }, onclick: openAdd }, 'Adicionar outro'))));
-    } else {
-      add(box, h('div', { class: 'vs-alert vs-alert-err', role: 'alert', text: j.status === 'cancelled' ? 'Processamento cancelado.' : (j.error || 'Não deu certo.') }));
-      add(box, h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap' } },
-        h('button', { type: 'button', class: 'vs-btn vs-btn-primary', onclick: function () { retryVideo(a.videoId); } }, 'Tentar de novo'),
-        h('button', { type: 'button', class: 'vs-btn', onclick: openAdd }, 'Adicionar outro link')));
+          h('button', { type: 'button', class: 'vs-btn', style: { flex: '1', height: '46px', 'font-size': '16px' }, onclick: openAdd }, 'Adicionar mais'))));
+      return;
     }
-    document.body.appendChild(addEl);
-    var fb = addEl.querySelector('.vs-modal button');
-    if (fb && !addEl.contains(document.activeElement)) fb.focus({ preventScroll: true });
+    add(box, h('div', { class: 'vs-alert vs-alert-err', role: 'alert', text: v.error || 'Não deu certo.' }));
+    add(box, h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap' } },
+      h('button', { type: 'button', class: 'vs-btn vs-btn-primary', onclick: function () { retryVideo(a.videoId); } }, 'Tentar de novo'),
+      h('button', { type: 'button', class: 'vs-btn', onclick: openAdd }, 'Adicionar outro link')));
+  }
+
+  function renderAddBatch(box, a, busy) {
+    var enviados = a.items.filter(function (it) { return it.status === 'queued'; });
+    var prontos = enviados.filter(function (it) { var v = videoById(it.video_id); return v && v.state === 'ready'; }).length;
+    var erros = enviados.filter(function (it) { var v = videoById(it.video_id); return v && v.state === 'error'; }).length;
+    var dups = a.items.filter(function (it) { return it.status === 'duplicate'; }).length;
+    var fora = a.items.filter(function (it) { return it.status === 'invalid' || it.status === 'full'; }).length;
+    var col = a.collectionId != null ? S.collections.find(function (c) { return c.id === a.collectionId; }) : null;
+    addHeader(box, 'Adicionar vídeos',
+      enviados.length ? prontos + ' de ' + enviados.length + ' prontos' + (erros ? ' · ' + plural(erros, 'com erro', 'com erro') : '')
+                      : 'Nenhum vídeo novo para processar', busy);
+    var partes = [];
+    if (enviados.length) partes.push(plural(enviados.length, 'enviado para processar', 'enviados para processar'));
+    if (dups) partes.push(plural(dups, 'já estava na biblioteca', 'já estavam na biblioteca'));
+    if (fora) partes.push(plural(fora, 'ignorado', 'ignorados'));
+    add(box, h('div', { class: 'vs-small', 'aria-live': 'polite', text: partes.join(' · ') + (col ? ' · coleção “' + col.name + '”' : '') }));
+    if (enviados.length) {
+      add(box, h('div', { class: 'vs-progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(enviados.length),
+        'aria-valuenow': String(prontos + erros) },
+        h('span', { style: { width: Math.round(100 * (prontos + erros) / enviados.length) + '%' } })));
+    }
+    var lista = h('div', { class: 'vs-batchlist', role: 'list' });
+    a.items.forEach(function (it) {
+      var v = it.video_id ? videoById(it.video_id) : null;
+      var titulo = (v && v.title) || it.url;
+      var icon, txt, cls = '';
+      if (it.status === 'queued' && v) {
+        if (v.state === 'queued') { icon = h('span', { class: 'vs-stepwait' }); txt = 'Na fila'; }
+        else if (v.state === 'processing') { icon = h('span', { class: 'vs-spin' }); txt = a.jobs[v.id] ? activeStepLabel(a.jobs[v.id]) : 'Processando…'; }
+        else if (v.state === 'ready') {
+          var c = cat(v.category_id);
+          icon = h('span', { class: 'vs-stepdone', text: '✓' });
+          txt = (c ? c.name : 'Sem categoria') + (v.analysis_error ? ' · sem análise da IA' : '');
+        } else { icon = h('span', { class: 'vs-steperr', text: '!' }); txt = v.error || 'Erro'; cls = ' is-err'; }
+      } else if (it.status === 'duplicate') { icon = h('span', { class: 'vs-stepdone is-muted', text: '✓' }); txt = 'Já estava na biblioteca'; }
+      else { icon = h('span', { class: 'vs-steperr', text: '–' }); txt = it.detail || 'Ignorado'; cls = ' is-off'; }
+      var abrir = v && (v.state === 'ready' || v.state === 'error');
+      add(lista, h('div', { class: 'vs-batchrow' + cls + (abrir ? ' is-click' : ''), role: 'listitem', tabindex: abrir ? '0' : null,
+        onclick: abrir ? function () { var id = v.id; closeAdd(); openDetail(id); } : null,
+        onkeydown: abrir ? function (e) { if (e.key === 'Enter') { var id = v.id; closeAdd(); openDetail(id); } } : null },
+        h('span', { class: 'vs-stepicon' }, icon),
+        h('div', { class: 'vs-batchtxt' }, h('div', { class: 'vs-batchtitle', text: titulo }), h('div', { class: 'vs-small', text: txt })),
+        v && v.platform ? h('span', { class: 'vs-tag-plat vs-tag-sm', text: PLAT[v.platform] }) : null));
+    });
+    add(box, lista);
+    add(box, h('div', { style: { display: 'flex', gap: '10px', 'flex-wrap': 'wrap', 'align-items': 'center' } },
+      busy ? h('span', { style: { 'font-size': '13px', color: 'var(--cv-muted)', flex: '1 1 100%' }, text: 'Pode fechar: tudo continua em segundo plano e aparece na biblioteca.' }) : null,
+      h('button', { type: 'button', class: 'vs-btn vs-btn-primary', style: { flex: '1', height: '46px' }, onclick: function () {
+        var cid = a.collectionId;
+        closeAdd();
+        S.view = 'library'; S.f = emptyFilters();
+        if (cid != null) S.f.collection = cid;
+        render();
+      } }, col ? 'Ver coleção' : 'Ver na biblioteca'),
+      h('button', { type: 'button', class: 'vs-btn', style: { flex: '1', height: '46px' }, onclick: openAdd }, 'Adicionar mais')));
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -1255,6 +1483,7 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { fmtT: fmtT, fmtDate: fmtDate, daysAgo: daysAgo, detectPlatform: detectPlatform, hueColor: hueColor,
       emptyFilters: emptyFilters, filterVideos: filterVideos, sortVideos: sortVideos, groupByCategory: groupByCategory,
-      countLabel: countLabel, plural: plural, uniqSorted: uniqSorted, fileTree: fileTree, jobSteps: jobSteps };
+      countLabel: countLabel, plural: plural, uniqSorted: uniqSorted, fileTree: fileTree, jobSteps: jobSteps,
+      parseLinks: parseLinks };
   }
 })();

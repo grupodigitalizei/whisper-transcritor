@@ -263,6 +263,27 @@
 .vs-stepwait { width: 8px; height: 8px; border-radius: 50%; background: var(--cv-line); }
 .vs-steperr { width: 22px; height: 22px; border-radius: 50%; background: var(--cv-danger); color: #fff; font-size: 12px; display: flex; align-items: center; justify-content: center; }
 .vs-steplabel { flex: 1; font-size: 16px; }
+.vs-modal-wide { width: min(680px, 100%); }
+.vs-modal .vs-small { white-space: normal; overflow-wrap: anywhere; }
+.vs-add-url { min-height: 120px; font-family: inherit; }
+.vs-linklist { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow: auto; }
+.vs-linklist:empty { display: none; }
+.vs-linkrow { display: flex; align-items: center; gap: 8px; font-size: 13px; min-width: 0; }
+.vs-linkrow.is-off { color: var(--cv-muted); text-decoration: line-through; }
+.vs-linkurl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.vs-tag-sm { flex-shrink: 0; font-size: 11px; padding: 2px 8px; background: var(--cv-hover); }
+.vs-progress { height: 6px; border-radius: 100px; background: var(--cv-hover); overflow: hidden; }
+.vs-progress span { display: block; height: 100%; background: var(--cv-blue); transition: width .3s; }
+.vs-batchlist { display: flex; flex-direction: column; max-height: 50vh; overflow: auto; }
+.vs-batchrow { display: flex; align-items: center; gap: 12px; padding: 10px 4px; border-bottom: 1px solid var(--cv-hover); min-width: 0; }
+.vs-batchrow.is-click { cursor: pointer; border-radius: 8px; }
+.vs-batchrow.is-click:hover { background: var(--cv-hover); }
+.vs-batchrow.is-err .vs-small { color: var(--cv-danger); }
+.vs-batchrow.is-off { opacity: .6; }
+.vs-batchtxt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.vs-batchtitle { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs-stepdone.is-muted { background: var(--cv-line); color: var(--cv-fg); }
+.vs-banner-info { background: var(--cv-hover); color: var(--cv-fg); }
 .vs-stepnote { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--cv-muted); text-align: right; }
 
 /* toast com desfazer */
