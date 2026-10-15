@@ -51,6 +51,17 @@ DEFAULT_INTERVAL_HOURS = 6
 DEFAULT_MAX_PER_CHECK = 5
 # Teto duro: nem o usuário pedindo consegue enfileirar mais que isto de uma vez.
 HARD_MAX_PER_CHECK = 25
+# Teto de assinaturas cadastradas: cada uma gera checagens periódicas (yt-dlp ou
+# coleta no navegador logado), então a lista não pode crescer sem limite.
+MAX_SUBSCRIPTIONS = 200
+_LANG_RE = re.compile(r"^(auto|[a-z]{2,3})$")
+
+
+def _clean_language(language) -> str:
+    lang = str(language or "pt").strip().lower() or "pt"
+    if not _LANG_RE.match(lang):
+        raise ValueError("idioma inválido (use auto ou o código de 2-3 letras, ex.: pt, en, es)")
+    return lang
 
 _lock = threading.Lock()
 # Assinaturas com checagem em curso — impede que o poller e o "Checar agora"
@@ -141,6 +152,11 @@ def _clean_target(platform: str, target: str) -> str:
         # daqui direto para o yt-dlp.
         if parsed.scheme not in ("http", "https"):
             raise ValueError("use um endereço http:// ou https://")
+        # Usuário/senha ou barra invertida no endereço abrem espaço para leituras
+        # diferentes entre o urllib (que validou) e o yt-dlp (que vai baixar):
+        # "https://evil.com\\@youtube.com/x" passa aqui como youtube.com.
+        if "\\" in target or "@" in (parsed.netloc or "") or parsed.username or parsed.password:
+            raise ValueError("endereço inválido: não use usuário, senha ou barra invertida")
         if not any(host == h or host.endswith("." + h)
                    for h in ("youtube.com", "youtu.be")):
             raise ValueError("para YouTube, informe a URL do canal (youtube.com/@canal)")
@@ -165,6 +181,7 @@ def add_subscription(platform: str, target: str, *, label: str = "",
     if platform not in PLATFORMS:
         raise ValueError(f"plataforma inválida: {platform!r}")
     target = _clean_target(platform, target)
+    language = _clean_language(language)
     label = (label or "").strip() or target
     if not _LABEL_RE.match(label):
         raise ValueError("nome inválido")
@@ -201,6 +218,8 @@ def add_subscription(platform: str, target: str, *, label: str = "",
         for s in subs:
             if s.get("platform") == platform and s.get("target") == target:
                 raise ValueError("você já assina esse canal/perfil")
+        if len(subs) >= MAX_SUBSCRIPTIONS:
+            raise ValueError(f"limite de {MAX_SUBSCRIPTIONS} assinaturas atingido; remova alguma antes")
         subs.append(sub)
         _save_raw(subs)
     return _public(sub)
@@ -228,6 +247,8 @@ def update_subscription(sub_id: str, **changes) -> dict:
                     v = max(MIN_INTERVAL_HOURS, min(MAX_INTERVAL_HOURS, float(v)))
                 elif k == "max_per_check":
                     v = max(1, min(HARD_MAX_PER_CHECK, int(v)))
+                elif k == "language":
+                    v = _clean_language(v)
                 elif k in ("auto_transcribe", "paused"):
                     v = bool(v)
                 s[k] = v

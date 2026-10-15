@@ -164,14 +164,29 @@ def ensure_initialized() -> dict:
         return created
 
 
+_check_lock = threading.Lock()
+
+
 def role_for_password(password: str) -> str | None:
     """Descobre o papel a partir da senha digitada. Admin é testado primeiro:
-    se por descuido as duas senhas forem iguais, o dono não perde acesso."""
-    data = _load_auth()
-    for role in ROLES:
-        if _matches(data.get(role), password):
-            return role
-    return None
+    se por descuido as duas senhas forem iguais, o dono não perde acesso.
+
+    set_password grava a senha sem espaços nas pontas; aqui testamos primeiro a
+    versão sem espaços (senão "minha senha " nunca entraria) e só depois a crua,
+    que é o caso de uma senha definida por variável de ambiente.
+    As checagens são serializadas por um lock: a rota roda isto numa thread
+    (para não travar o servidor), e sem o lock tentativas paralelas multiplicariam
+    a velocidade de força bruta."""
+    with _check_lock:
+        data = _load_auth()
+        candidatos = [password.strip()]
+        if password != candidatos[0]:
+            candidatos.append(password)
+        for cand in candidatos:
+            for role in ROLES:
+                if _matches(data.get(role), cand):
+                    return role
+        return None
 
 
 def set_password(role: str, password: str) -> None:

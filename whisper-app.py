@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Whisper Transcritor — FastAPI + HTML frontend"""
 from __future__ import annotations
-import asyncio, hashlib, os, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools
+import asyncio, hashlib, os, sys, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools
 from urllib.parse import urlparse, quote, urljoin, urlencode
 from html.parser import HTMLParser
 from html import unescape as html_unescape
@@ -144,6 +144,33 @@ COOKIE_ALLOWED_SUFFIXES = (
 # o app pararia de funcionar assim que fosse publicado num domínio/túnel.
 ALLOWED_ORIGIN_HOSTS = {"127.0.0.1:7860", "localhost:7860"}
 
+# Hosts aceitos no header Host. Sem esta lista, uma página que faz DNS rebinding
+# (evil.com resolvendo para 127.0.0.1) conversava com o app "como se fosse" ele
+# mesmo, porque o CSRF compara Origin com o próprio Host. Vale: loopback, o
+# domínio do Tailscale (*.ts.net, onde o Funnel publica) e o que vier em
+# WHISPER_ALLOWED_HOSTS (lista separada por vírgula) para outro proxy/domínio.
+_ALLOWED_HOSTNAMES = {"127.0.0.1", "localhost", "::1", "testserver"}
+_ALLOWED_HOST_SUFFIXES = (".ts.net",)
+
+
+def _host_permitido(host_header: str) -> bool:
+    host = (host_header or "").strip().lower()
+    if not host:
+        # Sem Host (HTTP/1.0, chamadas internas): não é o cenário de DNS
+        # rebinding — o navegador sempre manda Host, e no ataque ele é o domínio
+        # do atacante.
+        return True
+    if host.startswith("["):                      # [::1]:7860
+        nome = host[1:].split("]", 1)[0]
+    else:
+        nome = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    if not nome:
+        return False
+    extras = {h.strip().lower() for h in os.environ.get("WHISPER_ALLOWED_HOSTS", "").split(",")
+              if h.strip()}
+    return (nome in _ALLOWED_HOSTNAMES or nome in extras
+            or any(nome.endswith(suf) for suf in _ALLOWED_HOST_SUFFIXES))
+
 # ── Área pública ───────────────────────────────────────────────
 # Cada item de history.json / media.json carrega um campo `visibility`:
 #
@@ -275,6 +302,12 @@ def _ip_interno(ip_txt: str) -> bool:
         or ip.is_link_local or ip.is_reserved or ip.is_multicast
 
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def _log_interno(onde: str, detalhe) -> None:
+    """Detalhe de erro só no log do servidor: a mensagem de str(OSError) traz
+    caminhos absolutos do disco, que não devem ir para a resposta HTTP."""
+    print(f"[erro:{onde}] {type(detalhe).__name__ if isinstance(detalhe, BaseException) else ''} {detalhe}")
 
 # ── Trava anti-SSRF no nível do socket (audit: redirecionamento não revalidado) ──
 # _validate_media_url só checava a URL inicial; o yt-dlp (e o requests) seguiam
@@ -836,6 +869,15 @@ def _original_name_for(filename: str) -> str:
     except Exception:
         pass
     return _result_base(filename)
+
+def _nome_seguro_arquivo(name: str) -> str:
+    """Nome de exibição para virar nome de arquivo (entrada de ZIP, download).
+    O nome vem do usuário (upload) ou da legenda raspada: sem separadores de
+    caminho, sem controle e sem pontos no início — "../../x" virava uma entrada
+    de ZIP fora da pasta de extração em descompactadores menos cuidadosos."""
+    limpo = re.sub(r"[/\\\x00-\x1f]+", "_", str(name or "")).strip().lstrip(".")
+    return limpo[:150] or "arquivo"
+
 
 def _tem_extensao_real(name: str) -> bool:
     """Se `name` já termina numa extensão de arquivo de verdade.
@@ -1545,13 +1587,7 @@ async def _lifespan(_app: FastAPI):
     # vez no terminal — não há como recuperá-las depois, só trocar.
     created = auth.ensure_initialized()
     if created:
-        print("\n" + "═" * 62)
-        print("  SENHAS DE ACESSO CRIADAS (anote — só aparecem desta vez)")
-        for role, pw in created.items():
-            label = "ADMIN (você)" if role == auth.ROLE_ADMIN else "FUNCIONÁRIOS (área pública)"
-            print(f"    {label:<28} {pw}")
-        print("  Troque quando quiser em Configurações → Área Pública.")
-        print("═" * 62 + "\n")
+        _anunciar_senhas_iniciais(created)
     # Assinaturas: liga o módulo ao pipeline e sobe o poller de fundo.
     try:
         _configure_subscriptions()
@@ -1585,6 +1621,30 @@ async def _lifespan(_app: FastAPI):
         apikeys.flush()
     except Exception:   # noqa: BLE001
         pass
+
+def _anunciar_senhas_iniciais(created: dict) -> None:
+    """Mostra as senhas recém-geradas UMA vez. Num terminal, imprime. Com a saída
+    redirecionada para arquivo (nohup, launchd), imprimir deixaria as senhas
+    gravadas num log legível por outros usuários; então elas vão para um arquivo
+    0600 em .whisper_data e só o caminho é impresso."""
+    linhas = ["SENHAS DE ACESSO CRIADAS (anote — só aparecem desta vez)"]
+    for role, pw in created.items():
+        label = "ADMIN (você)" if role == auth.ROLE_ADMIN else "FUNCIONÁRIOS (área pública)"
+        linhas.append(f"    {label:<28} {pw}")
+    linhas.append("Troque quando quiser em Configurações → Área Pública.")
+    if sys.stdout.isatty():
+        print("\n" + "═" * 62)
+        for l in linhas:
+            print("  " + l)
+        print("═" * 62 + "\n")
+        return
+    destino = os.path.join(DATA_DIR, "senhas-iniciais.txt")
+    fd = os.open(destino, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(linhas) + "\nApague este arquivo depois de anotar as senhas.\n")
+    os.chmod(destino, 0o600)
+    print(f"Senhas iniciais criadas: veja {destino} (apague depois de anotar).")
+
 
 # Schema/Swagger internos desligados: a equipe (login público) veria o schema de
 # TODAS as rotas internas. A documentação pública da API é a /api/v1/docs.
@@ -1839,6 +1899,9 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     path = request.url.path
     request.state.api_key_id = None
 
+    if not _host_permitido(request.headers.get("host", "")):
+        return JSONResponse({"detail": "Host não permitido."}, status_code=421)
+
     if _query_tem_chave(request.query_params):
         return _guard_error(path, 400, "Chave de API na URL não é aceita; "
                             "envie no header Authorization: Bearer.", "invalid_request")
@@ -1923,6 +1986,21 @@ async def _auth_and_csrf_guard(request: Request, call_next):
         return grande
     return await call_next(request)
 
+# Registrado DEPOIS do porteiro de autenticação: no Starlette o último
+# middleware registrado é o mais externo, então estes cabeçalhos valem também
+# para as respostas 401/403/421 que o porteiro devolve sozinho.
+@app.middleware("http")
+async def _cabecalhos_de_seguranca(request: Request, call_next):
+    """Em toda resposta: nosniff (o navegador nunca "adivinha" HTML/SVG num
+    arquivo servido por tipo genérico) e SAMEORIGIN (as telas não podem ser
+    embutidas por outro site para clickjacking). Rotas que já definem o próprio
+    valor mantêm o delas."""
+    resp = await call_next(request)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    return resp
+
+
 def _cookie_is_secure(request: Request) -> bool:
     """Marca o cookie como Secure quando a página está em HTTPS.
 
@@ -1960,7 +2038,9 @@ async def api_auth_login(request: Request, password: str = Form(...)):
     # anônimo mandando senhas erradas não consegue trancar o login de todo mundo
     # (o bloqueio global negava até a senha certa). O freio contra força bruta é
     # o custo do PBKDF2 (serializado) somado ao 429 nas tentativas erradas.
-    role = auth.role_for_password(password or "")
+    # PBKDF2 (260k rodadas) numa thread: no handler async ele travava o servidor
+    # inteiro ~0,3 s por tentativa. role_for_password serializa as checagens.
+    role = await run_in_threadpool(auth.role_for_password, password or "")
     if not role:
         auth.record_login_failure()
         locked = auth.login_locked_for()
@@ -2145,7 +2225,11 @@ async def api_history(request: Request):
     # Build a {file -> url} index from media.json so the UI can show/reopen the
     # original link, and so legacy entries (no stored source) can be classified
     # by whether they had a yt-dlp URL.
-    media_url_map = {m.get("file"): m.get("url") for m in _load_media()}
+    # Só o catálogo de mídia que o papel pode ver: se os dois catálogos
+    # discordassem sobre um arquivo, a equipe veria a URL de origem de um item
+    # que no catálogo de mídia é privado.
+    media_url_map = {m.get("file"): m.get("url")
+                     for m in _scope_entries(_load_media(), _role_of(request))}
     out = []
     for h in history:
         entry = dict(h)
@@ -2286,7 +2370,8 @@ async def api_ytdlp_update(request: Request):
                 "Feche o app e abra de novo usando o Python do venv do projeto "
                 "(./venv/bin/python whisper-app.py) em vez do Python do sistema.",
             )
-        raise HTTPException(500, f"Falha ao atualizar: {(result.stderr or result.stdout)[-500:]}")
+        _log_interno("ytdlp-update", (result.stderr or result.stdout)[-2000:])
+        raise HTTPException(500, "Falha ao atualizar o yt-dlp. Detalhes no log do servidor.")
     _YTDLP_UPDATE_CHECK_CACHE["latest"] = None  # força recheck na próxima consulta a /status
     return {"ok": True, "restart_required": True, "output": result.stdout[-800:]}
 
@@ -2897,7 +2982,10 @@ async def api_media_history(request: Request):
     # Biblioteca e Transcrições são a MESMA mídia vista de dois ângulos, ligadas
     # pelo nome do arquivo. Sem este cruzamento, a Biblioteca não sabia dizer se
     # o item já tem transcrição — e o usuário tinha que procurar na outra aba.
-    historico = {h.get("file"): h for h in _load_history() if h.get("file")}
+    # Idem: só o histórico visível para o papel (status, modelo, data e task_id
+    # de uma transcrição privada não podem vazar via o item de mídia público).
+    historico = {h.get("file"): h for h in _scope_entries(_load_history(), _role_of(request))
+                 if h.get("file")}
     out = []
     for m in media:
         entry = dict(m)
@@ -3213,7 +3301,8 @@ async def api_delete_media(filename: str, request: Request):
         try:
             os.remove(path)
         except Exception as e:
-            raise HTTPException(500, f"Erro ao deletar: {e}")
+            _log_interno("delete", e)
+            raise HTTPException(500, "Erro ao apagar o arquivo. Detalhes no log do servidor.")
     _cleanup_social_sidecars(filename)
 
     with _media_lock:
@@ -3378,7 +3467,8 @@ async def api_transcribe(
         raise
     except Exception as e:
         _safe_remove(upload_path)
-        raise HTTPException(500, f"Erro ao salvar upload: {e}")
+        _log_interno("upload", e)
+        raise HTTPException(500, "Erro ao salvar o upload. Detalhes no log do servidor.")
 
     _set_task(task_id, status="queued", progress=0,
               name=original_name, filename=filename)
@@ -3641,7 +3731,7 @@ async def api_download(filename: str, fmt: str, request: Request):
     path = os.path.join(d, fname)
     if not os.path.exists(path):
         raise HTTPException(404, "Arquivo não encontrado")
-    original = _original_name_for(filename)
+    original = _nome_seguro_arquivo(_original_name_for(filename))
     ext_map = {"txt": ".txt", "srt": ".srt", "json": ".json", "timestamps": "_timestamps.txt", "md": ".md"}
     download_name = f"{original}{ext_map[fmt]}"
     return FileResponse(path, media_type=media, filename=download_name)
@@ -3664,8 +3754,8 @@ async def api_download_with_original(filename: str, request: Request):
 
     _ensure_markdown(filename)  # inclui .md mesmo em transcrições salvas antes do export existir
 
-    display    = _original_name_for(filename)        # user-facing stem, e.g. "Minha Aula"
-    media_name = _original_media_name_for(filename)   # with extension, e.g. "Minha Aula.mp3"
+    display    = _nome_seguro_arquivo(_original_name_for(filename))        # user-facing stem, e.g. "Minha Aula"
+    media_name = _nome_seguro_arquivo(_original_media_name_for(filename))   # with extension, e.g. "Minha Aula.mp3"
 
     zip_name = f"{base}_completo_{uuid.uuid4().hex[:8]}.zip"
     zip_path = os.path.join(DATA_DIR, zip_name)
@@ -3767,7 +3857,7 @@ async def api_download_selected_zip(request: Request, files: str = Form(...),
         if os.path.isdir(d):
             if "md" in chosen:
                 _ensure_markdown(fn, history_cache)  # gera .md se a transcrição é anterior ao export
-            entries.append((base, d, _original_name_for(fn)))
+            entries.append((base, d, _nome_seguro_arquivo(_original_name_for(fn))))
 
     if not entries:
         raise HTTPException(404, "Nenhum resultado encontrado para os arquivos selecionados")
@@ -4431,9 +4521,20 @@ async def api_transcribe_batch(
     do_filter = filter_fillers == "true"
     new_vis = _visibility_for_new(request)
     task_ids: list[str] = []
-    for u in clean:
+
+    def _validar(u):
         try:
-            u = _validate_media_url(u)   # SSRF + scheme guard per URL (finding #10)
+            return _validate_media_url(u)   # SSRF + scheme guard per URL (finding #10)
+        except HTTPException:
+            return None
+
+    # A validação resolve DNS de até 150 hosts: numa thread, para não travar o
+    # servidor inteiro enquanto isso.
+    validadas = await run_in_threadpool(lambda: [_validar(u) for u in clean])
+    for u in validadas:
+        try:
+            if u is None:
+                raise ValueError("URL recusada")
             if do_transcribe:
                 res = _kickoff_url_transcription(u, model, language, task, do_filter, folder,
                                                  visibility=new_vis)
@@ -5625,6 +5726,11 @@ async def api_folders_rename(request: Request, old_path: str = Form(...),
             if a not in new_paths:
                 new_paths.append(a)
         _save_folders_paths(new_paths)
+        # A lista de pastas da equipe acompanha o novo nome (antes ficava o antigo).
+        pub = _load_public_folders()
+        if pub:
+            novos_pub = {(_remap(p) or p) for p in pub}
+            _atomic_write_json(PUBLIC_FOLDERS_FILE, sorted(novos_pub))
 
     # Rename folder field in history entries
     with _history_lock:
@@ -5676,6 +5782,11 @@ async def api_folders_delete(request: Request, path: str = Form(...),
         paths = _load_folders_paths()
         new_paths = [p for p in paths if p != path and not p.startswith(prefix)]
         _save_folders_paths(new_paths)
+        # Também some da lista de pastas da equipe (senão o nome antigo continuava lá).
+        pub = _load_public_folders()
+        if pub:
+            _atomic_write_json(PUBLIC_FOLDERS_FILE,
+                               sorted(p for p in pub if p != path and not p.startswith(prefix)))
 
     # Update history entries
     with _history_lock:
@@ -5874,6 +5985,26 @@ def _compress_update_catalogs(old_file: str, new_file: str, new_size: int) -> No
             _atomic_write_json(HISTORY_FILE, history)
     _api_jobs_rename(old_file, new_file)
 
+def _compress_add_copy(old_file: str, new_file: str, new_size: int) -> None:
+    """replace=False: antes, o catálogo era repontado para a cópia "_comprimido"
+    e o original ficava fora do catálogo (privado por padrão) e sem a ligação
+    com a transcrição. Agora o original fica como está e a cópia é um item novo
+    que herda visibilidade e pasta."""
+    with _media_lock:
+        media = _load_media()
+        orig = next((m for m in media if m.get("file") == old_file), None)
+        if orig is None or any(m.get("file") == new_file for m in media):
+            return
+        copia = dict(orig)
+        copia["file"] = new_file
+        copia["size_bytes"] = new_size
+        copia["is_transcribed"] = False
+        stem = os.path.splitext(orig.get("name") or old_file)[0]
+        copia["name"] = f"{stem} (comprimido){os.path.splitext(new_file)[1]}"
+        media.append(copia)
+        _atomic_write_json(MEDIA_FILE, media)
+
+
 def _run_compression(task_id: str, filename: str, preset: str,
                      replace: bool, prefer_hevc: bool) -> None:
     path = os.path.join(UPLOAD_DIR, filename)
@@ -5904,7 +6035,12 @@ def _run_compression(task_id: str, filename: str, preset: str,
             return
 
         new_file = result["file"]
-        _compress_update_catalogs(filename, new_file, result["new_bytes"])
+        if replace:
+            _compress_update_catalogs(filename, new_file, result["new_bytes"])
+        else:
+            # Cópia ao lado: o original segue catalogado com a transcrição; a cópia
+            # entra como item novo com a mesma visibilidade e pasta.
+            _compress_add_copy(filename, new_file, result["new_bytes"])
         _set_task(task_id, status="done", progress=100, phase="done",
                   phase_progress=100, filename=new_file,
                   saved_bytes=result["saved_bytes"], saved_pct=result["saved_pct"],
@@ -5935,8 +6071,13 @@ async def api_compress_plan(filename: str, request: Request, preset: str = "medi
     path = os.path.join(UPLOAD_DIR, filename)
     if not os.path.exists(path):
         raise HTTPException(404, "Arquivo não encontrado")
+    # ffprobe conta no mesmo teto da compressão (antes rodava fora do semáforo
+    # para qualquer sessão da equipe) e roda numa thread, fora do loop async.
+    def _planejar():
+        with _compress_sem:
+            return compressor.plan(path, preset)
     try:
-        return compressor.plan(path, preset)
+        return await run_in_threadpool(_planejar)
     except compressor.CompressError as e:
         raise HTTPException(400, str(e))
 
@@ -5987,7 +6128,8 @@ async def api_compress_upload(request: Request,
         raise
     except Exception as e:
         _safe_remove(upload_path)
-        raise HTTPException(500, f"Erro ao receber o arquivo: {e}")
+        _log_interno("compress-upload", e)
+        raise HTTPException(500, "Erro ao receber o arquivo. Detalhes no log do servidor.")
 
     _mark_pending_visibility(filename, _visibility_for_new(request))
     _save_media(filename, original_name, is_transcribed=False, status="processing")
@@ -6110,7 +6252,8 @@ async def api_kb_set_folder(request: Request, folder: str = Form(...),
         try:
             await asyncio.to_thread(kb.exportar, DATA_DIR, KB_DIR, [folder])
         except Exception as exc:   # noqa: BLE001
-            raise HTTPException(500, f"Não consegui exportar a pasta: {exc}")
+            _log_interno("kb-export", exc)
+            raise HTTPException(500, "Não consegui exportar a pasta. Detalhes no log do servidor.")
     return await asyncio.to_thread(kb.status, DATA_DIR, KB_DIR)
 
 @app.get("/api/kb/zip")
@@ -6590,7 +6733,10 @@ def _car_access(request: Request) -> None:
     cid = request.path_params.get("cid")
     if cid is None:
         return
-    doc = _car_doc(cid, allow_deleted=request.url.path.endswith("/restore"))
+    # Lixeira só é visível na rota de restaurar — comparada pelo caminho exato,
+    # não por sufixo (que também casaria com /{cid}/assets/restore).
+    restaurar = request.url.path.rstrip("/") == f"/api/carousel/{cid}/restore"
+    doc = _car_doc(cid, allow_deleted=restaurar)
     if not _car_can_see(doc, role):
         raise HTTPException(404, "Carrossel não encontrado.")
 
@@ -6697,7 +6843,8 @@ async def _car_save_upload(upload, dest_path: str, cap: int) -> int:
         raise
     except Exception as e:  # noqa: BLE001
         _safe_remove(dest_path)
-        raise HTTPException(500, f"Erro ao salvar upload: {_car_scrub(e)}")
+        _log_interno("carousel-upload", e)
+        raise HTTPException(500, "Erro ao salvar o upload. Detalhes no log do servidor.")
     return size
 
 
@@ -6714,8 +6861,31 @@ def _car_has(upload) -> bool:
     return upload is not None and bool(getattr(upload, "filename", ""))
 
 
+_CAR_MAX_SYNC_AI = 3            # chamadas de IA síncronas (aba IA do editor) ao mesmo tempo, por papel
+_car_sync_ai: dict = {}
+_car_sync_ai_lock = threading.Lock()
+
+
 async def _car_ai(fn, *args, **kw):
-    """Roda uma operação de IA (bloqueante) fora do loop e traduz as falhas em HTTP."""
+    """Roda uma operação de IA (bloqueante) fora do loop e traduz as falhas em HTTP.
+
+    Conta contra um teto por papel: essas chamadas não passam pelo
+    _CAR_MAX_CREATE_JOBS e cada uma segura uma thread do pool compartilhado
+    durante a chamada paga à IA."""
+    role = next((getattr(a, "user", None) for a in list(args) + list(kw.values())
+                 if isinstance(a, carousel_ai.TextAI)), None) or "admin"
+    with _car_sync_ai_lock:
+        if _car_sync_ai.get(role, 0) >= _CAR_MAX_SYNC_AI:
+            raise HTTPException(429, "Já há pedidos de IA em andamento. Espere um terminar.")
+        _car_sync_ai[role] = _car_sync_ai.get(role, 0) + 1
+    try:
+        return await _car_ai_run(fn, *args, **kw)
+    finally:
+        with _car_sync_ai_lock:
+            _car_sync_ai[role] = max(0, _car_sync_ai.get(role, 1) - 1)
+
+
+async def _car_ai_run(fn, *args, **kw):
     try:
         return await run_in_threadpool(fn, *args, **kw)
     except carousel_llm.LLMError as e:
@@ -6776,7 +6946,9 @@ def _car_public_view(doc: dict) -> dict:
     doc = _car_with_identity(doc)
     out = {k: v for k, v in doc.items()
            if k not in ("usage", "source", "analysis", "error", "image_progress", "generated",
-                        "owner", "identity_id", "deleted_at")}
+                        "owner", "identity_id", "deleted_at",
+                        # iguais ao que a cópia por link já remove (store._PRIVATE_FIELDS)
+                        "score", "source_carousel_id")}
     out["share"] = {"enabled": True}
     return out
 
@@ -7126,9 +7298,18 @@ def _car_video_of(cid: str):
     return None
 
 
+_CAR_MAX_FRAMES_JOBS = 2        # extrações de quadros (ffmpeg) ao mesmo tempo, por papel
+_car_frames_owner: dict = {}
+
+
 @_car_router.post("/{cid}/frames", status_code=202)
 async def api_carousel_frames(cid: str, body: _CarFramesBody | None = None):
-    _car_doc(cid)
+    doc = _car_doc(cid)
+    dono = carousel_store.owner_of(doc)
+    rodando = sum(1 for jid, r in list(_car_frames_owner.items())
+                  if r == dono and (carousel_jobs.get(jid) or {}).get("status") == "running")
+    if rodando >= _CAR_MAX_FRAMES_JOBS:
+        raise HTTPException(429, "Já há quadros sendo extraídos. Espere terminar.")
     video = _car_video_of(cid)
     if not video:
         raise HTTPException(400, "Este carrossel não tem vídeo para extrair quadros.")
@@ -7167,7 +7348,9 @@ async def api_carousel_frames(cid: str, body: _CarFramesBody | None = None):
         carousel_store.patch_server(cid, fn)
         return {"carousel_id": cid, "frames": nomes}
 
-    return {"job_id": carousel_jobs.start("frames", _target, carousel_id=cid)}
+    jid = carousel_jobs.start("frames", _target, carousel_id=cid)
+    _car_frames_owner[jid] = dono
+    return {"job_id": jid}
 
 
 # ── imagens por IA (Gamma) ─────────────────────────────────────
@@ -7907,7 +8090,11 @@ async def api_vs_col_rename(col_id: int, body: VSCollection, request: Request):
 @_vs_router.delete("/collections/{col_id}")
 async def api_vs_col_delete(col_id: int, request: Request):
     _vs_collection_or_404(col_id, request)
+    membros = next((c["video_ids"] for c in videos_repo.list_collections(_role_of(request))
+                    if c["id"] == col_id), [])
     videos_repo.delete_collection(col_id)
+    for vid in membros:              # o .md desses vídeos ainda citava a coleção apagada
+        await run_in_threadpool(_vs_sync_md, vid)
     return {"ok": True}
 
 
@@ -7996,8 +8183,14 @@ async def api_vs_patch(vid: int, body: VSPatch, request: Request):
 @_vs_router.delete("/{vid}")
 async def api_vs_delete(vid: int, request: Request):
     v = _vs_video_or_404(vid, request)
-    if v["state"] == "processing" and v.get("job_id"):
-        carousel_jobs.cancel(v["job_id"])
+    job = carousel_jobs.get(v.get("job_id") or "") or {}
+    if v["state"] == "processing" or job.get("status") == "running":
+        # Apagar no meio deixava download/transcrição/IA rodando soltos (e
+        # gastando) depois da linha sumir. Pede o cancelamento e só apaga
+        # quando o job parar — o card passa para "erro: cancelado".
+        if v.get("job_id"):
+            carousel_jobs.cancel(v["job_id"])
+        raise HTTPException(409, "Cancelamento pedido. Tente excluir de novo em alguns segundos.")
     apagado = videos_repo.delete_video(vid)
     if apagado:
         videos_md.remove_for(apagado.get("md_path"))

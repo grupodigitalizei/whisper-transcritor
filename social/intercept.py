@@ -18,6 +18,21 @@ import threading
 from .core import DATA_DIR
 from .collector import ego_available
 
+
+def _safe_url(u) -> str:
+    """Só http(s), sem aspas/contrabarra/espaço/controle (ver medialink._safe_url)."""
+    u = str(u or "").strip()
+    if not re.match(r"^https?://", u, re.I) or re.search(r"[\x00-\x20'\"`\\<>]", u):
+        return ""
+    return u
+
+
+def _fill(template: str, mapping: dict) -> str:
+    """Substitui todos os __PLACEHOLDER__ em UMA passada (valores já como
+    literais JS). Com .replace() encadeado, um handle como "__PATTERNS__" dentro
+    da URL era reexpandido pela substituição seguinte e quebrava o script."""
+    return re.sub(r"__[A-Z_]+__", lambda m: mapping.get(m.group(0), m.group(0)), template)
+
 # Padrões de URL que carregam o feed de cada rede
 PLATFORMS = {
     "instagram": {
@@ -46,7 +61,7 @@ NODE_TEMPLATE = r"""
 const TARGET_URL = __TARGET_URL__
 const MAX_ITEMS  = __MAX_ITEMS__
 const MAX_SCROLLS= __MAX_SCROLLS__
-const OUT_FILE   = '__OUT_FILE__'
+const OUT_FILE   = __OUT_FILE__
 const PATTERNS   = __PATTERNS__
 
 const task = await useOrCreateTaskSpace('igsorter intercept')
@@ -217,12 +232,13 @@ def capture(platform, target, max_items=100, max_scrolls=40, on_progress=None):
         cfg["profile_url"].format(user=target.strip().lstrip("@"))
 
     tmp = os.path.join(DATA_DIR, f".intercept_{platform}_{os.getpid()}.json")
-    script = (NODE_TEMPLATE
-              .replace("__TARGET_URL__", json.dumps(url))
-              .replace("__MAX_ITEMS__", str(int(max_items)))
-              .replace("__MAX_SCROLLS__", str(int(max_scrolls)))
-              .replace("__OUT_FILE__", tmp)
-              .replace("__PATTERNS__", json.dumps(cfg["patterns"])))
+    script = _fill(NODE_TEMPLATE, {
+        "__TARGET_URL__": json.dumps(url),
+        "__MAX_ITEMS__": str(int(max_items)),
+        "__MAX_SCROLLS__": str(int(max_scrolls)),
+        "__OUT_FILE__": json.dumps(tmp),
+        "__PATTERNS__": json.dumps(cfg["patterns"]),
+    })
     output = _run_ego(script, on_progress)
 
     if not os.path.isfile(tmp):
@@ -236,7 +252,7 @@ def capture(platform, target, max_items=100, max_scrolls=40, on_progress=None):
 
 RESOLVE_TEMPLATE = r"""
 const TARGET_URL = __TARGET_URL__
-const OUT_FILE   = '__OUT_FILE__'
+const OUT_FILE   = __OUT_FILE__
 
 const task = await useOrCreateTaskSpace('resolver midia')
 await openOrReuseTab(TARGET_URL, { wait: true, timeout: 30 })
@@ -322,8 +338,8 @@ def resolve_media(url):
     if not ego_available():
         raise RuntimeError("ego lite não encontrado para resolver a mídia")
     tmp = os.path.join(DATA_DIR, f".resolve_{os.getpid()}.json")
-    script = (RESOLVE_TEMPLATE.replace("__TARGET_URL__", json.dumps(url))
-                              .replace("__OUT_FILE__", tmp))
+    script = _fill(RESOLVE_TEMPLATE, {"__TARGET_URL__": json.dumps(url),
+                                      "__OUT_FILE__": json.dumps(tmp)})
     _run_ego(script)
     if not os.path.isfile(tmp):
         raise RuntimeError("não consegui abrir a página para achar a mídia")
@@ -373,7 +389,7 @@ def _safe_code(code) -> str:
 def _row(**kw):
     caption = kw.get("caption") or ""
     ts = kw.get("ts")
-    return {"code": _safe_code(kw.get("code")), "url": kw.get("url") or "",
+    return {"code": _safe_code(kw.get("code")), "url": _safe_url(kw.get("url")),
             "type": kw.get("type") or "Reel/Vídeo", "pinned": kw.get("pinned", False),
             "date": dt.datetime.fromtimestamp(ts).isoformat() if ts else None,
             "ts": ts, "caption": caption,

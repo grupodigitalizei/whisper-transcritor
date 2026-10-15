@@ -950,7 +950,9 @@ function dlWithOriginal(filename) {
 // Open the saved source link (yt-dlp URL) in a new tab.
 function openOriginalLink(url) {
   closeAllDDs();
-  if (!url) return;
+  // Só http(s): não depender apenas da validação do servidor para não abrir
+  // um "javascript:"/"data:" guardado no histórico.
+  if (!url || !/^https?:\/\//i.test(String(url))) return;
   window.open(url, '_blank', 'noopener');
 }
 

@@ -31,11 +31,20 @@ def thumbs_supported() -> bool:
 def _fetch_thumb(url, size=(76, 76)):
     if not _PIL_OK:
         return None
+    # thumb_url vem de dados raspados: só CDNs conhecidos, sem seguir
+    # redirecionamento e com teto de tamanho (mesmo funil de social.downloader).
+    from .downloader import _host_ok
+    if not str(url or "").startswith("https://") or not _host_ok(url):
+        return None
     try:
         import requests
-        r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"},
+                         allow_redirects=False, stream=True)
         r.raise_for_status()
-        im = PILImage.open(io.BytesIO(r.content)).convert("RGB")
+        dados = r.raw.read(5 * 1024 * 1024 + 1, decode_content=True)
+        if len(dados) > 5 * 1024 * 1024:
+            return None
+        im = PILImage.open(io.BytesIO(dados)).convert("RGB")
         im.thumbnail(size)
         buf = io.BytesIO()
         im.save(buf, "PNG")

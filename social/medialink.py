@@ -10,6 +10,16 @@ import re
 
 from .core import DATA_DIR, MEDIA_DIR
 
+
+def _safe_url(u) -> str:
+    """URL de linha de coleta vem do extrator (webpage_url do yt-dlp, logo do
+    site de terceiros). Só http(s) e sem aspas, contrabarra, espaço ou caracteres
+    de controle — essa URL depois vira parte de scripts do navegador logado."""
+    u = str(u or "").strip()
+    if not re.match(r"^https?://", u, re.I) or re.search(r"[\x00-\x20'\"`\\<>]", u):
+        return ""
+    return u
+
 # Redes cujo perfil/canal rende uma lista de vídeos (não um vídeo só)
 PLATFORM_NAMES = {
     "TikTok": "TikTok", "Youtube": "YouTube", "YoutubeTab": "YouTube",
@@ -55,7 +65,7 @@ def _row(info, platform=None):
     caption = info.get("description") or info.get("title") or ""
     return {
         "code": info.get("id") or "",
-        "url": info.get("webpage_url") or info.get("url") or "",
+        "url": _safe_url(info.get("webpage_url") or info.get("url") or ""),
         "type": "Reel/Vídeo",
         "pinned": False,
         "date": dt.datetime.fromtimestamp(ts).isoformat() if ts else None,

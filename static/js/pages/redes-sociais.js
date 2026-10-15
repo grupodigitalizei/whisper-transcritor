@@ -74,6 +74,9 @@ function renderSocialKPIs(rows) {
     metric('zap', 'ER médio', (erAvg != null ? erAvg.toFixed(2) : '—') + '<small> %</small>');
 }
 
+// Link para fora só com http(s): a URL vem do extrator/da rede, e um
+// "javascript:" viraria execução ao clicar.
+function socialSafeHref(u) { return /^https?:\/\//i.test(String(u || '')) ? String(u) : '#'; }
 function socialThumbUrl(u) { return '/api/social/thumb?url=' + encodeURIComponent(u); }
 function socialMediaUrl(u) { return '/api/social/media?url=' + encodeURIComponent(u); }
 
@@ -81,6 +84,8 @@ const _SOCIAL_TYPE_ICON = { 'Reel/Vídeo': 'film', 'Foto': 'image', 'Carrossel':
 
 function socialFmtNum(n) {
   if (n === null || n === undefined) return '—';
+  n = Number(n);                      // vai para innerHTML: só número, nunca texto
+  if (!Number.isFinite(n)) return '—';
   if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace('.0', '') + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1).replace('.0', '') + 'K';
   return String(n);
@@ -147,7 +152,7 @@ async function refreshSocialDatasets() {
     if (!list.length) { picker.style.display = 'none'; return; }
     picker.style.display = '';
     picker.innerHTML = '<option value="">Coletas anteriores…</option>' +
-      list.map(d => `<option value="${esc(d.id)}">@${esc(d.username)} · ${d.count} posts · ${socialFmtDate(d.collected_at)}</option>`).join('');
+      list.map(d => `<option value="${esc(d.id)}">@${esc(d.username)} · ${Number(d.count) || 0} posts · ${socialFmtDate(d.collected_at)}</option>`).join('');
   } catch (e) { /* ignore */ }
 }
 
@@ -311,7 +316,7 @@ function renderSocialGrid() {
     const typeBadge = `<span class="social-badge">${sic(_SOCIAL_TYPE_ICON[r.type] || 'image')} ${esc(typeLabel)}</span>`;
     const durBadge = r.duration_s ? `<span class="social-dur">${sic('play')} ${socialFmtDur(r.duration_s)}</span>` : '';
     const erBadge = (r.er !== null && r.er !== undefined)
-      ? `<span class="social-er social-er-${socialErCls(r.er)}">ER ${r.er}%</span>` : '';
+      ? `<span class="social-er social-er-${socialErCls(r.er)}">ER ${esc(String(Number(r.er)))}%</span>` : '';
     // jsAttr (e não esc) porque isto entra num literal JS dentro de onclick:
     // o parser de HTML decodifica &#39; ANTES de o JS compilar, então esc()
     // deixaria a aspa escapar da string. Mesmo padrão do resto do app.
@@ -330,7 +335,7 @@ function renderSocialGrid() {
           <button type="button" class="social-iconbtn" title="Baixar mídia" aria-label="Baixar mídia" onclick="event.stopPropagation();socialQuickDownload('${cd}', this)">${sic('dl')}</button>
           <button type="button" class="social-iconbtn" title="Baixar métricas (CSV)" aria-label="Baixar métricas" onclick="event.stopPropagation();socialDownloadMetrics('${cd}')">${sic('chart')}</button>
           <button type="button" class="social-iconbtn" title="Baixar comentários (CSV)" aria-label="Baixar comentários" onclick="event.stopPropagation();socialFetchComments('${cd}', this)">${sic('comment')}</button>
-          <a class="social-iconbtn" href="${esc(r.url)}" target="_blank" rel="noopener" title="Abrir na rede" aria-label="Abrir na rede" onclick="event.stopPropagation()">${sic('ext')}</a>
+          <a class="social-iconbtn" href="${esc(socialSafeHref(r.url))}" target="_blank" rel="noopener" title="Abrir na rede" aria-label="Abrir na rede" onclick="event.stopPropagation()">${sic('ext')}</a>
         </div>
       </div>
       <div class="social-meta">
@@ -577,8 +582,10 @@ function toggleSocialInsights() {
 
 function socialComputeTrends(rows) {
   const WD = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo'];
+  // Object.create(null): chaves vêm de terceiros (tipo do post, hashtags) e um
+  // '#__proto__' numa legenda poluía Object.prototype e quebrava o painel.
   const agg = (keyfn) => {
-    const b = {};
+    const b = Object.create(null);
     rows.forEach(r => {
       const k = keyfn(r); if (k === null || k === undefined) return;
       const e = b[k] || (b[k] = { n: 0, er: [], views: [] });
@@ -602,7 +609,7 @@ function socialComputeTrends(rows) {
   const order = ['0–15s', '15–30s', '30–60s', '60–90s', '90s+'];
   let duration = agg(durBucket).sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
   let type = agg(r => r.type);
-  const hb = {};
+  const hb = Object.create(null);
   rows.forEach(r => new Set(r.hashtags || []).forEach(h => {
     h = h.toLowerCase();
     const e = hb[h] || (hb[h] = { n: 0, er: [] });

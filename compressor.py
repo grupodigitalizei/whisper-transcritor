@@ -263,6 +263,17 @@ def _build_cmd(src: str, dst: str, p: dict, caps: dict, prefer_hevc: bool) -> li
 _TIME_RE = re.compile(r"out_time_ms=(\d+)")
 
 
+def _nome_livre(caminho: str) -> str:
+    """Primeiro nome que ainda não existe: arquivo.mp4, arquivo_2.mp4, ..."""
+    if not os.path.exists(caminho):
+        return caminho
+    base, ext = os.path.splitext(caminho)
+    n = 2
+    while os.path.exists(f"{base}_{n}{ext}"):
+        n += 1
+    return f"{base}_{n}{ext}"
+
+
 def compress(path: str, preset: str = "medio", *, replace: bool = True,
              prefer_hevc: bool = False, on_progress=None, is_cancelled=None) -> dict:
     """Comprime `path`. Devolve o resumo do que aconteceu.
@@ -338,6 +349,10 @@ def compress(path: str, preset: str = "medio", *, replace: bool = True,
 
         if replace:
             final_path = os.path.splitext(path)[0] + out_ext
+            if final_path != path and os.path.exists(final_path):
+                # Trocar de container (.mkv → .mp4) não pode sobrescrever OUTRO
+                # arquivo que já tenha esse nome.
+                final_path = _nome_livre(final_path)
             os.replace(tmp_out, final_path)
             if final_path != path and os.path.exists(path):
                 # Trocou de container (ex.: .mkv → .mp4): o antigo sai de cena.
@@ -346,7 +361,7 @@ def compress(path: str, preset: str = "medio", *, replace: bool = True,
                 except OSError:
                     pass
         else:
-            final_path = os.path.splitext(path)[0] + "_comprimido" + out_ext
+            final_path = _nome_livre(os.path.splitext(path)[0] + "_comprimido" + out_ext)
             os.replace(tmp_out, final_path)
 
         return {

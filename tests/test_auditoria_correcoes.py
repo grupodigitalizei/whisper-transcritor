@@ -219,3 +219,87 @@ def test_teto_agregado_de_tarefas(monkeypatch):
     assert e.value.status_code == 429
     monkeypatch.setattr(wa, "_tasks", {"t0": {"status": "done"}})
     wa._assert_task_capacity(2)                                   # terminais não contam
+
+
+# ═══ Endurecimento pós-auditoria ═════════════════════════════════════════════
+def test_host_fora_da_lista_recebe_421():
+    st, _h, _c = chamar(wa.app, "GET", "/login", headers={"host": "evil.com"})
+    assert st == 421
+    assert wa._host_permitido("meu-mac.tailnet.ts.net") and wa._host_permitido("127.0.0.1:7860")
+    assert not wa._host_permitido("127.0.0.1.evil.com")
+
+
+def test_host_extra_por_variavel(monkeypatch):
+    monkeypatch.setenv("WHISPER_ALLOWED_HOSTS", "transcricoes.exemplo.com")
+    assert wa._host_permitido("transcricoes.exemplo.com")
+
+
+def test_cabecalhos_de_seguranca_em_toda_resposta():
+    for path in ("/login", "/api/me"):
+        _st, h, _c = chamar(wa.app, "GET", path)
+        assert h.get("x-content-type-options") == "nosniff"
+        assert h.get("x-frame-options") == "SAMEORIGIN"
+
+
+@pytest.mark.parametrize("nome,esperado", [
+    ("../../../x", "_.._.._x"), ("a/b\\c", "a_b_c"), (".oculto", "oculto"), ("", "arquivo"),
+    ("Minha Aula", "Minha Aula")])
+def test_nome_seguro_para_zip(nome, esperado):
+    assert wa._nome_seguro_arquivo(nome) == esperado
+
+
+@pytest.mark.parametrize("url,ok", [
+    ("https://www.instagram.com/p/Abc/", True), ("https://x/a'b", False),
+    ("javascript:alert(1)", False), ("http://x/a b", False), ("https://x/a\\b", False)])
+def test_url_de_linha_raspada(url, ok):
+    from social import intercept, medialink
+    assert bool(medialink._safe_url(url)) is ok
+    assert bool(intercept._safe_url(url)) is ok
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node ausente")
+def test_scripts_do_ego_em_uma_passada(tmp_path):
+    from social import intercept
+    for tpl, m in ((intercept.NODE_TEMPLATE, {
+            "__TARGET_URL__": json.dumps("https://x/a'__PATTERNS__"), "__MAX_ITEMS__": "5",
+            "__MAX_SCROLLS__": "3", "__OUT_FILE__": json.dumps("/tmp/o'x.json"), "__PATTERNS__": "[]"}),
+            (intercept.RESOLVE_TEMPLATE, {"__TARGET_URL__": json.dumps("https://x/__OUT_FILE__'"),
+                                          "__OUT_FILE__": json.dumps("/tmp/r.json")})):
+        f = tmp_path / "s.mjs"
+        f.write_text(intercept._fill(tpl, m))
+        assert subprocess.run(["node", "--check", str(f)]).returncode == 0
+
+
+@pytest.mark.parametrize("alvo", ["https://evil.com\\@youtube.com/x", "https://u:p@youtube.com/@c"])
+def test_assinatura_recusa_usuario_ou_contrabarra(alvo):
+    import subscriptions
+    with pytest.raises(ValueError):
+        subscriptions._clean_target("youtube", alvo)
+
+
+def test_assinatura_valida_idioma():
+    import subscriptions
+    assert subscriptions._clean_language("EN") == "en"
+    with pytest.raises(ValueError):
+        subscriptions._clean_language("pt; rm -rf")
+
+
+def test_compressao_nao_sobrescreve_outro_arquivo(tmp_path):
+    import compressor
+    (tmp_path / "a.mp4").write_bytes(b"x")
+    (tmp_path / "a_2.mp4").write_bytes(b"x")
+    assert compressor._nome_livre(str(tmp_path / "a.mp4")) == str(tmp_path / "a_3.mp4")
+    assert compressor._nome_livre(str(tmp_path / "b.mp4")) == str(tmp_path / "b.mp4")
+
+
+def test_link_compartilhado_nao_mostra_score(tmp_path, monkeypatch):
+    # _car_with_identity cria a identidade padrão: a pasta tem de ser temporária.
+    monkeypatch.setattr(wa, "_car_with_identity", lambda d: dict(d))
+    doc = {"id": "c1", "title": "t", "slides": [], "score": {"gancho": 70},
+           "source_carousel_id": "c0", "owner": "admin", "identity_id": None}
+    out = wa._car_public_view(doc)
+    assert "score" not in out and "source_carousel_id" not in out and "owner" not in out
+
+
+def test_login_aceita_senha_com_espacos_nas_pontas():
+    assert auth.role_for_password("  senha-admin-correta  ") == auth.ROLE_ADMIN

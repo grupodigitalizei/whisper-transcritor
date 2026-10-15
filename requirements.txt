@@ -32,13 +32,16 @@ typing-inspection==0.4.2
 typing_extensions==4.15.0
 urllib3==2.7.0
 uvicorn==0.46.0
+# yt-dlp fica com piso (>=) de propósito: os sites mudam toda semana e o app
+# tem botão para atualizar (/api/ytdlp/update). O resto é fixo para a instalação
+# ser reproduzível.
 yt-dlp>=2026.8.19
-yt-dlp-ejs
+yt-dlp-ejs==0.8.0
 
 # Aba Redes Sociais (Instagram via ego-lite): export Excel/CSV das coletas.
 # openpyxl é obrigatório para o export; Pillow é opcional (só habilita as
 # miniaturas dentro do .xlsx — sem ele o Excel sai sem thumbs).
-openpyxl>=3.1
+openpyxl==3.1.5
 # Pillow>=10.0   # opcional: miniaturas no Excel
 
 # Aba Carrosséis: geração de texto com Claude (anthropic). A exportação das
@@ -58,4 +61,4 @@ cffi==2.1.1
 pycparser==3.11
 
 # Dev/test only
-pytest>=8.0
+pytest==9.1.1

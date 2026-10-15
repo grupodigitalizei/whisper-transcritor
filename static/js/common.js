@@ -871,7 +871,7 @@ function _renderFolderNodeHTML(node, hasChildren = false) {
         ${twist}
         ${icon}
         <span class="folder-label" title="${esc(node.name)}">${esc(node.name)}</span>
-        <span class="folder-count">${node.count}</span>
+        <span class="folder-count">${Number(node.count) || 0}</span>
         ${menuBtn}
       </div>
     </li>`;
