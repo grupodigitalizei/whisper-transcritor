@@ -185,6 +185,16 @@ def _espaco_livre() -> int:
         return 0
 
 
+def _item_visivel(cat_id: str, nome: str) -> bool:
+    """A categoria "carousels" aponta para a pasta que também guarda ai.json
+    (chaves de IA cifradas), _identities.json e _usage/, todos com nome iniciado
+    por "_". Só os carrosséis de verdade podem ser listados, servidos ou
+    apagados por aqui — nunca a configuração de IA nem as identidades."""
+    if cat_id == "carousels":
+        return not nome.startswith("_")
+    return True
+
+
 def listar_itens(cat_id: str, limite: int = 500) -> dict:
     """Itens de uma categoria, do maior para o menor."""
     cfg = CATEGORIAS.get(cat_id)
@@ -192,7 +202,7 @@ def listar_itens(cat_id: str, limite: int = 500) -> dict:
         raise KeyError("categoria desconhecida")
     pasta = cfg["pasta"]
     itens = [_item_de(cat_id, nome, os.path.join(pasta, nome))
-             for nome in _listar(pasta)]
+             for nome in _listar(pasta) if _item_visivel(cat_id, nome)]
     itens.sort(key=lambda i: i["bytes"], reverse=True)
     truncado = len(itens) > limite
     return {"id": cat_id, "titulo": cfg["titulo"],
@@ -220,6 +230,9 @@ def apagar(cat_id: str, ids: list) -> dict:
     for bruto in ids:
         nome = os.path.basename((bruto or "").strip())
         if not nome or nome in (".", ".."):
+            continue
+        if not _item_visivel(cat_id, nome):   # ai.json / _identities.json / _usage: nunca
+            falhas.append(nome)
             continue
         caminho = os.path.join(pasta, nome)
         if not _dentro_de(caminho, pasta) or not os.path.exists(caminho):
@@ -383,7 +396,8 @@ def caminho_de(cat_id: str, item_id: str) -> str:
         raise KeyError("categoria desconhecida")
     nome = os.path.basename((item_id or "").strip())
     caminho = os.path.join(cfg["pasta"], nome)
-    if not nome or not _dentro_de(caminho, cfg["pasta"]) or not os.path.isfile(caminho):
+    if (not nome or not _item_visivel(cat_id, nome)
+            or not _dentro_de(caminho, cfg["pasta"]) or not os.path.isfile(caminho)):
         raise FileNotFoundError("item não encontrado")
     return caminho
 
@@ -397,9 +411,15 @@ def sobras() -> list:
     existem — mas também não podem ser apagados às cegas, então aparecem
     listados à parte, com o motivo.
     """
+    # Tudo que é do app entra aqui, senão vira "sobra" apagável — foi assim que
+    # videos/ (banco e mídia), webhooks.json e api_keys.json acabaram oferecidos
+    # para exclusão (inclusive a uma chave de API, que é barrada em /api/videos-
+    # salvos e /api/integracoes). Ao adicionar um módulo novo, inclua o nome aqui.
     esperados = {"history.json", "media.json", "folders.json", "settings.json",
                  "auth.json", "sessions.json", "subscriptions.json",
-                 "public_folders.json", "uploads", "results", "social", "carousels"}
+                 "public_folders.json", "uploads", "results", "social", "carousels",
+                 "videos", "api_keys.json", "api_jobs.json", "webhooks.json",
+                 "webhook_deliveries.json", "app.log", "server.out", "kb_folders.json"}
     out = []
     for nome in _listar(DATA_DIR):
         if nome in esperados or nome.startswith("."):

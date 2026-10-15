@@ -23,6 +23,14 @@ from .core import DATA_DIR, EXPORT_DIR
 from .collector import ego_available, shortcode_to_id
 from .intercept import _run_ego, _num
 
+
+def _fill(template: str, mapping: dict) -> str:
+    """Substitui todos os __PLACEHOLDER__ em UMA passada. Cada valor já vem como
+    literal JS pronto (json.dumps para strings/listas). Como é uma passada só, um
+    nome de placeholder que apareça dentro de um valor já inserido não é
+    reexpandido — ao contrário de .replace() encadeado."""
+    return re.sub(r"__[A-Z_]+__", lambda m: mapping.get(m.group(0), m.group(0)), template)
+
 # Rotas que carregam comentários em cada rede. Vazio = captura tudo que parecer
 # JSON de comentário (fallback para redes não mapeadas).
 COMMENT_PATTERNS = {
@@ -33,10 +41,10 @@ COMMENT_PATTERNS = {
 }
 
 NODE_TEMPLATE = r"""
-const TARGET_URL   = '__TARGET_URL__'
+const TARGET_URL   = __TARGET_URL__
 const MAX_COMMENTS = __MAX_COMMENTS__
 const MAX_ROUNDS   = __MAX_ROUNDS__
-const OUT_FILE     = '__OUT_FILE__'
+const OUT_FILE     = __OUT_FILE__
 const PATTERNS     = __PATTERNS__
 
 const task = await useOrCreateTaskSpace('igsorter comments')
@@ -359,12 +367,19 @@ def _capture(url, platform, max_comments, max_rounds, on_progress=None):
         raise RuntimeError("comando 'ego-browser' não encontrado. Instale o ego lite "
                            "(https://lite.ego.app) e abra o app uma vez.")
     tmp = os.path.join(DATA_DIR, f".comments_{os.getpid()}_{abs(hash(url)) % 10 ** 6}.json")
-    script = (NODE_TEMPLATE
-              .replace("__TARGET_URL__", url)
-              .replace("__MAX_COMMENTS__", str(int(max_comments)))
-              .replace("__MAX_ROUNDS__", str(int(max_rounds)))
-              .replace("__OUT_FILE__", tmp)
-              .replace("__PATTERNS__", json.dumps(COMMENT_PATTERNS.get(platform, []))))
+    # Substituição em UMA passada e com json.dumps em cada valor: a URL vem de
+    # dados raspados (webpage_url do yt-dlp) e ia direto num literal entre aspas,
+    # onde uma aspa fechava a string e o resto virava código no script que roda
+    # em `ego-browser nodejs` com a sessão logada do dono. Em uma passada, um
+    # nome de placeholder que apareça dentro de um valor já inserido não é
+    # reexpandido.
+    script = _fill(NODE_TEMPLATE, {
+        "__TARGET_URL__": json.dumps(url),
+        "__MAX_COMMENTS__": str(int(max_comments)),
+        "__MAX_ROUNDS__": str(int(max_rounds)),
+        "__OUT_FILE__": json.dumps(tmp),
+        "__PATTERNS__": json.dumps(COMMENT_PATTERNS.get(platform, [])),
+    })
     output = _run_ego(script, on_progress)
     if not os.path.isfile(tmp):
         tail = "\n".join(output.splitlines()[-15:])

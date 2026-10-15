@@ -422,8 +422,13 @@ def _children(c, video_ids: list[int]) -> dict:
     for r in c.execute(f"SELECT video_id, tool FROM video_tools WHERE video_id IN ({marks}) "
                        "ORDER BY rowid", video_ids):
         out[r[0]]["tools"].append(r[1])
-    for r in c.execute(f"SELECT video_id, collection_id FROM collection_items "
-                       f"WHERE video_id IN ({marks})", video_ids):
+    # Só coleções do MESMO dono do vídeo: senão um vídeo da equipe que o admin
+    # pôs numa coleção dele exporia o id/nome dessa coleção privada para a equipe.
+    for r in c.execute(
+            f"SELECT i.video_id, i.collection_id FROM collection_items i "
+            f"JOIN collections col ON col.id = i.collection_id "
+            f"JOIN videos v ON v.id = i.video_id "
+            f"WHERE i.video_id IN ({marks}) AND col.owner = v.owner", video_ids):
         out[r[0]]["collections"].append(r[1])
     return out
 
@@ -604,10 +609,14 @@ def set_in_collection(col_id: int, video_id: int, present: bool) -> None:
 
 
 def collection_names_of(video_id: int) -> list[str]:
+    # Só coleções do mesmo dono do vídeo (ver _children): o .md de um vídeo da
+    # equipe não pode trazer o nome de uma coleção privada do admin.
     with db.read() as c:
         return [r[0] for r in c.execute(
-            "SELECT c.name FROM collections c JOIN collection_items i ON i.collection_id = c.id "
-            "WHERE i.video_id = ? ORDER BY c.name", (video_id,))]
+            "SELECT col.name FROM collections col "
+            "JOIN collection_items i ON i.collection_id = col.id "
+            "JOIN videos v ON v.id = i.video_id "
+            "WHERE i.video_id = ? AND col.owner = v.owner ORDER BY col.name", (video_id,))]
 
 
 # ── Busca ──────────────────────────────────────────────────────────────────

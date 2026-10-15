@@ -111,14 +111,24 @@ def media_kind(path: str) -> str:
 
 
 # ── inspeção ───────────────────────────────────────────────────────────────
+# Só contêineres de arquivo único. Demuxers como concat/ffconcat, hls e image2
+# leem OUTROS arquivos citados dentro do que foi enviado — um upload de
+# funcionário poderia, assim, puxar uma mídia privada do admin que esteja na
+# mesma pasta. `-protocol_whitelist file` já tranca protocolos de rede; a lista
+# abaixo tranca os demuxers que referenciam arquivos.
+_SAFE_DEMUXERS = {"mov", "mp4", "m4a", "3gp", "3g2", "mj2", "qt", "matroska", "webm",
+                  "avi", "mpeg", "mpegts", "mp3", "wav", "ogg", "oga", "flac", "aac",
+                  "asf", "flv", "m4v", "mpegvideo", "aiff", "amr", "opus"}
+
+
 def probe(path: str) -> dict:
     """Metadados do arquivo (duração, resolução, bitrate, codec)."""
     if not os.path.isfile(path):
         raise CompressError("arquivo não encontrado")
     try:
         out = subprocess.run(
-            [_ffprobe_bin(), "-v", "error", "-print_format", "json",
-             "-show_format", "-show_streams", path],
+            [_ffprobe_bin(), "-v", "error", "-protocol_whitelist", "file",
+             "-print_format", "json", "-show_format", "-show_streams", path],
             capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
         raise CompressError(f"ffprobe falhou: {exc}")
@@ -130,6 +140,9 @@ def probe(path: str) -> dict:
         raise CompressError("resposta inválida do ffprobe")
 
     fmt = data.get("format") or {}
+    nomes = {n.strip() for n in (fmt.get("format_name") or "").split(",") if n.strip()}
+    if nomes and not (nomes & _SAFE_DEMUXERS):
+        raise CompressError("formato de mídia não suportado")
     streams = data.get("streams") or []
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
@@ -212,7 +225,7 @@ def plan(path: str, preset: str = "medio") -> dict:
 
 # ── compressão ─────────────────────────────────────────────────────────────
 def _build_cmd(src: str, dst: str, p: dict, caps: dict, prefer_hevc: bool) -> list:
-    cmd = [_ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", src]
+    cmd = [_ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-protocol_whitelist", "file", "-i", src]
 
     if p["kind"] == "audio" or not p["has_video"]:
         cmd += ["-vn", "-c:a", "aac", "-b:a", _AUDIO_BITRATE[p["preset"]]]

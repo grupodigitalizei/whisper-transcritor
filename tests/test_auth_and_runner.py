@@ -115,14 +115,17 @@ def test_lockout_triggers_after_max_failures(auth_iso):
     assert auth_iso.login_locked_for() > 0
 
 
-def test_success_resets_failure_streak(auth_iso):
+def test_success_nao_zera_o_historico_de_falhas(auth_iso):
+    # Correção de auditoria: um login bem-sucedido (ex.: a senha de equipe) NÃO
+    # pode devolver fôlego de tentativas contra a senha de admin. As falhas somem
+    # só pela janela de tempo. A senha certa não é barrada pelo bloqueio (isso é
+    # tratado na rota /api/auth/login), então não há impacto de disponibilidade.
     for _ in range(auth_iso._FAIL_MAX - 1):     # um a menos que o gatilho
         auth_iso.record_login_failure()
     assert auth_iso.login_locked_for() == 0
-    auth_iso.record_login_success()             # zera o histórico
-    for _ in range(auth_iso._FAIL_MAX - 1):     # de novo não trava
-        auth_iso.record_login_failure()
-    assert auth_iso.login_locked_for() == 0
+    auth_iso.record_login_success()             # NÃO zera o histórico
+    auth_iso.record_login_failure()             # a de número _FAIL_MAX trava
+    assert auth_iso.login_locked_for() > 0
 
 
 # ════════════════════════════════════════════════════════════════════════════

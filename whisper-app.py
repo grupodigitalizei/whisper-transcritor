@@ -8,6 +8,7 @@ from html import unescape as html_unescape
 # requests era usado em /api/social/media e no download de imagem sem nunca
 # ter sido importado — a rota levantava NameError ao ser chamada.
 import requests
+import contextlib
 from contextlib import asynccontextmanager
 
 # yt-dlp's YouTube extractor needs the Deno runtime (via yt-dlp-ejs) to solve
@@ -274,6 +275,44 @@ def _ip_interno(ip_txt: str) -> bool:
         or ip.is_link_local or ip.is_reserved or ip.is_multicast
 
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+# ── Trava anti-SSRF no nível do socket (audit: redirecionamento não revalidado) ──
+# _validate_media_url só checava a URL inicial; o yt-dlp (e o requests) seguiam
+# um 302 para 127.0.0.1/rede interna sem revalidar. Como toda conexão de saída
+# resolve o host por socket.getaddrinfo, trocamos getaddrinfo por uma versão que,
+# quando a trava está ligada NESTA thread, recusa qualquer resolução que caia em
+# endereço interno — fechando também os saltos de redirecionamento. A trava é por
+# thread (threading.local), então só vale durante um download de URL do usuário e
+# não afeta outras conexões do processo.
+_egress_guard = threading.local()
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _guarded_getaddrinfo(host, *args, **kwargs):
+    infos = _orig_getaddrinfo(host, *args, **kwargs)
+    if getattr(_egress_guard, "block_internal", False):
+        for info in infos:
+            ip = info[4][0]
+            if _ip_interno(ip):
+                raise OSError(f"destino interno bloqueado (anti-SSRF): {host} -> {ip}")
+    return infos
+
+
+socket.getaddrinfo = _guarded_getaddrinfo
+
+
+@contextlib.contextmanager
+def _block_internal_egress():
+    """Enquanto ativo, qualquer fetch nesta thread que resolva para endereço
+    interno falha — vale para a URL inicial E para os saltos de redirecionamento
+    que o yt-dlp/requests seguem por dentro."""
+    prev = getattr(_egress_guard, "block_internal", False)
+    _egress_guard.block_internal = True
+    try:
+        yield
+    finally:
+        _egress_guard.block_internal = prev
+
 
 def _checar_url_publica(url: str, *, esquemas=("http", "https"),
                         permitir_loopback: bool = False) -> str:
@@ -563,15 +602,16 @@ def _ydl_download_with_fallback(url: str, ydl_opts: dict, task_id: str,
             return
         _cleanup_task_files(os.path.splitext(filename)[0])
 
-    info, engine_name = download_engine.run_with_fallback(
-        url, ydl_opts, yt_dlp.YoutubeDL,
-        # Cancelar e pausar são decisões do usuário, não falha de motor: sobem
-        # na hora em vez de disparar a próxima tentativa da cascata.
-        abort_types=(_UserCancelled, _DownloadPaused),
-        on_engine=_on_engine,
-        on_before_retry=_on_before_retry,
-        log=lambda msg: print(f"[download_engine] {msg}"),
-    )
+    with _block_internal_egress():   # redirecionamento do yt-dlp não escapa para a rede interna
+        info, engine_name = download_engine.run_with_fallback(
+            url, ydl_opts, yt_dlp.YoutubeDL,
+            # Cancelar e pausar são decisões do usuário, não falha de motor: sobem
+            # na hora em vez de disparar a próxima tentativa da cascata.
+            abort_types=(_UserCancelled, _DownloadPaused),
+            on_engine=_on_engine,
+            on_before_retry=_on_before_retry,
+            log=lambda msg: print(f"[download_engine] {msg}"),
+        )
     _set_task(task_id, engine=engine_name)
     return info
 
@@ -846,8 +886,37 @@ def _safe_filename(filename: str) -> str:
         raise HTTPException(400, "Filename inválido")
     return filename
 
+# Contêineres de arquivo único aceitos para decodificar. Demuxers como
+# concat/ffconcat, hls e image2 leem OUTROS arquivos citados dentro do que foi
+# enviado — um upload de funcionário poderia fazer o Whisper transcrever uma
+# mídia privada do admin na mesma pasta (o openai-whisper roda `ffmpeg -i` sem
+# fixar o formato). Checamos o formato antes de decodificar.
+_DEMUXERS_SEGUROS = {"mov", "mp4", "m4a", "3gp", "3g2", "mj2", "qt", "matroska", "webm",
+                     "avi", "mpeg", "mpegts", "mp3", "wav", "ogg", "oga", "flac", "aac",
+                     "asf", "flv", "m4v", "mpegvideo", "aiff", "amr", "opus", "wmv", "wma"}
+
+
+def _barra_demuxer_perigoso(path: str) -> None:
+    """Levanta ValueError se o ffprobe vê um formato que referencia outros
+    arquivos (concat, hls, image2…). Sem ffprobe, deixa passar."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return
+    try:
+        out = subprocess.run(
+            [ffprobe, "-v", "error", "-protocol_whitelist", "file",
+             "-show_entries", "format=format_name", "-of", "default=nw=1:nk=1", path],
+            capture_output=True, text=True, timeout=30)
+    except (subprocess.SubprocessError, OSError):
+        return
+    nomes = {n.strip() for n in (out.stdout or "").replace(",", "\n").splitlines() if n.strip()}
+    if nomes and not (nomes & _DEMUXERS_SEGUROS):
+        raise ValueError("formato de mídia não suportado")
+
+
 # ── Transcription core ─────────────────────────────────────────
 def _transcribe_one(path: str, model, language: str, task_type: str) -> dict:
+    _barra_demuxer_perigoso(path)   # upload não pode puxar mídia privada vizinha via ffmpeg
     lang   = None if language == "auto" else language
     result = model.transcribe(path, language=lang, task=task_type, verbose=False)
 
@@ -1306,6 +1375,24 @@ _BATCH_MAX_ITEMS = 150
 
 _ACTIVE_STATES = ("queued", "processing", "paused")
 
+# Teto AGREGADO de tarefas vivas (fila + processando). O _BATCH_MAX_ITEMS limita
+# só UM envio; sem este teto, vários lotes seguidos recriavam o auto-DoS de
+# milhares de threads paradas no semáforo e milhares de entradas no history.json,
+# e ainda empurravam as tarefas do admin para o fim da fila compartilhada.
+_MAX_OPEN_TASKS = 300
+
+
+def _open_task_count() -> int:
+    with _tasks_lock:
+        return sum(1 for t in _tasks.values() if t.get("status") in _ACTIVE_STATES)
+
+
+def _assert_task_capacity(novos: int = 1) -> None:
+    if _open_task_count() + max(0, int(novos)) > _MAX_OPEN_TASKS:
+        raise HTTPException(429, "Há muitas transcrições ou downloads em andamento. "
+                                 "Espere alguns terminarem e tente de novo.")
+
+
 def _active_task_for(filename: str) -> str | None:
     """task_id de uma tarefa viva para este arquivo, ou None.
 
@@ -1693,7 +1780,12 @@ _QUERY_KEY_NAMES = ("api_key", "access_token", "token", "key")
 _V1_CREATE_PATHS = {"/api/v1/transcriptions", "/api/v1/transcriptions/from-url"}
 _BEARER_FORBIDDEN_PREFIXES = ("/api/auth/", "/api/integracoes/", "/api/admin/ia",
                               "/api/carousel",   # cobre também -share e -identities
-                              "/api/videos-salvos")
+                              "/api/videos-salvos",
+                              # /api/storage é tela de administração do navegador: uma
+                              # chave de API chegava por ela ao que é proibido em
+                              # /api/carousel e /api/videos-salvos (apagar carrosséis,
+                              # ai.json, o banco de vídeos, webhooks.json).
+                              "/api/storage")
 _COOKIE_ADMIN_ONLY_PREFIXES = ("/api/v1/", "/api/integracoes/")
 
 def _query_tem_chave(params) -> bool:
@@ -1864,13 +1956,17 @@ async def api_auth_state(request: Request):
 
 @app.post("/api/auth/login")
 async def api_auth_login(request: Request, password: str = Form(...)):
-    locked = auth.login_locked_for()
-    if locked:
-        raise HTTPException(429, f"Muitas tentativas erradas. Tente de novo em "
-                                 f"{max(1, locked // 60)} min.")
+    # A senha correta SEMPRE entra, mesmo durante o "esfriamento": assim um
+    # anônimo mandando senhas erradas não consegue trancar o login de todo mundo
+    # (o bloqueio global negava até a senha certa). O freio contra força bruta é
+    # o custo do PBKDF2 (serializado) somado ao 429 nas tentativas erradas.
     role = auth.role_for_password(password or "")
     if not role:
         auth.record_login_failure()
+        locked = auth.login_locked_for()
+        if locked:
+            raise HTTPException(429, f"Muitas tentativas erradas. Tente de novo em "
+                                     f"{max(1, locked // 60)} min.")
         raise HTTPException(401, "Senha incorreta.")
     auth.record_login_success()
     token = auth.create_session(role)
@@ -2618,7 +2714,8 @@ async def api_social_fetch(
                     tmpdir = tempfile.mkdtemp(dir=UPLOAD_DIR)
                     try:
                         if not (os.path.exists(fpath) and os.path.getsize(fpath) > 0):
-                            res = social_medialink.download(row["url"], dest=tmpdir, on_progress=None)
+                            with _block_internal_egress():
+                                res = social_medialink.download(row["url"], dest=tmpdir, on_progress=None)
                             os.replace(res["file"], fpath)
                         ok, motivo = _media_utilizavel(fpath, precisa_audio=False)
                         if not ok:
@@ -3326,6 +3423,7 @@ async def api_transcribe_existing(request: Request,
         raise HTTPException(400, "Nenhum arquivo informado")
     if len(pedidos) > _BATCH_MAX_ITEMS:
         raise HTTPException(400, f"No máximo {_BATCH_MAX_ITEMS} arquivos por vez.")
+    _assert_task_capacity(len(pedidos))
 
     iniciados, ignorados = [], []
     for filename in pedidos:
@@ -3866,7 +3964,7 @@ def _run_gdrive_download_only(task_id, url, existing_filename=None, visibility=V
         return bool((_get_task(task_id) or {}).get('cancel_requested'))
 
     try:
-        with _download_sem:
+        with _download_sem, _block_internal_egress():
             dest, title = gdrive.download(url, UPLOAD_DIR, stem, force_filename=existing_filename,
                                           on_start=_on_start, progress_cb=_progress, cancel_cb=_cancel)
         fn = os.path.basename(dest)
@@ -3913,7 +4011,7 @@ def _kickoff_gdrive_transcription(url, model, language, task, filter_fillers, fo
 
     def _run():
         try:
-            with _download_sem:
+            with _download_sem, _block_internal_egress():
                 dest, title = gdrive.download(url, UPLOAD_DIR, stem, force_filename=existing_filename,
                                               on_start=_on_start, progress_cb=_progress, cancel_cb=_cancel)
         except gdrive.GDriveCancelled:
@@ -4038,7 +4136,7 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None,
 
     tmpdir = tempfile.mkdtemp(dir=UPLOAD_DIR)
     try:
-        with _download_sem:
+        with _download_sem, _block_internal_egress():
             # download_all, não download: um post pode ser um carrossel com
             # várias fotos/vídeos, e antes só o primeiro item vinha.
             res = social_medialink.download_all(
@@ -4125,7 +4223,8 @@ def _kickoff_social_transcription(url, model, language, task, filter_fillers, fo
         tmpdir = tempfile.mkdtemp(dir=UPLOAD_DIR)
         try:
             with _download_sem:
-                res = social_medialink.download(url, dest=tmpdir, audio_only=False, on_progress=_prog)
+                with _block_internal_egress():
+                    res = social_medialink.download(url, dest=tmpdir, audio_only=False, on_progress=_prog)
             src = res["file"]
             final = os.path.join(UPLOAD_DIR, fn)
             os.replace(src, final)   # força o nome .mp4 esperado pela entrada
@@ -4267,6 +4366,7 @@ async def api_transcribe_url(
         raise HTTPException(400, "yt-dlp não instalado. Execute: pip install yt-dlp")
 
     url = _validate_media_url(url)   # SSRF + scheme guard (finding #10)
+    _assert_task_capacity(1)
     folder = _validate_folder_name(folder) if folder else ""
     _ensure_folder_tree(folder)
 
@@ -4319,6 +4419,7 @@ async def api_transcribe_batch(
     # polls de 800ms no navegador, um auto-DoS.
     batch_truncated = len(clean) > _BATCH_MAX_ITEMS
     clean = clean[:_BATCH_MAX_ITEMS]
+    _assert_task_capacity(len(clean))
 
     # Folder validation only applies to transcribe mode (download-only items
     # live in media.json and don't have a folder concept the user picks here).
@@ -4472,6 +4573,9 @@ async def api_retry_batch(request: Request, files: str = Form(...)):
         raise HTTPException(400, f"Parâmetro 'files' inválido: {e}")
     if not filenames:
         raise HTTPException(400, "Nenhum item selecionado")
+    if len(filenames) > _BATCH_MAX_ITEMS:
+        raise HTTPException(400, f"No máximo {_BATCH_MAX_ITEMS} itens por vez.")
+    _assert_task_capacity(len(filenames))
 
     results = []
     for fn in filenames:
@@ -4559,7 +4663,7 @@ def _baixar_imagem(url: str, destino_sem_ext: str, on_progress=None) -> tuple[st
     try:
         # allow_redirects=True é aceitável aqui porque revalidamos o destino
         # final: sem isso, um encurtador de link legítimo não funcionaria.
-        with requests.get(url, stream=True, timeout=30, headers={
+        with _block_internal_egress(), requests.get(url, stream=True, timeout=30, headers={
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
             "Accept": "image/*,*/*;q=0.8",
@@ -4682,7 +4786,7 @@ def _urls_de_imagem_da_pagina(url: str, timeout: int = 20) -> list[str]:
         "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
     }
     try:
-        with requests.get(url, timeout=timeout, headers=cabecalhos, stream=True) as r:
+        with _block_internal_egress(), requests.get(url, timeout=timeout, headers=cabecalhos, stream=True) as r:
             _validate_media_url(r.url)
             r.raise_for_status()
             # 5 MB de HTML é muito mais do que qualquer página real precisa; o
@@ -4810,15 +4914,19 @@ def _detectar_tipo_de_midia(url: str, timeout: int = 8) -> str:
         cabecalhos = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
         tipo_conteudo = ""
+        # allow_redirects=True é seguro aqui porque _block_internal_egress faz
+        # cada salto resolver por um getaddrinfo que recusa endereço interno.
         try:
-            r = requests.head(url, timeout=timeout, allow_redirects=True, headers=cabecalhos)
+            with _block_internal_egress():
+                r = requests.head(url, timeout=timeout, allow_redirects=True, headers=cabecalhos)
             if r.status_code >= 400 or not r.headers.get("Content-Type"):
                 raise requests.RequestException("head sem resposta útil")
             tipo_conteudo = r.headers.get("Content-Type", "")
         except requests.RequestException:
             try:
-                with requests.get(url, timeout=timeout, stream=True, allow_redirects=True,
-                                  headers={**cabecalhos, "Range": "bytes=0-0"}) as r:
+                with _block_internal_egress(), requests.get(
+                        url, timeout=timeout, stream=True, allow_redirects=True,
+                        headers={**cabecalhos, "Range": "bytes=0-0"}) as r:
                     tipo_conteudo = r.headers.get("Content-Type", "")
             except requests.RequestException:
                 return "video"
@@ -5187,7 +5295,7 @@ def _resolve_playlist_urls(url: str) -> tuple[list[str], str | None]:
     """extract_flat (sem baixar nada) para listar os vídeos de uma playlist/canal.
     Retorna (urls, playlist_title). Se a URL não for uma playlist, retorna [url]."""
     opts = _build_ydl_opts(url, lambda d: None, base={'extract_flat': True, 'skip_download': True})
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with _block_internal_egress(), yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     entries = (info or {}).get('entries')
     if not entries:
@@ -5347,7 +5455,10 @@ def _validate_folder_name(folder: str) -> str:
         seg = seg.strip()
         if not seg:
             raise HTTPException(400, "Caminho de pasta tem segmento vazio (barras duplicadas?)")
-        if seg in (".", ".."):
+        if seg in (".", "..", "__proto__", "prototype", "constructor"):
+            # __proto__/constructor poluiriam Object.prototype ao montar a árvore
+            # de pastas no front (árvore por objeto literal) — travava o carregamento
+            # de toda página do admin.
             raise HTTPException(400, f"Segmento de pasta inválido: '{seg}'")
         if not _FOLDER_SEG_RE.match(seg):
             raise HTTPException(400, f"Segmento de pasta inválido: '{seg}' (máx 60 caracteres, sem /, \\ ou controle)")
@@ -6088,16 +6199,32 @@ async def api_storage_stream(request: Request, cat_id: str, item_id: str):
     return FileResponse(caminho,
                         media_type=_MIME_POR_EXT.get(ext, "application/octet-stream"))
 
+# Prévia inline só para tipos inertes: um .html ou .svg enviado por um
+# funcionário (a categoria "uploads" aceita qualquer extensão) seria servido
+# como text/html no mesmo domínio e rodaria com a sessão do admin que abrisse o
+# link (XSS armazenado → escalada para admin). Tudo que não está aqui vai como
+# anexo octet-stream, e o nosniff + CSP sandbox impedem o navegador de executar.
+_PREVIEW_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                 ".webp": "image/webp", ".gif": "image/gif", ".csv": "text/csv; charset=utf-8",
+                 ".txt": "text/plain; charset=utf-8"}
+_PREVIEW_HDRS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"}
+
+
 @app.get("/api/storage/{cat_id}/arquivo/{item_id}")
 async def api_storage_arquivo(request: Request, cat_id: str, item_id: str):
     """Serve o arquivo em si (miniatura, planilha) para a prévia."""
     _require_admin(request)
     try:
-        return FileResponse(storage.caminho_de(cat_id, item_id))
+        caminho = storage.caminho_de(cat_id, item_id)
     except KeyError:
         raise HTTPException(404, "Categoria desconhecida")
     except FileNotFoundError:
         raise HTTPException(404, "Item não encontrado")
+    mime = _PREVIEW_MIME.get(os.path.splitext(caminho)[1].lower())
+    if mime:
+        return FileResponse(caminho, media_type=mime, headers=_PREVIEW_HDRS)
+    return FileResponse(caminho, media_type="application/octet-stream",
+                        filename=os.path.basename(caminho), headers=_PREVIEW_HDRS)
 
 @app.post("/api/storage/{cat_id}/delete")
 async def api_storage_delete(request: Request, cat_id: str, ids: str = Form(...)):
@@ -6154,7 +6281,7 @@ def _discover_youtube(target: str, limit: int) -> list:
     }
     if _host_allows_cookies(url):
         opts["cookiesfrombrowser"] = ("chrome",)
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with _block_internal_egress(), yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     out = []
     for e in (info or {}).get("entries") or []:
@@ -6380,8 +6507,9 @@ def _carousel_download_social(url, dest):
     _download_sem em volta desta chamada — não pegar de novo aqui."""
     if not SOCIAL_MULTI_OK:
         raise RuntimeError("O download de redes sociais não está disponível nesta instalação.")
-    res = social_medialink.download_all(url, dest=dest, audio_only=False,
-                                        extras={"metadata": True})
+    with _block_internal_egress():   # redirecionamento do yt-dlp não escapa para a rede interna
+        res = social_medialink.download_all(url, dest=dest, audio_only=False,
+                                            extras={"metadata": True})
     files = [f for f in (res.get("files") or [res.get("file")]) if f and os.path.isfile(f)]
     row = res.get("row") or {}
     return {"files": files, "title": res.get("title") or "",
@@ -6407,7 +6535,7 @@ def _carousel_download_generic(url, dest):
         for f in os.listdir(dest):
             _safe_remove(os.path.join(dest, f))
 
-    with _download_sem:
+    with _download_sem, _block_internal_egress():
         info, _motor = download_engine.run_with_fallback(
             url, opts, yt_dlp.YoutubeDL, on_before_retry=_limpar,
             log=lambda m: print(f"[download_engine] {m}"))
@@ -7483,8 +7611,9 @@ def _videos_download(url, dest):
     """Adaptador do download para o pacote videos (o pacote segura o _download_sem)."""
     if not SOCIAL_MULTI_OK:
         raise RuntimeError("O download de redes sociais não está disponível nesta instalação.")
-    res = social_medialink.download_all(url, dest=dest, audio_only=False,
-                                        extras={"metadata": True})
+    with _block_internal_egress():   # redirecionamento do yt-dlp não escapa para a rede interna
+        res = social_medialink.download_all(url, dest=dest, audio_only=False,
+                                            extras={"metadata": True})
     files = [f for f in (res.get("files") or [res.get("file")]) if f and os.path.isfile(f)]
     row = res.get("row") or {}
     return {"files": files, "title": res.get("title") or row.get("title") or "",
@@ -7560,7 +7689,23 @@ def _vs_start_job(kind: str, vid: int, role: str, target) -> str:
 
 
 def _vs_count_processing(role: str) -> int:
-    return sum(1 for v in videos_repo.list_videos(role) if v["state"] == "processing")
+    """Trabalho ativo do papel: vídeos em "processing" MAIS jobs de reanálise
+    rodando (que nunca marcam "processing"). Todas as rotas que começam um job
+    — add, retry e reanalyze — contam contra o mesmo teto, senão retry/reanalyze
+    furavam o limite."""
+    n = sum(1 for v in videos_repo.list_videos(role) if v["state"] == "processing")
+    for jid, dono in list(_vs_job_owner.items()):
+        j = carousel_jobs.get(jid) or {}
+        if (dono == role and j.get("status") == "running"
+                and str(j.get("carousel_id") or "").startswith("video-")
+                and j.get("kind") == "video-reanalyze"):
+            n += 1
+    return n
+
+
+def _vs_check_cap(role: str) -> None:
+    if _vs_count_processing(role) >= _VS_MAX_PROCESSING:
+        raise HTTPException(429, "Já há vídeos sendo processados. Espere um terminar.")
 
 
 class VSAdd(BaseModel):
@@ -7649,8 +7794,7 @@ async def api_vs_add(body: VSAdd, request: Request):
     if existente is not None:
         return JSONResponse({"detail": "Este vídeo já está na sua biblioteca.",
                              "video_id": existente, "duplicate": True}, status_code=409)
-    if _vs_count_processing(role) >= _VS_MAX_PROCESSING:
-        raise HTTPException(429, "Já há vídeos sendo processados. Espere um terminar.")
+    _vs_check_cap(role)
     try:
         vid = videos_repo.create_processing(role, url)
     except videos_repo.Duplicate as e:
@@ -7869,6 +8013,7 @@ async def api_vs_retry(vid: int, request: Request):
         raise HTTPException(409, "Este vídeo já está sendo processado.")
     if v["state"] != "error":
         raise HTTPException(409, "Só um vídeo com erro pode ser processado de novo.")
+    _vs_check_cap(v["owner"])
     videos_repo.set_state(vid, "processing")
     jid = _vs_start_job("video", vid, v["owner"],
                         lambda job: videos_pipeline.run(job, vid, v["url"], v["owner"]))
@@ -7883,6 +8028,7 @@ async def api_vs_reanalyze(vid: int, request: Request):
         raise HTTPException(409, "O vídeo precisa estar pronto para ser analisado de novo.")
     if v.get("job_id") and (carousel_jobs.get(v["job_id"]) or {}).get("status") == "running":
         raise HTTPException(409, "Já há uma análise em andamento.")
+    _vs_check_cap(v["owner"])
     jid = _vs_start_job("video-reanalyze", vid, v["owner"],
                         lambda job: videos_pipeline.run_reanalyze(job, vid, v["owner"]))
     return {"video_id": vid, "job_id": jid}

@@ -769,10 +769,11 @@ function _saveExpandedFolders() {
 async function loadFolders() {
   try {
     const res = await fetch('/api/folders');
-    if (!res.ok) { _folders = []; renderFolderTree(); return; }
-    _folders = await res.json();
+    _folders = res.ok ? await res.json() : [];
   } catch { _folders = []; }
-  renderFolderTree();
+  // Um erro ao desenhar a árvore não pode abortar o bootCommon (Promise.all) e
+  // deixar a página inteira sem carregar.
+  try { renderFolderTree(); } catch (e) { console.error('renderFolderTree:', e); }
 }
 
 // Build a nested tree from the flat list of paths + counts.
@@ -798,7 +799,12 @@ function _folderCountsForScope() {
 }
 
 function _buildFolderTree() {
-  const root = { path: '', name: '(raiz)', count: 0, children: {} };
+  // children usa Object.create(null) (sem protótipo): um nome de pasta como
+  // __proto__ ou constructor não resolve para Object.prototype nem o polui, o
+  // que travava o boot de toda página. O hasOwnProperty vem de Object.prototype
+  // via .call por segurança.
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const root = { path: '', name: '(raiz)', count: 0, children: Object.create(null) };
   const scopedCounts = _folderCountsForScope();
   for (const f of _folders) {
     const segments = f.path.split('/');
@@ -806,8 +812,8 @@ function _buildFolderTree() {
     let curPath = '';
     for (const seg of segments) {
       curPath = curPath ? `${curPath}/${seg}` : seg;
-      if (!node.children[seg]) {
-        node.children[seg] = { path: curPath, name: seg, count: 0, children: {} };
+      if (!has(node.children, seg)) {
+        node.children[seg] = { path: curPath, name: seg, count: 0, children: Object.create(null) };
       }
       node = node.children[seg];
     }

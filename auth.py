@@ -116,10 +116,11 @@ _WORDS = (
 ).split()
 
 
-def generate_password(words: int = 3) -> str:
-    """Senha legível tipo `farol-capivara-tulipa-47`. ~57 bits de entropia com
-    3 palavras + 2 dígitos, o que é bem mais forte que qualquer senha que um
-    humano escolheria — e ainda dá para ditar por telefone."""
+def generate_password(words: int = 4) -> str:
+    """Senha legível tipo `farol-capivara-tulipa-vinhedo-47`. Com 4 palavras de
+    uma lista de 106 + 2 dígitos são ~34 bits de entropia — bem mais forte que
+    qualquer senha que um humano escolheria, e ainda dá para ditar por telefone.
+    (Com 3 palavras eram só ~27 bits, apesar do que a versão antiga afirmava.)"""
     parts = [secrets.choice(_WORDS) for _ in range(words)]
     parts.append(f"{secrets.randbelow(90) + 10}")
     return "-".join(parts)
@@ -312,5 +313,7 @@ def record_login_failure() -> None:
 
 
 def record_login_success() -> None:
-    with _lock:
-        _failures.clear()
+    # Não zera o histórico de falhas: um login de papel mais baixo (a senha de
+    # funcionário) não pode devolver "fôlego" de tentativas contra a senha de
+    # admin. As falhas somem sozinhas pela janela _FAIL_WINDOW_SECS.
+    return None

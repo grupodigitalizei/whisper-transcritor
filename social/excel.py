@@ -8,6 +8,7 @@ import csv
 import datetime as dt
 import io
 import os
+import re
 import tempfile
 
 from openpyxl import Workbook
@@ -65,7 +66,12 @@ def export_excel(dataset, sort="er", thumbs=True, out=None, csv_too=True,
 
     username = (dataset.get("profile") or {}).get("username") or \
         (rows[0]["username"] if rows else "perfil")
-    out = out or os.path.join(EXPORT_DIR, f"{username}_{dt.date.today()}.xlsx")
+    # O username vem de dados raspados (title/uploader do yt-dlp): sem sanitizar,
+    # um "../../x" ou um caminho absoluto gravava o .xlsx/.csv fora de EXPORT_DIR.
+    safe_user = re.sub(r"[^\w\-.]", "_", str(username or ""))[:60].strip(".") or "perfil"
+    out = out or os.path.join(EXPORT_DIR, f"{safe_user}_{dt.date.today()}.xlsx")
+    if not os.path.realpath(out).startswith(os.path.realpath(EXPORT_DIR) + os.sep):
+        raise ValueError("caminho de exportação fora de EXPORT_DIR")
 
     wb = Workbook()
     ws = wb.active
