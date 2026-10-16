@@ -156,8 +156,8 @@ def run(*, key: str | None, model: str, effort: str, system_text: str, history: 
         raise LLMError("Modelo não disponível neste módulo.")
     if client is None:
         if not key:
-            raise NaoConfigurado("Falta a chave da Anthropic. O admin coloca em Configurações de IA "
-                                 "(bloco Texto, provedor Anthropic).")
+            raise NaoConfigurado("Falta a chave da API do Claude. O admin coloca em Roteiros → "
+                                 "Configurações.")
         client = _make_client(key)
     messages = list(history)
     turno = Turno()

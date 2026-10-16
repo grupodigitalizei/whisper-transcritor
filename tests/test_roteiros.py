@@ -484,3 +484,98 @@ def test_titulo_corta_em_palavra_inteira():
     t = service.title_of({"historia": longa})
     assert t.endswith("…") and len(t) <= 81 and "carro des…" not in t
     assert service.title_of({"historia": "Curta\nsegunda linha"}) == "Curta"
+
+
+# ── chave própria do módulo ─────────────────────────────────────────────────
+CHAVE = "sk-ant-api03-" + "x" * 40
+
+
+def test_chave_do_modulo_cifrada_tem_prioridade_e_nunca_volta(tmp_path, monkeypatch):
+    from roteiros import chave
+    assert chave.efetiva() == (None, "")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-do-ambiente-" + "y" * 30)
+    assert chave.efetiva()[1] == "ambiente"
+    with pytest.raises(chave.ChaveInvalida):
+        chave.salvar("abc", "admin")
+    st = chave.salvar(CHAVE, "admin")
+    assert st["propria"] is True and st["last4"] == CHAVE[-4:] and st["origem"] == "modulo"
+    assert chave.efetiva() == (CHAVE, "modulo")
+    bruto = open(os.path.join(str(db.base_dir()), "chave.json"), encoding="utf-8").read()
+    assert CHAVE not in bruto                                              # gravada cifrada
+    assert oct(os.stat(os.path.join(str(db.base_dir()), "chave.json")).st_mode)[-3:] == "600"
+    assert chave.remover()["origem"] == "ambiente"
+
+
+def test_rotas_da_chave_so_admin_e_sem_devolver_a_chave(monkeypatch):
+    assert req("public", "PUT", "/api/roteiros/admin/chave", {"key": CHAVE})[0] == 403
+    assert req("public", "POST", "/api/roteiros/admin/chave/testar", {})[0] == 403
+    st, r, h = req("admin", "PUT", "/api/roteiros/admin/chave", {"key": CHAVE})
+    assert st == 200 and r["propria"] is True and CHAVE not in json.dumps(r)
+    assert h.get("cache-control") == "no-store"
+    st, cfg, _ = req("admin", "GET", "/api/roteiros/admin/config")
+    assert cfg["chave"]["last4"] == CHAVE[-4:] and CHAVE not in json.dumps(cfg)
+    assert req("admin", "PUT", "/api/roteiros/admin/chave", {"key": "nao-e-chave"})[0] == 400
+    # sem modo simulado, a tela passa a ter chave pela chave do módulo
+    monkeypatch.setenv("CARROSSEL_LLM", "")
+    _, b, _ = req("admin", "GET", "/api/roteiros")
+    assert b["ai"]["chave"] is True
+    from roteiros import chave
+    monkeypatch.setattr(chave, "testar", lambda k, m: {"ok": False, "message": "A chave da Anthropic é inválida."})
+    st, t, _ = req("admin", "POST", "/api/roteiros/admin/chave/testar", {})
+    assert st == 200 and t["ok"] is False
+    assert req("admin", "DELETE", "/api/roteiros/admin/chave")[0] == 200
+    _, b, _ = req("admin", "GET", "/api/roteiros")
+    assert b["ai"]["chave"] is False
+
+
+def test_testar_chave_nao_vaza_a_chave_no_erro(monkeypatch):
+    from roteiros import chave
+    from carousel import llm
+
+    class Boom:
+        def __init__(self, key=None, model=None):
+            self.k = key
+
+        def test(self):
+            raise llm.LLMAuthError(f"erro com {self.k}")
+    monkeypatch.setattr(llm, "LLM", Boom)
+    r = chave.testar(CHAVE, "claude-opus-5-5")
+    assert r["ok"] is False and CHAVE not in r["message"]
+
+
+# ── perguntas do método no formulário ───────────────────────────────────────
+def test_sorteia_venda_momento_e_extras_vao_na_primeira_mensagem():
+    with pytest.raises(service.FormError, match="lista"):
+        service.validate_form({**FORM, "historia": "", "sorteia": True})
+    f = service.validate_form({**FORM, "historia": "", "sorteia": True, "referencia": "1. Caso A — corpo da entrada\n2. Caso B",
+                               "cta": "comentar", "cta_palavra": "PORTA", "oferta_tipo": "gratis", "canal": "dm",
+                               "automacao": "nao", "momento": "sim", "serie": True,
+                               "serie_link": "https://www.instagram.com/reel/abc", "tom": "leve",
+                               "nao_pode_faltar": "o nome do goleiro", "nao_quer": "a cena do acidente",
+                               "clipes": "https://x.com/v (12 s)", "historico": "Eu tô na arquibancada.",
+                               "entrega": "rotina"})
+    assert f["fonte"] == "lista" and service.title_of(f) == "Pauta sorteada da lista"
+    t = service.first_message(f, web=True)
+    for trecho in ("1. História: sorteia", "Lista de narrativas para sortear", "É vídeo de venda (P8)",
+                   "Oferta: grátis", "Canal: direct (DM)", "não existe automação", "Tema do momento: sim",
+                   "continuação de um vídeo anterior: https://www.instagram.com/reel/abc", "Tom: mais leve",
+                   "não pode faltar: o nome do goleiro", "não quero que apareça: a cena do acidente",
+                   "Clipes que vou usar", "Últimos fechos e bordões", "modo rotina", "<conteudo>"):
+        assert trecho in t, trecho
+    with pytest.raises(service.FormError):
+        service.validate_form({**FORM, "canal": "telegrama"})
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node ausente")
+def test_front_divide_entrega_em_blocos_e_abre_o_roteiro():
+    script = r"""
+const m = require(process.argv[1]);
+const a = m.splitSections("## (A) Ficha da pauta\nx\n## (B) Alavancas\ny\n## (C) Roteiro pronto para gravar\nz");
+const b = m.splitSections("Entendi assim:\n- item");
+console.log(JSON.stringify({n: a.length, titulos: a.map(x => x.title), aberta: m.openIndex(a), b}));
+"""
+    out = subprocess.run(["node", "-e", script, os.path.join(_ROOT, "static", "roteiros.js")],
+                         capture_output=True, text=True, check=True).stdout
+    r = json.loads(out)
+    assert r["n"] == 3 and r["aberta"] == 2 and r["titulos"][2].startswith("(C)")
+    assert r["b"] == [{"title": None, "body": "Entendi assim:\n- item"}]

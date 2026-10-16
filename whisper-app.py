@@ -79,6 +79,7 @@ from videos import db as videos_db, repo as videos_repo, markdown as videos_md, 
 import roteiros                                    # aba Roteiros (método Mestre Viral com o Claude)
 from roteiros import db as roteiros_db, repo as roteiros_repo, metodo as roteiros_metodo, \
                      settings as roteiros_settings, service as roteiros_service, live as roteiros_live
+from roteiros import chave as roteiros_chave
 from fastapi import APIRouter, Depends, FastAPI, File, Header, Query, UploadFile, HTTPException, Form, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse, \
                               RedirectResponse, Response
@@ -8521,8 +8522,8 @@ def _rt_ready_or_503() -> None:
         raise HTTPException(503, "O método ainda não foi carregado. O admin carrega em Roteiros → "
                                  "Configurações.")
     if not st["chave"]:
-        raise HTTPException(503, "Falta a chave da Anthropic. O admin coloca em Configurações de IA "
-                                 "(bloco Texto, provedor Anthropic).")
+        raise HTTPException(503, "Falta a chave da API do Claude. O admin coloca em Roteiros → "
+                                 "Configurações.")
 
 
 def _rt_msg_view(m: dict, role: str) -> dict:
@@ -8544,7 +8545,7 @@ def _rt_live_view(cid: int) -> dict | None:
 
 class RTCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    historia: str = Field(..., max_length=4000)
+    historia: str = Field("", max_length=4000)
     desfecho: str = Field("", max_length=2000)
     dor: str = Field("", max_length=1000)
     fonte: str = Field("nenhuma", max_length=20)
@@ -8559,6 +8560,18 @@ class RTCreate(BaseModel):
     duracao: str = Field("padrao", max_length=10)
     entrega: str = Field("enxuta", max_length=10)
     comentario: str = Field("", max_length=2000)
+    sorteia: bool = False
+    momento: str = Field("", max_length=10)
+    serie: bool = False
+    serie_link: str = Field("", max_length=2000)
+    oferta_tipo: str = Field("", max_length=10)
+    canal: str = Field("", max_length=10)
+    automacao: str = Field("", max_length=5)
+    tom: str = Field("", max_length=10)
+    nao_pode_faltar: str = Field("", max_length=1000)
+    nao_quer: str = Field("", max_length=1000)
+    clipes: str = Field("", max_length=3000)
+    historico: str = Field("", max_length=4000)
     model: "str | None" = Field(None, max_length=60)
     effort: "str | None" = Field(None, max_length=10)
 
@@ -8587,6 +8600,11 @@ class RTConfig(BaseModel):
     effort: "str | None" = Field(None, max_length=10)
     web: "bool | None" = None
     max_searches: "int | None" = None
+
+
+class RTChave(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    key: str = Field("", max_length=400)
 
 
 class RTMetodo(BaseModel):
@@ -8756,8 +8774,30 @@ async def api_rt_download(cid: int, mid: int, request: Request):
 
 @_rt_admin_router.get("/config")
 async def api_rt_admin_config():
-    return {"settings": roteiros_settings.get(), "catalog": roteiros_settings.catalog(),
-            "metodo": await run_in_threadpool(roteiros_metodo.status)}
+    return JSONResponse({"settings": roteiros_settings.get(), "catalog": roteiros_settings.catalog(),
+                         "metodo": await run_in_threadpool(roteiros_metodo.status),
+                         "chave": await run_in_threadpool(roteiros_chave.status)}, headers=_NO_STORE)
+
+
+@_rt_admin_router.put("/chave")
+async def api_rt_admin_chave_put(body: RTChave):
+    try:
+        return JSONResponse(await run_in_threadpool(roteiros_chave.salvar, body.key, "admin"),
+                            headers=_NO_STORE)
+    except roteiros_chave.ChaveInvalida as e:
+        raise HTTPException(400, str(e)) from None
+
+
+@_rt_admin_router.delete("/chave")
+async def api_rt_admin_chave_delete():
+    return JSONResponse(await run_in_threadpool(roteiros_chave.remover), headers=_NO_STORE)
+
+
+@_rt_admin_router.post("/chave/testar")
+async def api_rt_admin_chave_testar(body: "RTChave | None" = None):
+    key = (body.key if body else "") or ""
+    r = await run_in_threadpool(roteiros_chave.testar, key, roteiros_settings.get()["model"])
+    return JSONResponse(r, headers=_NO_STORE)
 
 
 @_rt_admin_router.put("/config")

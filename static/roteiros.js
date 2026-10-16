@@ -13,12 +13,25 @@
 
   var API = '/api/roteiros';
   var POLL_MS = 1000;
-  var FONTES = [['nenhuma', 'Só o que escrevi'], ['texto', 'Colar texto'], ['link', 'Link'],
-                ['transcricao', 'Transcrição do sistema'], ['pesquisar', 'Pesquisar na internet']];
-  var DURACOES = [['padrao', 'Padrão do método (~150 s)'], ['60', '60 s'], ['90', '90 s'], ['150', '150 s']];
-  var ENTREGAS = [['enxuta', 'Enxuta (ficha, roteiro e o que verificar)'], ['completa', 'Completa (blocos A a G)']];
-  var CHIPS = ['pode fazer', 'Refaz a alavanca', 'Muda o fechamento', 'Versão 60 s', 'Versão 90 s',
-               'Versão de venda', 'Cria a continuação'];
+  var FONTES = [['nenhuma', 'Só o que escrevi acima'], ['texto', 'Colar a notícia ou um texto'],
+                ['link', 'Link da notícia ou do vídeo'], ['transcricao', 'Uma transcrição do sistema'],
+                ['pesquisar', 'Pesquisar na internet']];
+  var DURACOES = [['padrao', 'Padrão (~150 s)'], ['60', '60 s'], ['90', '90 s'], ['150', '150 s']];
+  var ENTREGAS = [['enxuta', 'Enxuta'], ['completa', 'Completa (A a G)'], ['rotina', 'Modo rotina']];
+  var TONS = [['', 'Do método'], ['emotivo', 'Mais emotivo'], ['leve', 'Mais leve'],
+              ['firme', 'Mais firme'], ['direto', 'Mais curto e direto']];
+  var MOMENTOS = [['', 'Não informar'], ['sim', 'Sim, é tema do momento'], ['nao', 'Não é tema do momento'],
+                  ['nao_sei', 'Não sei, verifique']];
+  var OFERTAS = [['', 'Não informar'], ['gratis', 'Grátis'], ['paga', 'Paga']];
+  var CANAIS = [['', 'Não informar'], ['dm', 'Direct (DM)'], ['link', 'Link na bio'], ['whatsapp', 'WhatsApp'], ['outro', 'Outro']];
+  var AUTOMACOES = [['', 'Não informar'], ['sim', 'Sim, existe automação de DM'], ['nao', 'Não existe automação']];
+  // Passo 4 do INICIAR_AQUI + comandos da seção 12 do V7.
+  var AJUSTES = [['', 'Pedir um ajuste…'],
+    ['só alavanca', 'Refazer a alavanca (5 opções)'], ['só fechamento', 'Refazer o fechamento (fading, conexão e CTA)'],
+    ['versão 60s', 'Mudar a duração: 60 s'], ['versão 90s', 'Mudar a duração: 90 s'], ['versão 150s', 'Mudar a duração: 150 s'],
+    ['versão venda', 'Fazer a versão de venda'], ['continuação', 'Criar a continuação'],
+    ['entrega enxuta', 'Mostrar só a entrega enxuta'], ['modo rotina', 'Modo rotina (pacote para publicar)'],
+    ['analisar roteiro', 'Analisar este roteiro'], ['reescrever', 'Reescrever mantendo os fatos']];
   var STATE_LABEL = { idle: 'Pronto', running: 'Gerando', error: 'Erro' };
 
   // ─────────────────────────────────────────────────────────────
@@ -113,13 +126,38 @@
     return blocks;
   }
 
+  // Divide a resposta em seções pelos títulos de nível 1 ou 2 (a entrega do V7 vem em blocos A a G).
+  // Menos de 2 títulos: uma seção só, sem título.
+  function splitSections(text) {
+    var lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+    var out = [], cur = { title: null, body: [] };
+    lines.forEach(function (ln) {
+      var m = /^#{1,2}\s+(.*)$/.exec(ln.trim());
+      if (m) { if (cur.title !== null || cur.body.join('').trim()) out.push(cur); cur = { title: m[1].trim(), body: [] }; }
+      else cur.body.push(ln);
+    });
+    if (cur.title !== null || cur.body.join('').trim()) out.push(cur);
+    var titulados = out.filter(function (x) { return x.title !== null; }).length;
+    if (titulados < 2) return [{ title: null, body: String(text || '') }];
+    return out.map(function (x) { return { title: x.title, body: x.body.join('\n') }; });
+  }
+
+  // Qual seção abre sozinha: a do roteiro pronto para gravar; senão a primeira.
+  function openIndex(sections) {
+    for (var i = 0; i < sections.length; i++) {
+      if (/roteiro|\(C\)/i.test(sections[i].title || '')) return i;
+    }
+    return 0;
+  }
+
   // O que falta no formulário para poder gerar (mensagens para a tela).
   function formErrors(f) {
     var e = [];
-    if (!f.historia || f.historia.trim().length < 10) e.push('Conte a história.');
-    if (f.fonte === 'texto' && (!f.referencia || f.referencia.trim().length < 20)) e.push('Cole o texto de referência.');
-    if (f.fonte === 'link' && !safeUrl(f.link)) e.push('Cole um link que comece com http:// ou https://.');
-    if (f.fonte === 'transcricao' && !f.transcricao) e.push('Escolha a transcrição.');
+    if (!f.sorteia && (!f.historia || f.historia.trim().length < 10)) e.push('Conte a história ou marque "sorteia".');
+    if (f.sorteia && (!f.referencia || f.referencia.trim().length < 20)) e.push('Cole a lista para sortear.');
+    if (!f.sorteia && f.fonte === 'texto' && (!f.referencia || f.referencia.trim().length < 20)) e.push('Cole o texto de referência.');
+    if (!f.sorteia && f.fonte === 'link' && !safeUrl(f.link)) e.push('Cole um link que comece com http:// ou https://.');
+    if (!f.sorteia && f.fonte === 'transcricao' && !f.transcricao) e.push('Escolha a transcrição.');
     if (f.semente !== 'sim' && f.semente !== 'nao') e.push('Escolha se tem palavra-semente.');
     if (['nenhum', 'comentar', 'seguir'].indexOf(f.cta) < 0) e.push('Escolha o CTA do final.');
     if (f.cta === 'comentar' && !String(f.cta_palavra || '').trim()) e.push('Diga a palavra do CTA de comentar.');
@@ -137,7 +175,9 @@
   function emptyForm(settings) {
     return { historia: '', fonte: 'nenhuma', referencia: '', link: '', transcricao: '', transcricaoNome: '',
              desfecho: '', dor: '', semente: '', semente_palavra: '', cta: '', cta_palavra: '', cta_oferta: '',
-             duracao: 'padrao', entrega: 'enxuta', comentario: '',
+             duracao: 'padrao', entrega: 'enxuta', comentario: '', sorteia: false, desfechoPesquisa: false,
+             dorEscolhe: false, momento: '', serie: false, serie_link: '', oferta_tipo: '', canal: '', automacao: '',
+             tom: '', nao_pode_faltar: '', nao_quer: '', clipes: '', historico: '',
              model: (settings && settings.model) || '', effort: (settings && settings.effort) || '' };
   }
 
@@ -223,7 +263,7 @@
   // ─────────────────────────────────────────────────────────────
   var S = { root: null, boot: null, view: 'new', openId: null, conv: null, form: null, picks: null,
             pickQ: '', sending: false, pollT: null, draft: '', msgModel: '', msgEffort: '', cfg: null,
-            metodoEdit: null };
+            metodoEdit: null, open: {}, keyDraft: '', keyTest: null };
 
   function isAdmin() { return S.boot && S.boot.role === 'admin'; }
 
@@ -299,10 +339,10 @@
     if (ai.ok) return sim;
     var msgs = [];
     if (!ai.metodo) msgs.push(isAdmin() ? 'Carregue o método (V7 e INICIAR_AQUI) em Configurações.' : 'O método ainda não foi carregado. Peça ao admin.');
-    if (!ai.chave) msgs.push(isAdmin() ? 'Coloque a chave da Anthropic em Configurações de IA.' : 'Falta a chave da Anthropic. Peça ao admin.');
+    if (!ai.chave) msgs.push(isAdmin() ? 'Coloque a chave da API do Claude em Configurações.' : 'Falta a chave da API do Claude. Peça ao admin.');
     return h('div', { style: 'display:flex;flex-direction:column;gap:8px' }, sim, h('div', { class: 'rt-banner rt-banner-warn' }, h('span', { text: msgs.join(' ') }),
       isAdmin() && !ai.metodo ? h('button', { class: 'rt-btn rt-btn-sm', type: 'button', onclick: openConfig }, 'Abrir Configurações') : null,
-      isAdmin() && !ai.chave ? h('a', { class: 'rt-btn rt-btn-sm', href: '/admin/ia' }, 'Configurações de IA') : null));
+      isAdmin() && !ai.chave && ai.metodo ? h('button', { class: 'rt-btn rt-btn-sm', type: 'button', onclick: openConfig }, 'Abrir Configurações') : null));
   }
 
   function renderMain() {
@@ -349,50 +389,118 @@
     return s;
   }
 
+  function check(key, label, onchange) {
+    return h('label', { class: 'rt-check' }, h('input', { type: 'checkbox', checked: !!S.form[key],
+      onchange: function (e) { S.form[key] = e.target.checked; if (onchange) onchange(e.target.checked); render(); } }), h('span', { text: label }));
+  }
+
+  function selectOpts(key, opts, onchange, aria) {
+    var s = h('select', { class: 'rt-select', 'aria-label': aria || null, onchange: function (e) { S.form[key] = e.target.value; if (onchange) onchange(e.target.value); render(); } },
+      opts.map(function (o) { return h('option', { value: o[0], text: o[1] }); }));
+    s.value = S.form[key];
+    return s;
+  }
+
+  // Seção que abre e fecha (lembra o que o usuário deixou aberto).
+  function section(id, title, hint, body, opts) {
+    opts = opts || {};
+    if (!(id in S.open)) S.open[id] = !!opts.open;
+    var d = h('details', { class: 'rt-sec', open: S.open[id] || null,
+      ontoggle: function (e) { S.open[id] = e.target.open; } },
+      h('summary', { class: 'rt-sec-sum' }, h('span', { class: 'rt-sec-title' }, title, opts.req ? h('span', { class: 'rt-req', text: ' *' }) : null),
+        opts.badge ? h('span', { class: 'rt-badge' + (opts.badgeOk ? ' rt-badge-ok' : ''), text: opts.badge }) : null,
+        hint ? h('span', { class: 'rt-sec-hint', text: hint }) : null),
+      h('div', { class: 'rt-sec-body' }, body));
+    return d;
+  }
+
   function renderForm() {
     var f = S.form;
-    var fonteExtra = null;
-    if (f.fonte === 'texto') fonteExtra = field('Texto de referência', textarea('referencia', 8, 'Cole aqui a notícia, a transcrição ou suas anotações.'), 'Até ' + (S.boot.limits.referencia).toLocaleString('pt-BR') + ' caracteres.', true);
-    else if (f.fonte === 'link') fonteExtra = field('Link da fonte', input('link', 'https://...', 2000), 'O Claude abre o link pela própria API.', true);
-    else if (f.fonte === 'transcricao') fonteExtra = renderPicker();
-    else if (f.fonte === 'pesquisar') fonteExtra = h('div', { class: 'rt-hint', text: 'O Claude pesquisa a história e as fontes na internet antes de confirmar os fatos.' });
     var web = S.boot.settings && S.boot.settings.web;
     var fontes = FONTES.filter(function (o) { return web || (o[0] !== 'link' && o[0] !== 'pesquisar'); });
 
-    var adminRow = isAdmin() ? h('div', { class: 'rt-row' },
+    var fonteExtra = null;
+    if (f.sorteia) fonteExtra = field('Lista de narrativas para sortear', textarea('referencia', 8, 'Cole a lista (a "Lista de Narrativas de Alto Impacto Emocional" ou a sua). Ele lê o corpo de cada entrada, não só a manchete.'), null, true);
+    else if (f.fonte === 'texto') fonteExtra = field('Notícia ou texto de referência', textarea('referencia', 8, 'Cole aqui a notícia, a transcrição ou suas anotações.'), 'Até ' + (S.boot.limits.referencia).toLocaleString('pt-BR') + ' caracteres.', true);
+    else if (f.fonte === 'link') fonteExtra = field('Link da notícia ou do vídeo', input('link', 'https://...', 2000), 'O Claude abre o link pela própria API.', true);
+    else if (f.fonte === 'transcricao') fonteExtra = renderPicker();
+    else if (f.fonte === 'pesquisar') fonteExtra = h('div', { class: 'rt-hint', text: 'O Claude pesquisa a história e as fontes (jornalísticas ou institucionais) antes de confirmar os fatos.' });
+
+    var hist = h('textarea', { class: 'rt-textarea', rows: 4, disabled: f.sorteia, value: f.sorteia ? '' : f.historia,
+      placeholder: f.sorteia ? 'Marcado "sorteia": ele escolhe uma da lista abaixo.' : 'Cole o link da notícia ou do vídeo, ou conte com suas palavras.',
+      oninput: function (e) { S.form.historia = e.target.value; } });
+    var desf = h('input', { class: 'rt-input', type: 'text', maxlength: 2000, disabled: f.desfechoPesquisa,
+      value: f.desfechoPesquisa ? '' : f.desfecho, placeholder: f.desfechoPesquisa ? 'Ele pesquisa o desfecho.' : 'Como a história termina',
+      oninput: function (e) { S.form.desfecho = e.target.value; } });
+    var dor = h('input', { class: 'rt-input', type: 'text', maxlength: 1000, disabled: f.dorEscolhe,
+      value: f.dorEscolhe ? '' : f.dor, placeholder: f.dorEscolhe ? 'Ele escolhe a dor que a história sustenta.' : 'Ex.: gente que se sente invisível no trabalho',
+      oninput: function (e) { S.form.dor = e.target.value; } });
+
+    var perguntas = h('div', { class: 'rt-card' },
+      h('div', { class: 'rt-card-title', text: 'Vamos criar seu roteiro. Me responde 3 coisas:' }),
+      h('div', { class: 'rt-field' }, h('span', { class: 'rt-label' }, '1. Qual é a história?', h('span', { class: 'rt-req', text: ' *' })),
+        h('span', { class: 'rt-hint', text: 'Pode colar o link da notícia ou do vídeo, contar com suas palavras ou escrever "sorteia" para eu escolher uma da lista.' }),
+        hist, check('sorteia', 'Sorteia: escolhe uma da minha lista')),
+      f.sorteia ? null : field('De onde vem a história?', selectOpts('fonte', fontes, null, 'De onde vem a história')),
+      fonteExtra,
+      h('div', { class: 'rt-field' }, h('span', { class: 'rt-label', text: '2. Qual é o desfecho?' }),
+        h('span', { class: 'rt-hint', text: 'Como a história termina, ou qual final você quer destacar. Se não souber, escreva "pesquisa" que eu descubro.' }),
+        desf, check('desfechoPesquisa', 'Não sei: pesquisa')),
+      h('div', { class: 'rt-field' }, h('span', { class: 'rt-label', text: '3. Qual dor você quer abordar?' }),
+        h('span', { class: 'rt-hint', text: 'Do jeito que você falaria, por exemplo "gente que se sente invisível no trabalho", ou "escolhe você".' }),
+        dor, check('dorEscolhe', 'Escolhe você')));
+
+    var venda = f.cta === 'comentar' ? h('div', { class: 'rt-sub-card' },
+      h('div', { class: 'rt-label', text: 'Vídeo de venda: palavra-chave e oferta' }),
+      h('div', { class: 'rt-row' },
+        field('Palavra que a pessoa comenta', input('cta_palavra', 'Ex.: PORTA', 30), null, true),
+        field('O que ela recebe', input('cta_oferta', 'Ex.: aula grátis', 300))),
+      h('div', { class: 'rt-row' },
+        field('Oferta', selectOpts('oferta_tipo', OFERTAS)), field('Canal', selectOpts('canal', CANAIS)),
+        field('Automação de DM', selectOpts('automacao', AUTOMACOES)))) : null;
+    var escolhasOk = (f.semente === 'sim' || f.semente === 'nao') && ['nenhum', 'comentar', 'seguir'].indexOf(f.cta) >= 0;
+    var escolhas = section('escolhas', 'Antes de eu escrever, escolha duas coisas', 'Palavra-semente e CTA no final', [
+      h('div', { class: 'rt-row' },
+        field('Palavra-semente', selectOpts('semente', [['', 'Escolha…'], ['sim', 'Sim, tem palavra-semente'], ['nao', 'Não tem']]),
+          'Um objeto ou verbo da história que aparece nela e volta no fecho.', true),
+        field('CTA no final', selectOpts('cta', [['', 'Escolha…'], ['nenhum', 'Nenhum (vídeo de valor)'], ['comentar', 'Comentar uma palavra (venda)'], ['seguir', 'Seguir o perfil']]), null, true)),
+      f.semente === 'sim' ? field('Qual palavra? (opcional)', input('semente_palavra', 'Em branco: ele sugere na confirmação', 60)) : null,
+      venda], { open: true, req: true, badge: escolhasOk ? 'Escolhido' : 'Falta escolher', badgeOk: escolhasOk });
+
+    var nComent = ['nao_pode_faltar', 'nao_quer', 'clipes', 'comentario'].filter(function (k) { return String(f[k] || '').trim(); }).length
+      + (f.tom ? 1 : 0) + (f.duracao !== 'padrao' ? 1 : 0) + (f.entrega !== 'enxuta' ? 1 : 0);
+    var comentario = section('comentario', 'Quer acrescentar algum comentário?', 'Duração, tom, um detalhe que não pode faltar, clipes ou algo que não quer que apareça', [
+      h('div', { class: 'rt-row' }, field('Duração', selectOpts('duracao', DURACOES)), field('Tom', selectOpts('tom', TONS)),
+        field('Entrega', selectOpts('entrega', ENTREGAS))),
+      h('p', { class: 'rt-hint', text: 'Entrega enxuta: ficha, roteiro e o que verificar. Completa: os blocos A a G do método. Modo rotina: pacote para gravar e publicar no dia.' }),
+      field('Um detalhe da história que não pode faltar', textarea('nao_pode_faltar', 2)),
+      field('Algo que você não quer que apareça', textarea('nao_quer', 2)),
+      field('Clipes que vai usar', textarea('clipes', 3, 'Um por linha: link e duração. Ex.: https://... (12 s)')),
+      field('Outro comentário', textarea('comentario', 2))], { badge: nComent ? nComent + ' preenchido' + (nComent > 1 ? 's' : '') : null, badgeOk: true });
+
+    var momento = section('momento', 'É do momento ou continuação?', 'Tema da semana ou sequência de um vídeo que já foi ao ar', [
+      field('É tema do momento?', selectOpts('momento', MOMENTOS)),
+      check('serie', 'É continuação de um vídeo anterior'),
+      f.serie ? field('Link do vídeo anterior', input('serie_link', 'https://...', 2000)) : null],
+      { badge: (f.momento || f.serie) ? 'Preenchido' : null, badgeOk: true });
+
+    var historico = section('historico', 'Últimos fechos e bordões do perfil', 'Para ele não repetir fecho, bordão nem pauta', [
+      field('Cole os últimos fechos e bordões (ou o histórico do perfil)', textarea('historico', 4, 'Um por linha'))],
+      { badge: f.historico.trim() ? 'Preenchido' : null, badgeOk: true });
+
+    var adminSec = isAdmin() ? section('modelo', 'Modelo e esforço', 'Só o admin vê', [h('div', { class: 'rt-row' },
       field('Modelo', select('model', S.boot.catalog.models.map(function (m) { return [m.id, m.label]; }))),
-      field('Esforço', select('effort', S.boot.catalog.efforts.map(function (m) { return [m.id, m.label]; })), 'Haiku ignora o esforço.')) : null;
+      field('Esforço', select('effort', S.boot.catalog.efforts.map(function (m) { return [m.id, m.label]; })), 'Haiku ignora o esforço.'))],
+      { badge: labelModel(f.model) + ' · ' + labelEffort(f.effort) }) : null;
 
     var errs = formErrors(f);
     var podeGerar = S.boot.ai.ok && !errs.length && !S.sending;
     return h('div', { class: 'rt-pane' },
       h('div', null, h('h1', { class: 'rt-h1', text: 'Novo roteiro' }),
-        h('p', { class: 'rt-sub', text: 'Responda às perguntas do método. O Claude confirma o que entendeu, você ajusta ou diz "pode fazer", e ele entrega o roteiro.' })),
-      readyBanner(),
-      h('div', { class: 'rt-card' },
-        field('1. Qual é a história?', textarea('historia', 4, 'Conte com suas palavras, cole a manchete ou descreva o caso.'), null, true),
-        h('div', { class: 'rt-field' }, h('span', { class: 'rt-label', text: 'De onde vem a história?' }),
-          choices('Fonte', fontes, f.fonte, function (v) { f.fonte = v; render(); })),
-        fonteExtra,
-        h('div', { class: 'rt-row' },
-          field('2. Qual é o desfecho?', input('desfecho', 'Em branco: ele pesquisa', 2000)),
-          field('3. Qual dor você quer abordar?', input('dor', 'Em branco: ele escolhe', 1000)))),
-      h('div', { class: 'rt-card' },
-        h('div', { class: 'rt-field' }, h('span', { class: 'rt-label' }, 'Palavra-semente', h('span', { class: 'rt-req', text: ' *' })),
-          h('span', { class: 'rt-hint', text: 'Um objeto ou verbo da história que volta no fecho. Você decide se este roteiro tem.' }),
-          choices('Palavra-semente', [['sim', 'Sim'], ['nao', 'Não']], f.semente, function (v) { f.semente = v; render(); })),
-        f.semente === 'sim' ? field('Qual palavra? (opcional)', input('semente_palavra', 'Em branco: ele sugere', 60)) : null,
-        h('div', { class: 'rt-field' }, h('span', { class: 'rt-label' }, 'CTA no final', h('span', { class: 'rt-req', text: ' *' })),
-          choices('CTA', [['nenhum', 'Nenhum'], ['comentar', 'Comentar uma palavra'], ['seguir', 'Seguir o perfil']], f.cta, function (v) { f.cta = v; render(); })),
-        f.cta === 'comentar' ? h('div', { class: 'rt-row' },
-          field('Palavra que a pessoa comenta', input('cta_palavra', 'Ex.: PORTA', 30), null, true),
-          field('O que ela recebe (opcional)', input('cta_oferta', 'Ex.: aula grátis no direct', 300))) : null),
-      h('div', { class: 'rt-card' },
-        h('div', { class: 'rt-row' }, field('Duração', select('duracao', DURACOES)), field('Entrega', select('entrega', ENTREGAS))),
-        field('Comentário para o Claude (opcional)', textarea('comentario', 2, 'Tom, detalhe que não pode faltar, clipes que vai usar...')),
-        adminRow),
+        h('p', { class: 'rt-sub', text: 'O Claude confirma o que entendeu, você ajusta ou diz "pode fazer", e ele entrega o roteiro.' })),
+      readyBanner(), perguntas, escolhas, comentario, momento, historico, adminSec,
       h('div', { class: 'rt-actions' },
-        h('button', { class: 'rt-btn rt-btn-primary', type: 'button', disabled: !podeGerar, onclick: submitForm }, S.sending ? 'Enviando…' : 'Gerar roteiro'),
+        h('button', { class: 'rt-btn rt-btn-primary rt-btn-lg', type: 'button', disabled: !podeGerar, onclick: submitForm }, S.sending ? 'Enviando…' : 'Gerar roteiro'),
         errs.length && S.boot.ai.ok ? h('span', { class: 'rt-hint', text: 'Falta: ' + errs.join(' ') }) : null));
   }
 
@@ -428,7 +536,14 @@
       link: f.fonte === 'link' ? f.link.trim() : '', transcricao: f.fonte === 'transcricao' ? f.transcricao : '',
       semente: f.semente, semente_palavra: f.semente === 'sim' ? f.semente_palavra : '', cta: f.cta,
       cta_palavra: f.cta === 'comentar' ? f.cta_palavra : '', cta_oferta: f.cta === 'comentar' ? f.cta_oferta : '',
-      duracao: f.duracao, entrega: f.entrega, comentario: f.comentario };
+      duracao: f.duracao, entrega: f.entrega, comentario: f.comentario, sorteia: !!f.sorteia,
+      momento: f.momento, serie: !!f.serie, serie_link: f.serie ? f.serie_link.trim() : '',
+      oferta_tipo: f.cta === 'comentar' ? f.oferta_tipo : '', canal: f.cta === 'comentar' ? f.canal : '',
+      automacao: f.cta === 'comentar' ? f.automacao : '', tom: f.tom, nao_pode_faltar: f.nao_pode_faltar,
+      nao_quer: f.nao_quer, clipes: f.clipes, historico: f.historico };
+    if (f.sorteia) { body.historia = ''; body.referencia = f.referencia; body.fonte = 'lista'; }
+    if (f.desfechoPesquisa) body.desfecho = 'pesquisa';
+    if (f.dorEscolhe) body.dor = 'escolhe você';
     if (isAdmin()) { body.model = f.model; body.effort = f.effort; }
     S.sending = true; render();
     try {
@@ -535,10 +650,35 @@
     var body;
     if (first) {
       var sm = firstMessageSummary(text);
-      body = h('div', null, h('pre', { class: 'rt-pre', text: sm.head }),
-        sm.hasRef ? h('p', { class: 'rt-hint', text: 'Material de referência enviado junto (' + sm.refChars.toLocaleString('pt-BR') + ' caracteres).' }) : null);
+      body = h('details', { class: 'rt-block' }, h('summary', { class: 'rt-block-sum', text: 'Ver as respostas enviadas' }),
+        h('div', { class: 'rt-block-body' }, h('pre', { class: 'rt-pre', text: sm.head }),
+          sm.hasRef ? h('p', { class: 'rt-hint', text: 'Material de referência enviado junto (' + sm.refChars.toLocaleString('pt-BR') + ' caracteres).' }) : null));
     } else body = h('pre', { class: 'rt-pre', text: text });
     return h('div', { class: 'rt-msg rt-msg-user' }, h('div', { class: 'rt-msg-head' }, h('span', { class: 'rt-who', text: first ? 'Você (formulário)' : 'Você' })), body);
+  }
+
+  function sectionsView(text) {
+    var secs = splitSections(text);
+    if (secs.length === 1 && secs[0].title === null) return renderMd(text);
+    var aberta = openIndex(secs);
+    var box = h('div', { class: 'rt-blocks' });
+    secs.forEach(function (sc, i) {
+      if (sc.title === null) { add(box, renderMd(sc.body)); return; }
+      add(box, h('details', { class: 'rt-block', open: i === aberta || null },
+        h('summary', { class: 'rt-block-sum', text: sc.title }),
+        h('div', { class: 'rt-block-body' }, renderMd(sc.body),
+          h('div', { class: 'rt-actions' }, h('button', { class: 'rt-btn rt-btn-sm', type: 'button',
+            onclick: function () { copyText(sc.body.trim()); } }, 'Copiar este bloco')))));
+    });
+    return box;
+  }
+
+  function toggleAll(btn) {
+    var card = btn.closest('.rt-msg');
+    var ds = card ? card.querySelectorAll('details.rt-block') : [];
+    var abrir = Array.prototype.some.call(ds, function (d) { return !d.open; });
+    Array.prototype.forEach.call(ds, function (d) { d.open = abrir; });
+    btn.textContent = abrir ? 'Fechar todos' : 'Abrir todos';
   }
 
   function assistantCard(text, sources, lastId) {
@@ -552,9 +692,10 @@
     return h('div', { class: 'rt-msg' },
       h('div', { class: 'rt-msg-head' }, h('span', { class: 'rt-who', text: 'Claude' }),
         h('div', { class: 'rt-actions' },
-          h('button', { class: 'rt-btn rt-btn-sm', type: 'button', onclick: function () { copyText(text); } }, 'Copiar'),
+          splitSections(text).length > 1 ? h('button', { class: 'rt-btn rt-btn-sm', type: 'button', onclick: function (e) { toggleAll(e.currentTarget); } }, 'Abrir todos') : null,
+          h('button', { class: 'rt-btn rt-btn-sm', type: 'button', onclick: function () { copyText(text); } }, 'Copiar tudo'),
           h('a', { class: 'rt-btn rt-btn-sm', href: API + '/' + S.openId + '/mensagens/' + lastId + '/download' }, 'Baixar .md'))),
-      renderMd(text), fontes);
+      sectionsView(text), fontes);
   }
 
   function renderComposer() {
@@ -562,9 +703,12 @@
       placeholder: 'Diga "pode fazer" ou peça um ajuste (Ctrl+Enter envia).',
       oninput: function (e) { S.draft = e.target.value; },
       onkeydown: function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendMsg(); } } });
-    var chips = h('div', { class: 'rt-chips' }, CHIPS.map(function (c) {
-      return h('button', { class: 'rt-chip', type: 'button', onclick: function () { S.draft = c; sendMsg(); } }, c);
-    }));
+    var ajuste = h('select', { class: 'rt-select', 'aria-label': 'Pedir um ajuste',
+      onchange: function (e) { if (e.target.value) { S.draft = e.target.value; render(); var t = document.querySelector('.rt-composer .rt-textarea'); if (t) t.focus(); } } },
+      AJUSTES.map(function (o) { return h('option', { value: o[0], text: o[1] }); }));
+    var chips = h('div', { class: 'rt-row' },
+      h('button', { class: 'rt-btn rt-btn-ok', type: 'button', disabled: S.sending || !S.boot.ai.ok, onclick: function () { S.draft = 'pode fazer'; sendMsg(); } }, 'Pode fazer'),
+      ajuste);
     var adminSel = null;
     if (isAdmin()) {
       var sm = h('select', { class: 'rt-select', 'aria-label': 'Modelo desta mensagem', onchange: function (e) { S.msgModel = e.target.value; } },
@@ -573,10 +717,10 @@
       var se = h('select', { class: 'rt-select', 'aria-label': 'Esforço desta mensagem', onchange: function (e) { S.msgEffort = e.target.value; } },
         S.boot.catalog.efforts.map(function (m) { return h('option', { value: m.id, text: 'Esforço ' + m.label.toLowerCase() }); }));
       se.value = S.msgEffort;
-      adminSel = h('div', { class: 'rt-row' }, sm, se);
+      adminSel = [sm, se];
     }
     return h('div', { class: 'rt-composer' }, chips, ta,
-      h('div', { class: 'rt-actions' }, adminSel,
+      h('div', { class: 'rt-composer-bar' }, adminSel,
         h('button', { class: 'rt-btn rt-btn-primary', type: 'button', disabled: S.sending || !S.boot.ai.ok, onclick: sendMsg }, S.sending ? 'Enviando…' : 'Enviar')));
   }
 
@@ -640,7 +784,9 @@
     var se = h('select', { class: 'rt-select', onchange: function (e) { st.effort = e.target.value; } },
       S.cfg.catalog.efforts.map(function (m) { return h('option', { value: m.id, text: m.label }); }));
     se.value = st.effort;
-    var web = h('input', { type: 'checkbox', checked: !!st.web, onchange: function (e) { st.web = e.target.checked; } });
+    var web = h('select', { class: 'rt-select', onchange: function (e) { st.web = e.target.value === '1'; } },
+      h('option', { value: '1', text: 'Ligada: pesquisa e abre links' }), h('option', { value: '0', text: 'Desligada: só o que o usuário traz' }));
+    web.value = st.web ? '1' : '0';
     var ns = h('input', { class: 'rt-input', type: 'number', min: 1, max: 20, value: st.max_searches,
       oninput: function (e) { st.max_searches = Number(e.target.value); } });
 
@@ -660,11 +806,11 @@
     return h('div', { class: 'rt-pane' },
       h('div', null, h('h1', { class: 'rt-h1', text: 'Configurações de Roteiros' }),
         h('p', { class: 'rt-sub', text: 'Só o admin vê. A equipe sempre gera com estes padrões.' })),
-      S.boot.ai.chave ? null : h('div', { class: 'rt-banner rt-banner-warn' }, h('span', { text: 'Falta a chave da Anthropic (bloco Texto).' }), h('a', { class: 'rt-btn rt-btn-sm', href: '/admin/ia' }, 'Configurações de IA')),
+      renderKeyCard(),
       h('div', { class: 'rt-card' }, h('div', { class: 'rt-label', text: 'Padrões da geração' }),
         h('div', { class: 'rt-row' }, field('Modelo', sm), field('Esforço', se, 'Mais esforço: roteiro mais cuidadoso, mais lento e mais caro.')),
         h('div', { class: 'rt-row' },
-          h('label', { class: 'rt-field' }, h('span', { class: 'rt-label', text: 'Internet' }), h('span', { class: 'rt-choices' }, web, h('span', { text: 'Pesquisar e abrir links (US$ 10 a cada mil buscas, além dos tokens)' }))),
+          field('Internet', web, 'US$ 10 a cada mil buscas, além dos tokens.'),
           field('Buscas por resposta', ns, 'De 1 a 20.')),
         h('div', { class: 'rt-actions' }, h('button', { class: 'rt-btn rt-btn-primary', type: 'button', onclick: saveSettings }, 'Salvar padrões'))),
       h('div', { class: 'rt-card' }, h('div', { class: 'rt-label', text: 'Método Mestre Viral' }),
@@ -673,6 +819,51 @@
           h('dt', { text: 'Situação' }), h('dd', { text: met.import_dir_ok ? 'Os dois arquivos estão na pasta.' : 'Não achei os dois arquivos nessa pasta.' })),
         h('div', { class: 'rt-actions' }, h('button', { class: 'rt-btn', type: 'button', disabled: !met.import_dir_ok, onclick: importMetodo }, 'Importar da pasta'))),
       arquivos);
+  }
+
+  var ORIGEM = { modulo: 'chave deste módulo', configuracoes_ia: 'chave das Configurações de IA (bloco Texto)',
+                 ambiente: 'variável ANTHROPIC_API_KEY do servidor', '': 'nenhuma' };
+
+  function renderKeyCard() {
+    var ch = S.cfg.chave || {};
+    var campo = h('input', { class: 'rt-input', type: 'password', autocomplete: 'off', spellcheck: 'false',
+      placeholder: ch.propria ? 'Nova chave (deixe em branco para manter a atual)' : 'sk-ant-...', maxlength: 400, value: S.keyDraft,
+      oninput: function (e) { S.keyDraft = e.target.value; } });
+    var teste = S.keyTest ? h('div', { class: 'rt-banner ' + (S.keyTest.ok ? 'rt-banner-ok' : 'rt-banner-err'),
+      text: S.keyTest.message + (S.keyTest.ok && S.keyTest.latency_ms ? ' (' + S.keyTest.latency_ms + ' ms)' : '') }) : null;
+    return h('div', { class: 'rt-card' },
+      h('div', { class: 'rt-conv-head' }, h('div', { class: 'rt-label', text: 'Chave da API do Claude' }),
+        h('span', { class: 'rt-badge' + (ch.disponivel ? ' rt-badge-ok' : ' rt-badge-err'), text: ch.disponivel ? 'Funcionando com a ' + ORIGEM[ch.origem] : 'Sem chave' })),
+      h('p', { class: 'rt-hint', text: 'A chave fica cifrada no servidor e nunca volta para a tela. Sem chave aqui, o módulo usa a das Configurações de IA. Crie a chave no console da Anthropic (console.anthropic.com).' }),
+      ch.propria ? h('dl', { class: 'rt-kv' }, h('dt', { text: 'Chave salva' }), h('dd', { class: 'rt-mono', text: '•••• ' + (ch.last4 || '') }),
+        h('dt', { text: 'Salva em' }), h('dd', { text: fmtDate(ch.at) })) : null,
+      field(ch.propria ? 'Trocar a chave' : 'Colar a chave', campo),
+      h('div', { class: 'rt-actions' },
+        h('button', { class: 'rt-btn rt-btn-primary', type: 'button', disabled: !S.keyDraft.trim(), onclick: saveKey }, 'Salvar chave'),
+        h('button', { class: 'rt-btn', type: 'button', disabled: !S.keyDraft.trim() && !ch.disponivel, onclick: testKey }, 'Testar conexão'),
+        ch.propria ? h('button', { class: 'rt-btn rt-btn-danger', type: 'button', onclick: removeKey }, 'Remover chave') : null),
+      teste);
+  }
+
+  async function saveKey() {
+    try {
+      S.cfg.chave = await api('PUT', '/admin/chave', { key: S.keyDraft.trim() });
+      S.keyDraft = ''; S.keyTest = null; toast('Chave salva.', 'success'); await refreshList(); render();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function testKey() {
+    S.keyTest = { ok: true, message: 'Testando…' }; render();
+    try { S.keyTest = await api('POST', '/admin/chave/testar', { key: S.keyDraft.trim() }); }
+    catch (e) { S.keyTest = { ok: false, message: e.message }; }
+    render();
+  }
+
+  async function removeKey() {
+    var ok = typeof window.showConfirm === 'function' ? await window.showConfirm({ title: 'Remover chave', message: 'Remover a chave deste módulo? Ele passa a usar a das Configurações de IA, se houver.', confirmText: 'Remover', danger: true }) : false;
+    if (!ok) return;
+    try { S.cfg.chave = await api('DELETE', '/admin/chave'); S.keyTest = null; toast('Chave removida.', 'success'); await refreshList(); render(); }
+    catch (e) { toast(e.message, 'error'); }
   }
 
   function metodoEditor() {
@@ -715,6 +906,7 @@
   if (typeof window !== 'undefined') window.Roteiros = RT;
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { parseMd: parseMd, parseInline: parseInline, safeUrl: safeUrl, formErrors: formErrors,
-      firstMessageSummary: firstMessageSummary, emptyForm: emptyForm, fmtDate: fmtDate };
+      firstMessageSummary: firstMessageSummary, emptyForm: emptyForm, fmtDate: fmtDate,
+      splitSections: splitSections, openIndex: openIndex };
   }
 })();
