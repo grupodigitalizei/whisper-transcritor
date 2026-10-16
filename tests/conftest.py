@@ -13,6 +13,7 @@ import pytest
 _DADOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".whisper_data")
 _REAL = os.path.join(_DADOS, "carousels")
 _REAL_VIDEOS = os.path.join(_DADOS, "videos")
+_REAL_ROTEIROS = os.path.join(_DADOS, "roteiros")
 
 
 def _listar(pasta=_REAL):
@@ -22,17 +23,18 @@ def _listar(pasta=_REAL):
         return set()
 
 
-def _assinatura_videos():
-    """Nome, tamanho e mtime de tudo em .whisper_data/videos (banco e mídia)."""
+def _assinatura_videos(pasta=None):
+    """Nome, tamanho e mtime de tudo em .whisper_data/videos (banco e mídia) ou outra pasta."""
+    pasta = pasta or _REAL_VIDEOS
     out = set()
-    for raiz, _dirs, arquivos in os.walk(_REAL_VIDEOS):
+    for raiz, _dirs, arquivos in os.walk(pasta):
         for f in arquivos:
             p = os.path.join(raiz, f)
             try:
                 st = os.stat(p)
             except OSError:
                 continue
-            out.add((os.path.relpath(p, _REAL_VIDEOS), st.st_size, st.st_mtime))
+            out.add((os.path.relpath(p, pasta), st.st_size, st.st_mtime))
     return out
 
 
@@ -60,9 +62,12 @@ def _jobs_terminam_antes_do_teardown():
 def _dados_reais_intocados():
     antes = _listar()
     antes_videos = _assinatura_videos()
+    antes_roteiros = _assinatura_videos(_REAL_ROTEIROS)
     yield
     _esperar_jobs()
     novos = _listar() - antes
     assert not novos, f"a suíte gravou na pasta real de carrosséis: {sorted(novos)}"
     mudou = _assinatura_videos() ^ antes_videos
     assert not mudou, f"a suíte mexeu na pasta real de Vídeos salvos: {sorted(mudou)[:5]}"
+    mudou_rt = _assinatura_videos(_REAL_ROTEIROS) ^ antes_roteiros
+    assert not mudou_rt, f"a suíte mexeu na pasta real de Roteiros: {sorted(mudou_rt)[:5]}"

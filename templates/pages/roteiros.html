@@ -1,0 +1,18 @@
+{% extends "layout.html" %}
+{% block head %}
+  <link rel="stylesheet" href="{{ asset('car-tokens.css') }}" />
+  <link rel="stylesheet" href="{{ asset('roteiros.css') }}" />
+{% endblock %}
+{% block content %}
+    <!-- Roteiros: o método Mestre Viral (INICIAR_AQUI + V7) com o Claude. Formulário com as
+         perguntas do método, conversa com streaming e ajustes no mesmo chat. Configurações
+         (método, modelo, esforço, internet) só para o admin. -->
+    <div class="card cv rt" id="card-scripts" role="region" aria-label="Roteiros">
+      <div id="rt-root"></div>
+    </div><!-- /#card-scripts -->
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('roteiros.js') }}" defer></script>
+<script src="{{ asset('js/pages/roteiros.js') }}" defer></script>
+{% endblock %}

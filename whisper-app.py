@@ -76,6 +76,9 @@ from carousel.schema import CarouselUpdate, valid_cid as _carousel_valid_cid
 import videos                                      # aba Vídeos salvos (pacote próprio, banco SQLite)
 from videos import db as videos_db, repo as videos_repo, markdown as videos_md, \
                    pipeline as videos_pipeline
+import roteiros                                    # aba Roteiros (método Mestre Viral com o Claude)
+from roteiros import db as roteiros_db, repo as roteiros_repo, metodo as roteiros_metodo, \
+                     settings as roteiros_settings, service as roteiros_service, live as roteiros_live
 from fastapi import APIRouter, Depends, FastAPI, File, Header, Query, UploadFile, HTTPException, Form, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse, \
                               RedirectResponse, Response
@@ -115,6 +118,7 @@ LOGIN_FILE   = os.path.join(SCRIPT_DIR, "login.html")
 STATIC_DIR   = os.path.join(SCRIPT_DIR, "static")
 CAROUSELS_DIR = os.path.join(DATA_DIR, "carousels")
 VIDEOS_DIR   = os.path.join(DATA_DIR, "videos")
+ROTEIROS_DIR = os.path.join(DATA_DIR, "roteiros")
 
 # O .env (chaves da Anthropic/Gamma etc.) é lido AQUI, antes de qualquer leitura
 # de os.environ abaixo. Não sobrescreve variáveis já definidas no ambiente.
@@ -1615,6 +1619,13 @@ async def _lifespan(_app: FastAPI):
         _vs_dispatch()          # retoma a fila que ficou do último desligamento
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
         print(f"[vídeos salvos] não inicializou: {type(exc).__name__}: {exc}")
+    # Roteiros: banco SQLite e geração interrompida no último desligamento vira erro.
+    try:
+        _configure_roteiros()
+        roteiros_db.set_base_dir(ROTEIROS_DIR)
+        roteiros_repo.reset_stale()
+    except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
+        print(f"[roteiros] não inicializou: {type(exc).__name__}: {exc}")
     yield
     subscriptions.stop_poller()
     try:
@@ -1670,6 +1681,7 @@ _PAGES = {
     "integracoes": ("/integracoes", "API e Integrações", True, "integracoes"),
     "carrosseis": ("/carrosseis", "Carrosséis", False, "carrosseis"),
     "videos-salvos": ("/videos-salvos", "Vídeos salvos", False, "videos-salvos"),
+    "roteiros": ("/roteiros", "Roteiros", False, "roteiros"),
     "admin-ia": ("/admin/ia", "Configurações de IA", True, "admin-ia"),
 }
 # Aba do antigo SPA -> página que a substituiu. O nav usa a rota limpa e o
@@ -1678,7 +1690,8 @@ _TAB_TO_PAGE = {"send": "enviar", "transcriptions": "transcricoes", "public": "p
                 "storage": "armazenamento", "compress": "comprimir",
                 "subs": "assinaturas", "social": "redes-sociais",
                 "advanced": "download", "media": "biblioteca", "api": "integracoes",
-                "carousel": "carrosseis", "saved": "videos-salvos"}
+                "carousel": "carrosseis", "saved": "videos-salvos",
+                "scripts": "roteiros"}
 # Quem não é admin e abre uma página admin-only é levado para cá (as APIs
 # continuam respondendo 403; o redirect só evita um beco sem saída na tela).
 _PAGE_FALLBACK = "/transcricoes"
@@ -1707,6 +1720,8 @@ _NAV_ICONS = {
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>'),
     'saved': (
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>'),
+    'scripts': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>'),
     'storage': (
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>'),
     'compress': (
@@ -1734,6 +1749,7 @@ _NAV = [
     ]},
     {"label": "Criar", "empty_for_public": False, "items": [
         _nav_item("carousel", "Carrosséis", "card-carousel"),
+        _nav_item("scripts", "Roteiros", "card-scripts"),
     ]},
     {"label": "Ferramentas", "empty_for_public": True, "items": [
         _nav_item("storage", "Armazenamento", "card-storage", True),
@@ -1842,6 +1858,7 @@ _V1_CREATE_PATHS = {"/api/v1/transcriptions", "/api/v1/transcriptions/from-url"}
 _BEARER_FORBIDDEN_PREFIXES = ("/api/auth/", "/api/integracoes/", "/api/admin/ia",
                               "/api/carousel",   # cobre também -share e -identities
                               "/api/videos-salvos",
+                              "/api/roteiros",
                               # /api/storage é tela de administração do navegador: uma
                               # chave de API chegava por ela ao que é proibido em
                               # /api/carousel e /api/videos-salvos (apagar carrosséis,
@@ -1970,7 +1987,8 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     # todos) são só do administrador — fechadas aqui por prefixo.
     if role != auth.ROLE_ADMIN and (path.startswith("/api/social/")
                                     or path == "/api/admin/ia"
-                                    or path.startswith("/api/admin/ia/")):
+                                    or path.startswith("/api/admin/ia/")
+                                    or path.startswith("/api/roteiros/admin")):
         return JSONResponse({"detail": "Apenas o administrador pode fazer isso."},
                             status_code=403)
 
@@ -8417,6 +8435,368 @@ async def api_vs_markdown(vid: int, request: Request):
 
 
 app.include_router(_vs_router)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  ROTEIROS — método Mestre Viral (INICIAR_AQUI + V7) com o Claude
+# ═══════════════════════════════════════════════════════════════
+# Banco em .whisper_data/roteiros/roteiros.db; o método (arquivos da ADIN) é carregado
+# pelo admin e fica em .whisper_data/roteiros/metodo/ (não vem no código). Admin e equipe
+# usam (cada papel vê os próprios roteiros; o admin vê todos). Só o admin troca modelo e
+# esforço e edita método e padrões (prefixo /api/roteiros/admin, fechado também no middleware).
+_RT_MAX_RUNNING = 3          # gerações ao mesmo tempo, por papel
+_rt_lock = threading.Lock()
+
+
+def _rt_transcripts(role: str, q: str = "") -> list:
+    q = (q or "").strip().lower()
+    out = []
+    for e in _scope_entries(_load_history(), role):
+        if e.get("status") != "done" or not e.get("file"):
+            continue
+        nome = str(e.get("name") or _result_base(e["file"]))
+        if q and q not in nome.lower():
+            continue
+        out.append({"file": e["file"], "name": nome, "date": e.get("date") or "",
+                    "words": e.get("words") or 0})
+    out.sort(key=lambda x: str(x["date"]), reverse=True)
+    return out[:50]
+
+
+def _rt_transcript_text(filename: str, role: str) -> dict | None:
+    try:
+        filename = _safe_filename(filename)
+    except HTTPException:
+        return None
+    for e in _scope_entries(_load_history(), role):
+        if e.get("file") == filename and e.get("status") == "done":
+            res = _load_result_files(filename) or {}
+            return {"name": e.get("name") or _result_base(filename), "text": res.get("text") or ""}
+    return None
+
+
+def _configure_roteiros() -> None:
+    roteiros.configure(transcripts=_rt_transcripts, transcript_text=_rt_transcript_text)
+
+
+def _rt_conv_or_404(cid: int, request: Request) -> dict:
+    role = _role_of(request)
+    c = roteiros_repo.get_conversa(cid)
+    if c is None or (role != auth.ROLE_ADMIN and c["owner"] != role):
+        raise HTTPException(404, "Roteiro não encontrado.")
+    return c
+
+
+def _rt_choose_model(request: Request, model, effort) -> tuple:
+    """Equipe usa o padrão do admin; só o admin escolhe modelo e esforço."""
+    if (model or effort) and not _is_admin(request):
+        raise HTTPException(403, "Só o administrador escolhe modelo e esforço.")
+    try:
+        return roteiros_settings.validate(model or None, effort or None)
+    except roteiros_settings.SettingsError as e:
+        raise HTTPException(400, str(e)) from None
+
+
+def _rt_start(cid: int, role: str, model: str, effort: str, feature: str) -> str:
+    """Começa uma geração (já com a conversa marcada como 'running')."""
+    def alvo(job):
+        return roteiros_service.generate(job, cid, role, model, effort, feature)
+    jid = carousel_jobs.start("roteiro", alvo, carousel_id=f"roteiro-{cid}")
+    roteiros_repo.set_state(cid, "running", job_id=jid, model=model, effort=effort)
+    return jid
+
+
+def _rt_reserve(cid: int, role: str) -> None:
+    with _rt_lock:
+        if roteiros_repo.running_count(role) >= _RT_MAX_RUNNING:
+            raise HTTPException(429, f"Já há {_RT_MAX_RUNNING} roteiros sendo gerados. "
+                                     "Espere um terminar e tente de novo.")
+        if not roteiros_repo.claim(cid):
+            raise HTTPException(409, "Este roteiro já está sendo gerado.")
+
+
+def _rt_ready_or_503() -> None:
+    st = roteiros_service.ai_ready()
+    if not st["metodo"]:
+        raise HTTPException(503, "O método ainda não foi carregado. O admin carrega em Roteiros → "
+                                 "Configurações.")
+    if not st["chave"]:
+        raise HTTPException(503, "Falta a chave da Anthropic. O admin coloca em Configurações de IA "
+                                 "(bloco Texto, provedor Anthropic).")
+
+
+def _rt_msg_view(m: dict, role: str) -> dict:
+    v = {"id": m["id"], "seq": m["seq"], "role": m["role"], "text": m["text"],
+         "model": m["model"], "effort": m["effort"], "stop_reason": m["stop_reason"],
+         "sources": m["sources"], "created_at": m["created_at"]}
+    if role == auth.ROLE_ADMIN:
+        v["usage"] = m["usage"]
+    return v
+
+
+def _rt_live_view(cid: int) -> dict | None:
+    d = roteiros_live.get(cid)
+    if d is None:
+        return None
+    return {"state": d["state"], "text": d["text"], "status": d["status"], "error": d["error"],
+            "elapsed": d["elapsed"]}
+
+
+class RTCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    historia: str = Field(..., max_length=4000)
+    desfecho: str = Field("", max_length=2000)
+    dor: str = Field("", max_length=1000)
+    fonte: str = Field("nenhuma", max_length=20)
+    referencia: str = Field("", max_length=roteiros_service.MAX_REFERENCIA)
+    link: str = Field("", max_length=2000)
+    transcricao: str = Field("", max_length=500)
+    semente: str = Field("", max_length=5)
+    semente_palavra: str = Field("", max_length=60)
+    cta: str = Field("", max_length=10)
+    cta_palavra: str = Field("", max_length=30)
+    cta_oferta: str = Field("", max_length=300)
+    duracao: str = Field("padrao", max_length=10)
+    entrega: str = Field("enxuta", max_length=10)
+    comentario: str = Field("", max_length=2000)
+    model: "str | None" = Field(None, max_length=60)
+    effort: "str | None" = Field(None, max_length=10)
+
+
+class RTMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    texto: str = Field(..., min_length=1, max_length=20000)
+    model: "str | None" = Field(None, max_length=60)
+    effort: "str | None" = Field(None, max_length=10)
+
+
+class RTRetry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: "str | None" = Field(None, max_length=60)
+    effort: "str | None" = Field(None, max_length=10)
+
+
+class RTRename(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(..., min_length=1, max_length=120)
+
+
+class RTConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: "str | None" = Field(None, max_length=60)
+    effort: "str | None" = Field(None, max_length=10)
+    web: "bool | None" = None
+    max_searches: "int | None" = None
+
+
+class RTMetodo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conteudo: str = Field(..., max_length=roteiros_metodo.MAX_CHARS)
+
+
+_rt_router = APIRouter(prefix="/api/roteiros")
+_rt_admin_router = APIRouter(prefix="/api/roteiros/admin", dependencies=[Depends(_require_admin)])
+
+
+@_rt_router.get("")
+async def api_rt_bootstrap(request: Request):
+    role = _role_of(request)
+    admin = role == auth.ROLE_ADMIN
+
+    def _ler():
+        met = roteiros_metodo.status()
+        return {
+            "role": "admin" if admin else "public",
+            "conversas": roteiros_repo.list_conversas(None if admin else role),
+            "settings": roteiros_settings.get(),
+            "catalog": roteiros_settings.catalog(),
+            "ai": roteiros_service.ai_ready(),
+            "metodo": met if admin else {"ready": met["ready"]},
+            "limits": {"referencia": roteiros_service.MAX_REFERENCIA, "mensagem": 20000,
+                       "mensagens": roteiros_repo.MAX_MESSAGES},
+        }
+    return await run_in_threadpool(_ler)
+
+
+@_rt_router.get("/transcricoes")
+async def api_rt_transcricoes(request: Request, q: str = Query("", max_length=200)):
+    role = _role_of(request)
+    return {"items": await run_in_threadpool(_rt_transcripts, role, q)}
+
+
+@_rt_router.post("")
+async def api_rt_create(body: RTCreate, request: Request):
+    role = _role_of(request)
+    model, effort = _rt_choose_model(request, body.model, body.effort)
+    _rt_ready_or_503()
+    try:
+        form = roteiros_service.validate_form(body.model_dump())
+    except roteiros_service.FormError as e:
+        raise HTTPException(400, str(e)) from None
+    cfg = roteiros_settings.get()
+    web = bool(cfg["web"])
+    if form["fonte"] in ("link", "pesquisar") and not web:
+        raise HTTPException(400, "A internet está desligada neste módulo. Cole o texto da fonte "
+                                 "ou peça ao admin para ligar.")
+    transcricao = None
+    if form["fonte"] == "transcricao":
+        transcricao = await run_in_threadpool(_rt_transcript_text, form["transcricao"], role)
+        if transcricao is None:
+            raise HTTPException(404, "Transcrição não encontrada.")
+    texto = roteiros_service.first_message(form, web, transcricao)
+    form_salvo = {k: v for k, v in form.items() if k != "referencia"}
+    form_salvo["referencia_chars"] = len(form["referencia"])
+
+    def _criar():
+        cid = roteiros_repo.create_conversa(role, roteiros_service.title_of(form), form_salvo,
+                                            model, effort, web)
+        roteiros_repo.add_message(cid, "user", roteiros_service.user_content(texto), texto)
+        return cid
+    cid = await run_in_threadpool(_criar)
+    _rt_reserve(cid, role)
+    jid = _rt_start(cid, role, model, effort, roteiros_service.FEATURE_CRIAR)
+    return {"id": cid, "job_id": jid}
+
+
+@_rt_router.get("/{cid}")
+async def api_rt_get(cid: int, request: Request):
+    c = _rt_conv_or_404(cid, request)
+    role = _role_of(request)
+    msgs = await run_in_threadpool(roteiros_repo.list_messages, cid)
+    c.pop("job_id", None)
+    if role != auth.ROLE_ADMIN:
+        c.pop("model", None)
+        c.pop("effort", None)
+    return {"conversa": c, "mensagens": [_rt_msg_view(m, role) for m in msgs],
+            "live": _rt_live_view(cid)}
+
+
+@_rt_router.get("/{cid}/live")
+async def api_rt_live(cid: int, request: Request):
+    c = _rt_conv_or_404(cid, request)
+    return {"state": c["state"], "error": c["error"], "live": _rt_live_view(cid)}
+
+
+@_rt_router.post("/{cid}/mensagens")
+async def api_rt_message(cid: int, body: RTMessage, request: Request):
+    _rt_conv_or_404(cid, request)
+    role = _role_of(request)
+    model, effort = _rt_choose_model(request, body.model, body.effort)
+    _rt_ready_or_503()
+    texto = body.texto.strip()
+    if not texto:
+        raise HTTPException(400, "Escreva o que você quer ajustar.")
+    _rt_reserve(cid, role)
+    try:
+        await run_in_threadpool(roteiros_repo.add_message, cid, "user",
+                                roteiros_service.user_content(texto), texto)
+    except roteiros_repo.Invalid as e:
+        roteiros_repo.set_state(cid, "idle")
+        raise HTTPException(400, str(e)) from None
+    jid = _rt_start(cid, role, model, effort, roteiros_service.FEATURE_AJUSTAR)
+    return {"job_id": jid}
+
+
+@_rt_router.post("/{cid}/tentar-de-novo")
+async def api_rt_retry(cid: int, request: Request, body: "RTRetry | None" = None):
+    c = _rt_conv_or_404(cid, request)
+    role = _role_of(request)
+    body = body or RTRetry()
+    model, effort = _rt_choose_model(request, body.model, body.effort)
+    _rt_ready_or_503()
+    msgs = await run_in_threadpool(roteiros_repo.list_messages, cid)
+    if c["state"] == "running" or not msgs or msgs[-1]["role"] != "user":
+        raise HTTPException(409, "Não há nada para tentar de novo neste roteiro.")
+    _rt_reserve(cid, role)
+    n = roteiros_repo.count_messages(cid)
+    feature = roteiros_service.FEATURE_CRIAR if n <= 1 else roteiros_service.FEATURE_AJUSTAR
+    return {"job_id": _rt_start(cid, role, model, effort, feature)}
+
+
+@_rt_router.post("/{cid}/cancelar")
+async def api_rt_cancel(cid: int, request: Request):
+    c = _rt_conv_or_404(cid, request)
+    if c["state"] != "running" or not c.get("job_id"):
+        return {"ok": False}
+    return {"ok": bool(carousel_jobs.cancel(c["job_id"]))}
+
+
+@_rt_router.patch("/{cid}")
+async def api_rt_rename(cid: int, body: RTRename, request: Request):
+    _rt_conv_or_404(cid, request)
+    await run_in_threadpool(roteiros_repo.rename, cid, body.title)
+    return {"ok": True}
+
+
+@_rt_router.delete("/{cid}")
+async def api_rt_delete(cid: int, request: Request):
+    c = _rt_conv_or_404(cid, request)
+    if c["state"] == "running":
+        raise HTTPException(409, "Cancele a geração antes de apagar este roteiro.")
+    await run_in_threadpool(roteiros_repo.delete_conversa, cid)
+    roteiros_live.drop(cid)
+    return {"ok": True}
+
+
+@_rt_router.get("/{cid}/mensagens/{mid}/download")
+async def api_rt_download(cid: int, mid: int, request: Request):
+    c = _rt_conv_or_404(cid, request)
+    m = await run_in_threadpool(roteiros_repo.get_message, cid, mid)
+    if m is None or m["role"] != "assistant":
+        raise HTTPException(404, "Mensagem não encontrada.")
+    nome = re.sub(r"[^\w\- ]+", "", c["title"], flags=re.UNICODE).strip()[:60] or "roteiro"
+    corpo = m["text"]
+    if m["sources"]:
+        corpo += "\n\n## Fontes consultadas\n\n" + "\n".join(
+            f"- {s['title']}: {s['url']}" for s in m["sources"])
+    return Response(corpo.encode("utf-8"), media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(nome + '.md')}",
+                             "X-Content-Type-Options": "nosniff", **_NO_STORE})
+
+
+@_rt_admin_router.get("/config")
+async def api_rt_admin_config():
+    return {"settings": roteiros_settings.get(), "catalog": roteiros_settings.catalog(),
+            "metodo": await run_in_threadpool(roteiros_metodo.status)}
+
+
+@_rt_admin_router.put("/config")
+async def api_rt_admin_config_save(body: RTConfig):
+    try:
+        return {"settings": roteiros_settings.save(body.model_dump(exclude_none=True))}
+    except roteiros_settings.SettingsError as e:
+        raise HTTPException(400, str(e)) from None
+
+
+@_rt_admin_router.get("/metodo/{kind}")
+async def api_rt_admin_metodo_get(kind: str):
+    if kind not in roteiros_metodo.ARQUIVOS:
+        raise HTTPException(404, "Arquivo não encontrado.")
+    texto = await run_in_threadpool(roteiros_metodo.read, kind)
+    return JSONResponse({"kind": kind, "conteudo": texto or ""}, headers=_NO_STORE)
+
+
+@_rt_admin_router.put("/metodo/{kind}")
+async def api_rt_admin_metodo_put(kind: str, body: RTMetodo):
+    if kind not in roteiros_metodo.ARQUIVOS:
+        raise HTTPException(404, "Arquivo não encontrado.")
+    try:
+        return await run_in_threadpool(roteiros_metodo.save, kind, body.conteudo, "colado na tela",
+                                       "admin")
+    except roteiros_metodo.MetodoInvalido as e:
+        raise HTTPException(400, str(e)) from None
+
+
+@_rt_admin_router.post("/metodo/importar")
+async def api_rt_admin_metodo_import():
+    try:
+        return await run_in_threadpool(roteiros_metodo.import_from_dir, "admin")
+    except roteiros_metodo.MetodoInvalido as e:
+        raise HTTPException(400, str(e)) from None
+
+
+app.include_router(_rt_admin_router)
+app.include_router(_rt_router)
 
 # ── Entry point ────────────────────────────────────────────────
 # ── API pública v1: registro de jobs e gancho de webhook ───────
