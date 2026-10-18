@@ -1,5 +1,9 @@
-"""Testes de comportamento para o núcleo de segurança (auth.py) e para a máquina
-de estados do runner de transcrição (_run_transcription em whisper-app.py).
+"""Testes de comportamento da máquina de estados do runner de transcrição
+(_run_transcription em whisper-app.py).
+
+Os testes do antigo auth.py (hash PBKDF2, sessões em sessions.json, freio global de
+força bruta) saíram junto com a senha compartilhada: a autenticação mora em `contas/`
+e está coberta pelos tests/test_contas_*.py (senhas, sessões, tentativas…).
 
 Tudo roda 100% isolado em tmp_path — nenhum teste toca em .whisper_data real:
 os caminhos de arquivo do módulo são redirecionados por fixture antes de cada
@@ -10,7 +14,6 @@ Run:  ./venv/bin/python -m pytest tests/ -v
 import os
 import sys
 import json
-import time
 import types
 import importlib.util
 
@@ -19,7 +22,7 @@ import pytest
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.join(_HERE, "..")
 
-# Permite `import auth` (auth.py vive na raiz do repo, só depende da stdlib).
+# Módulos do app (whisper-app.py e os pacotes que ele importa) vivem na raiz do repo.
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
@@ -29,103 +32,6 @@ _APP_PATH = os.path.join(_ROOT, "whisper-app.py")
 _spec = importlib.util.spec_from_file_location("whisper_app_runner_test", _APP_PATH)
 app = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(app)
-
-
-# ════════════════════════════════════════════════════════════════════════════
-#  auth.py — hashing, sessões, revogação, freio de força-bruta
-# ════════════════════════════════════════════════════════════════════════════
-@pytest.fixture
-def auth_iso(tmp_path, monkeypatch):
-    """auth.py isolado: arquivos em tmp_path e estado em memória zerado."""
-    import auth
-    monkeypatch.setattr(auth, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(auth, "AUTH_FILE", str(tmp_path / "auth.json"))
-    monkeypatch.setattr(auth, "SESSIONS_FILE", str(tmp_path / "sessions.json"))
-    monkeypatch.setattr(auth, "_sessions", {})
-    monkeypatch.setattr(auth, "_sessions_loaded", False)
-    monkeypatch.setattr(auth, "_failures", [])
-    monkeypatch.setattr(auth, "_locked_until", 0.0)
-    return auth
-
-
-def test_hash_matches_roundtrip(auth_iso):
-    rec = auth_iso.hash_password("uma-senha-forte")
-    assert auth_iso._matches(rec, "uma-senha-forte")
-    assert not auth_iso._matches(rec, "outra-senha")
-    assert not auth_iso._matches(None, "qualquer")
-
-
-def test_hash_uses_random_salt(auth_iso):
-    a, b = auth_iso.hash_password("igual"), auth_iso.hash_password("igual")
-    assert a["salt"] != b["salt"] and a["hash"] != b["hash"]  # salt por senha
-
-
-def test_role_for_password(auth_iso):
-    auth_iso.set_password(auth_iso.ROLE_ADMIN, "admin-secreta-1")
-    auth_iso.set_password(auth_iso.ROLE_PUBLIC, "equipe-secreta-2")
-    assert auth_iso.role_for_password("admin-secreta-1") == auth_iso.ROLE_ADMIN
-    assert auth_iso.role_for_password("equipe-secreta-2") == auth_iso.ROLE_PUBLIC
-    assert auth_iso.role_for_password("errada") is None
-
-
-def test_set_password_rejects_short(auth_iso):
-    with pytest.raises(ValueError):
-        auth_iso.set_password(auth_iso.ROLE_ADMIN, "curta")
-
-
-def test_set_password_rejects_bad_role(auth_iso):
-    with pytest.raises(ValueError):
-        auth_iso.set_password("root", "senha-boa-1234")
-
-
-def test_session_lifecycle(auth_iso):
-    tok = auth_iso.create_session(auth_iso.ROLE_ADMIN)
-    assert auth_iso.role_for_token(tok) == auth_iso.ROLE_ADMIN
-    auth_iso.destroy_session(tok)
-    assert auth_iso.role_for_token(tok) is None
-
-
-def test_session_expiry(auth_iso):
-    tok = auth_iso.create_session(auth_iso.ROLE_PUBLIC)
-    auth_iso._sessions[tok]["expires_at"] = time.time() - 1  # já expirou
-    assert auth_iso.role_for_token(tok) is None
-
-
-def test_change_password_revokes_sessions(auth_iso):
-    auth_iso.set_password(auth_iso.ROLE_PUBLIC, "senha-inicial-1")
-    tok = auth_iso.create_session(auth_iso.ROLE_PUBLIC)
-    assert auth_iso.role_for_token(tok) == auth_iso.ROLE_PUBLIC
-    auth_iso.set_password(auth_iso.ROLE_PUBLIC, "senha-nova-2")   # troca = revoga
-    assert auth_iso.role_for_token(tok) is None
-
-
-def test_revoke_role_keeps_other_role(auth_iso):
-    ta = auth_iso.create_session(auth_iso.ROLE_ADMIN)
-    tp = auth_iso.create_session(auth_iso.ROLE_PUBLIC)
-    n = auth_iso.destroy_sessions_for_role(auth_iso.ROLE_PUBLIC)
-    assert n == 1
-    assert auth_iso.role_for_token(tp) is None          # público caiu
-    assert auth_iso.role_for_token(ta) == auth_iso.ROLE_ADMIN  # admin fica
-
-
-def test_lockout_triggers_after_max_failures(auth_iso):
-    assert auth_iso.login_locked_for() == 0
-    for _ in range(auth_iso._FAIL_MAX):
-        auth_iso.record_login_failure()
-    assert auth_iso.login_locked_for() > 0
-
-
-def test_success_nao_zera_o_historico_de_falhas(auth_iso):
-    # Correção de auditoria: um login bem-sucedido (ex.: a senha de equipe) NÃO
-    # pode devolver fôlego de tentativas contra a senha de admin. As falhas somem
-    # só pela janela de tempo. A senha certa não é barrada pelo bloqueio (isso é
-    # tratado na rota /api/auth/login), então não há impacto de disponibilidade.
-    for _ in range(auth_iso._FAIL_MAX - 1):     # um a menos que o gatilho
-        auth_iso.record_login_failure()
-    assert auth_iso.login_locked_for() == 0
-    auth_iso.record_login_success()             # NÃO zera o histórico
-    auth_iso.record_login_failure()             # a de número _FAIL_MAX trava
-    assert auth_iso.login_locked_for() > 0
 
 
 # ════════════════════════════════════════════════════════════════════════════

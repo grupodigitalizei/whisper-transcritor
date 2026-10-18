@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 from _asgi import chamar, json_de
+from _contas import sessao
 
 _ROOT = os.path.join(os.path.dirname(__file__), "..")
 if _ROOT not in sys.path:
@@ -20,7 +21,6 @@ _spec = importlib.util.spec_from_file_location("wa_api_integr", os.path.join(_RO
 wa = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wa)
 
-import auth
 import apikeys
 import webhooks as wh
 
@@ -29,11 +29,6 @@ FORM = {"Content-Type": "application/x-www-form-urlencoded"}
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    monkeypatch.setattr(auth, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(auth, "AUTH_FILE", str(tmp_path / "auth.json"))
-    monkeypatch.setattr(auth, "SESSIONS_FILE", str(tmp_path / "sessions.json"))
-    monkeypatch.setattr(auth, "_sessions", {})
-    monkeypatch.setattr(auth, "_sessions_loaded", False)
     monkeypatch.setattr(apikeys, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(apikeys, "KEYS_FILE", str(tmp_path / "api_keys.json"))
     monkeypatch.setattr(apikeys, "_keys", {})
@@ -54,9 +49,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(wa.socket, "getaddrinfo",
                         lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 0))])
     monkeypatch.delenv("WHISPER_WEBHOOK_ALLOW_INSECURE_LOCAL", raising=False)
-    adm = auth.create_session(auth.ROLE_ADMIN)
-    pub = auth.create_session(auth.ROLE_PUBLIC)
-    return types.SimpleNamespace(adm={auth.COOKIE_NAME: adm}, pub={auth.COOKIE_NAME: pub})
+    # Cookies de sessões reais (banco de contas temporário do conftest); o _asgi copia
+    # o wt_csrf para o X-WT-CSRF nos POST, como o common.js faz no navegador.
+    return types.SimpleNamespace(adm=sessao("admin"), pub=sessao("public"))
 
 
 def adm(env, method, path, campos=None):

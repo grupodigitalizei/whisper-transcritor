@@ -9,6 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 from _asgi import chamar, json_de
+from _contas import sessao
 
 _ROOT = os.path.join(os.path.dirname(__file__), "..")
 if _ROOT not in sys.path:
@@ -18,7 +19,6 @@ _spec = importlib.util.spec_from_file_location("wa_api_auth", os.path.join(_ROOT
 wa = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wa)
 
-import auth
 import apikeys
 
 EVIL = {"Origin": "https://evil.com"}
@@ -26,11 +26,6 @@ EVIL = {"Origin": "https://evil.com"}
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    monkeypatch.setattr(auth, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(auth, "AUTH_FILE", str(tmp_path / "auth.json"))
-    monkeypatch.setattr(auth, "SESSIONS_FILE", str(tmp_path / "sessions.json"))
-    monkeypatch.setattr(auth, "_sessions", {})
-    monkeypatch.setattr(auth, "_sessions_loaded", False)
     monkeypatch.setattr(apikeys, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(apikeys, "KEYS_FILE", str(tmp_path / "api_keys.json"))
     monkeypatch.setattr(apikeys, "_keys", {})
@@ -44,17 +39,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(apikeys, "_usage", deque(maxlen=200))
     monkeypatch.setattr(wa, "HISTORY_FILE", str(tmp_path / "history.json"))
     rec, chave = apikeys.create_key("teste")
-    adm = auth.create_session(auth.ROLE_ADMIN)
-    pub = auth.create_session(auth.ROLE_PUBLIC)
-    return types.SimpleNamespace(kid=rec["id"], key=chave, adm=adm, pub=pub)
+    # Sessões reais de contas (banco temporário do conftest): adm/pub já são os cookies.
+    return types.SimpleNamespace(kid=rec["id"], key=chave, adm=sessao("admin"), pub=sessao("public"))
 
 
 def bearer(tok):
     return {"Authorization": f"Bearer {tok}"}
-
-
-def cookie(tok):
-    return {auth.COOKIE_NAME: tok}
 
 
 def test_bearer_valido_em_api_interna_e_v1(env):
@@ -93,7 +83,7 @@ def test_chave_na_query_da_400(env):
     s, _, _ = chamar(wa.app, "GET", "/api/history?token=wt_live_x", bearer(env.key))
     assert s == 400
     # query comum com esses nomes, mas sem "wt_", não é barrada pelo guard
-    s, _, _ = chamar(wa.app, "GET", "/api/history?key=outra", cookies=cookie(env.adm))
+    s, _, _ = chamar(wa.app, "GET", "/api/history?key=outra", cookies=env.adm)
     assert s == 200
 
 
@@ -103,29 +93,44 @@ def test_post_com_bearer_ignora_csrf(env):
 
 
 def test_post_com_cookie_e_origin_evil_continua_403(env):
-    s, _, b = chamar(wa.app, "POST", "/api/auth/logout", EVIL, cookies=cookie(env.adm))
+    s, _, b = chamar(wa.app, "POST", "/api/auth/logout", EVIL, cookies=env.adm)
     assert s == 403 and "CSRF" in json_de(b)["detail"]
 
 
 def test_bearer_invalido_com_cookie_valido_nao_cai_no_cookie(env):
-    s, _, _ = chamar(wa.app, "GET", "/api/history", bearer("lixo"), cookies=cookie(env.adm))
+    s, _, _ = chamar(wa.app, "GET", "/api/history", bearer("lixo"), cookies=env.adm)
     assert s == 401
 
 
 def test_bearer_em_rotas_de_sessao_da_403(env):
     s, _, _ = chamar(wa.app, "GET", "/api/integracoes/chaves", bearer(env.key))
     assert s == 403
-    s, _, _ = chamar(wa.app, "POST", "/api/auth/password", bearer(env.key))
-    assert s == 403
+    # /api/auth/password saiu com a senha compartilhada; o prefixo /api/auth/ continua
+    # fechado para chave de API, e /api/conta* (Minha conta e Admin > Usuários) também.
+    for metodo, rota in (("POST", "/api/auth/logout"), ("GET", "/api/conta"),
+                         ("POST", "/api/conta/senha"), ("GET", "/api/contas/admin/usuarios"),
+                         ("POST", "/api/contas/admin/usuarios")):
+        s, _, _ = chamar(wa.app, metodo, rota, bearer(env.key))
+        assert s == 403, rota
+
+
+def test_post_com_cookie_sem_cabecalho_csrf_da_403(env):
+    # Origin certo não basta mais: a sessão por cookie exige o X-WT-CSRF.
+    s, _, b = chamar(wa.app, "POST", "/api/auth/logout", {"Origin": "http://testserver"},
+                     cookies=env.adm, csrf=False)
+    assert s == 403 and "CSRF" in json_de(b)["detail"]
+    s, _, _ = chamar(wa.app, "POST", "/api/auth/logout", {"Origin": "http://testserver"},
+                     cookies=env.adm)
+    assert s == 200
 
 
 def test_equipe_nao_acessa_v1_nem_integracoes(env):
-    s, _, b = chamar(wa.app, "GET", "/api/v1/me", cookies=cookie(env.pub))
+    s, _, b = chamar(wa.app, "GET", "/api/v1/me", cookies=env.pub)
     assert s == 403 and json_de(b)["error"]["code"] == "forbidden"
-    s, _, _ = chamar(wa.app, "GET", "/api/integracoes/chaves", cookies=cookie(env.pub))
+    s, _, _ = chamar(wa.app, "GET", "/api/integracoes/chaves", cookies=env.pub)
     assert s == 403
     # admin por cookie entra
-    s, _, _ = chamar(wa.app, "GET", "/api/v1/me", cookies=cookie(env.adm))
+    s, _, _ = chamar(wa.app, "GET", "/api/v1/me", cookies=env.adm)
     assert s == 200
 
 
@@ -160,7 +165,7 @@ def test_uso_e_registrado_sem_segredos(env):
 
 def test_docs_e_openapi_internos_desligados(env):
     for p in ("/docs", "/redoc", "/openapi.json"):
-        s, _, _ = chamar(wa.app, "GET", p, cookies=cookie(env.adm))
+        s, _, _ = chamar(wa.app, "GET", p, cookies=env.adm)
         assert s == 404, p
 
 
@@ -170,7 +175,7 @@ def test_404_de_v1_vem_no_envelope(env):
 
 
 def test_404_interno_continua_com_detail(env):
-    s, _, b = chamar(wa.app, "GET", "/api/nao-existe", cookies=cookie(env.adm))
+    s, _, b = chamar(wa.app, "GET", "/api/nao-existe", cookies=env.adm)
     assert s == 404 and "detail" in json_de(b)
 
 

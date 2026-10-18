@@ -1,0 +1,236 @@
+{% extends "layout.html" %}
+{% block head %}
+  <link rel="stylesheet" href="{{ asset('contas/conta.css') }}" />
+{% endblock %}
+{% block content %}
+    <!-- Minha conta: perfil, senha, verificação em duas etapas e sessões.
+         Todo usuário logado chega aqui (contas.modulos.PAGINAS_SEMPRE). Os dados
+         vêm de GET /api/conta; nada sensível nasce no HTML do servidor: o segredo
+         do 2FA e os códigos de recuperação só existem na tela, na hora, e saem
+         do DOM ao fechar a etapa. -->
+    <div class="card" id="card-conta" role="region" aria-labelledby="page-title">
+      <div class="subs-body ct-body">
+
+        <div class="integ-note integ-note-warn" id="ct-faixa-2fa" role="status" hidden>
+          Como administrador, ative a verificação em duas etapas para gerenciar usuários.
+        </div>
+        <div class="pub-msg" id="ct-carga-msg" role="status" aria-live="polite"></div>
+
+        <!-- ── 1. Perfil ── -->
+        <section class="subs-panel" aria-labelledby="ct-perfil-titulo">
+          <h2 class="subs-panel-title" id="ct-perfil-titulo">Perfil</h2>
+          <p class="subs-panel-hint">É como você aparece para o administrador e no registro de atividades.</p>
+          <form class="subs-form" id="ct-form-nome" onsubmit="salvarNomeConta(event)" novalidate>
+            <div class="field">
+              <label class="field-label" for="ct-nome">Nome</label>
+              <input type="text" id="ct-nome" class="input" maxlength="120" autocomplete="name"
+                     aria-describedby="ct-nome-msg" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="ct-email">E-mail</label>
+              <input type="email" id="ct-email" class="input" readonly aria-describedby="ct-email-hint" />
+              <small class="field-hint" id="ct-email-hint">
+                O e-mail é o seu login e não muda por aqui. Para usar outro, peça ao administrador uma conta nova.
+              </small>
+            </div>
+            <div class="ct-dado">
+              <span class="field-label">Papel</span>
+              <span class="integ-pill" id="ct-papel">—</span>
+            </div>
+            <div class="pub-msg" id="ct-nome-msg" role="status" aria-live="polite"></div>
+            <button type="submit" class="btn btn-primary subs-submit" id="ct-nome-btn">Salvar nome</button>
+          </form>
+        </section>
+
+        <!-- ── 2. Senha ── -->
+        <section class="subs-panel" aria-labelledby="ct-senha-titulo">
+          <h2 class="subs-panel-title" id="ct-senha-titulo">Senha</h2>
+          <p class="subs-panel-hint">
+            Pelo menos 10 caracteres. Trocar a senha encerra as suas outras sessões; este aparelho continua conectado.
+          </p>
+          <form class="subs-form" id="ct-form-senha" onsubmit="trocarSenhaConta(event)" novalidate>
+            <!-- Para o gerenciador de senhas saber de qual conta é a senha nova. -->
+            <input type="email" class="ct-usuario-oculto" autocomplete="username" tabindex="-1" aria-hidden="true" style="display:none" />
+            <div class="field">
+              <label class="field-label" for="ct-senha-atual">Senha atual</label>
+              <div class="ct-senha-wrap">
+                <input type="password" id="ct-senha-atual" class="input ct-input-senha" autocomplete="current-password"
+                       autocapitalize="off" spellcheck="false" maxlength="256" />
+                <button type="button" class="login-eye" onclick="alternarSenhaConta(this)" aria-controls="ct-senha-atual" aria-label="Mostrar senha" title="Mostrar senha">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="field-label" for="ct-senha-nova">Senha nova</label>
+              <div class="ct-senha-wrap">
+                <input type="password" id="ct-senha-nova" class="input ct-input-senha" autocomplete="new-password"
+                       autocapitalize="off" spellcheck="false" maxlength="256" aria-describedby="ct-senha-nova-hint" />
+                <button type="button" class="login-eye" onclick="alternarSenhaConta(this)" aria-controls="ct-senha-nova" aria-label="Mostrar senha" title="Mostrar senha">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
+              </div>
+              <small class="field-hint" id="ct-senha-nova-hint">Uma frase longa é mais fácil de lembrar e mais difícil de adivinhar.</small>
+            </div>
+            <div class="field">
+              <label class="field-label" for="ct-senha-repetir">Repita a senha nova</label>
+              <div class="ct-senha-wrap">
+                <input type="password" id="ct-senha-repetir" class="input ct-input-senha" autocomplete="new-password"
+                       autocapitalize="off" spellcheck="false" maxlength="256" />
+                <button type="button" class="login-eye" onclick="alternarSenhaConta(this)" aria-controls="ct-senha-repetir" aria-label="Mostrar senha" title="Mostrar senha">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="pub-msg" id="ct-senha-msg" role="status" aria-live="polite"></div>
+            <button type="submit" class="btn btn-primary subs-submit" id="ct-senha-btn">Trocar senha</button>
+          </form>
+        </section>
+
+        <!-- ── 3. Verificação em duas etapas ── -->
+        <section class="subs-panel" id="ct-2fa" aria-labelledby="ct-2fa-titulo">
+          <h2 class="subs-panel-title" id="ct-2fa-titulo">
+            Verificação em duas etapas <span class="integ-pill" id="ct-2fa-selo">…</span>
+          </h2>
+          <p class="subs-panel-hint">
+            Além da senha, entrar passa a pedir um código de seis dígitos gerado no seu telefone.
+            Uma senha vazada, sozinha, deixa de abrir a sua conta.
+          </p>
+          <p class="ct-texto" id="ct-2fa-estado"></p>
+          <div class="integ-note integ-note-warn" id="ct-2fa-pendente" hidden></div>
+          <p class="ct-texto" id="ct-2fa-restantes" hidden></p>
+
+          <div class="ct-acoes" id="ct-2fa-botoes" hidden>
+            <button type="button" class="btn btn-primary" id="ct-2fa-ativar" onclick="pedirSenha2faConta('ativar')">Ativar verificação em duas etapas</button>
+            <button type="button" class="btn btn-ghost" id="ct-2fa-trocar" onclick="pedirSenha2faConta('recadastrar')">Trocar de aparelho</button>
+            <button type="button" class="btn btn-ghost" id="ct-2fa-novos" onclick="pedirSenha2faConta('novos')">Gerar novos códigos de recuperação</button>
+            <button type="button" class="btn ct-btn-perigo" id="ct-2fa-desligar" onclick="pedirSenha2faConta('desligar')">Desativar</button>
+          </div>
+          <div class="pub-msg ct-msg" id="ct-2fa-msg" role="status" aria-live="polite"></div>
+
+          <!-- Etapa: confirmar com a senha (ativar, trocar de aparelho, códigos novos, desativar) -->
+          <form class="ct-etapa" id="ct-2fa-senha" hidden tabindex="-1" onsubmit="confirmarSenha2faConta(event)" novalidate
+                aria-labelledby="ct-2fa-senha-titulo" aria-describedby="ct-2fa-senha-desc">
+            <h3 class="ct-etapa-titulo" id="ct-2fa-senha-titulo"></h3>
+            <p class="ct-etapa-desc" id="ct-2fa-senha-desc"></p>
+            <input type="email" class="ct-usuario-oculto" autocomplete="username" tabindex="-1" aria-hidden="true" style="display:none" />
+            <div class="subs-form">
+              <div class="field">
+                <label class="field-label" for="ct-2fa-senha-campo">Sua senha</label>
+                <div class="ct-senha-wrap">
+                  <input type="password" id="ct-2fa-senha-campo" class="input ct-input-senha" autocomplete="current-password"
+                         autocapitalize="off" spellcheck="false" maxlength="256" aria-describedby="ct-2fa-senha-msg" />
+                  <button type="button" class="login-eye" onclick="alternarSenhaConta(this)" aria-controls="ct-2fa-senha-campo" aria-label="Mostrar senha" title="Mostrar senha">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="pub-msg" id="ct-2fa-senha-msg" role="status" aria-live="polite"></div>
+              <div class="ct-acoes" style="margin-top:0">
+                <button type="submit" class="btn btn-primary" id="ct-2fa-senha-btn">Continuar</button>
+                <button type="button" class="btn btn-ghost" onclick="fecharSenha2faConta()">Cancelar</button>
+              </div>
+            </div>
+          </form>
+
+          <!-- Etapa: cadastro no aplicativo (QR ou segredo + primeiro código) -->
+          <div class="ct-etapa" id="ct-2fa-cadastro" hidden tabindex="-1" role="group" aria-labelledby="ct-2fa-cad-titulo">
+            <h3 class="ct-etapa-titulo" id="ct-2fa-cad-titulo">Ligue o aplicativo autenticador</h3>
+            <p class="ct-etapa-desc">
+              Google Authenticator, Microsoft Authenticator, Authy, 1Password, Senhas do iPhone —
+              qualquer um que gere códigos de seis dígitos serve.
+            </p>
+            <div class="ct-qr-linha">
+              <div class="ct-qr" id="ct-2fa-qr-box" hidden>
+                <img id="ct-2fa-qr" width="166" height="166"
+                     alt="QR Code desta conta para ler no aplicativo autenticador. O mesmo segredo está escrito em texto ao lado." />
+              </div>
+              <div class="ct-segredo-box">
+                <div class="field-label" id="ct-2fa-segredo-rotulo">Não consegue escanear? Digite este segredo</div>
+                <code class="integ-secret-value ct-segredo" id="ct-2fa-segredo" tabindex="0"
+                      aria-labelledby="ct-2fa-segredo-rotulo"></code>
+                <div class="integ-actions">
+                  <button type="button" class="btn btn-ghost" onclick="copiarSegredoConta()" aria-label="Copiar o segredo para a área de transferência">Copiar segredo</button>
+                  <a class="btn btn-ghost" id="ct-2fa-uri" href="#" hidden>Abrir no aplicativo deste aparelho</a>
+                </div>
+                <p class="field-hint" style="margin-top:8px">
+                  Os espaços são só para leitura — o aplicativo aceita com ou sem eles.
+                  Tipo baseado em tempo (TOTP), 6 dígitos, 30 segundos.
+                </p>
+              </div>
+            </div>
+            <form class="subs-form" id="ct-2fa-codigo-form" onsubmit="confirmar2faConta(event)" novalidate>
+              <div class="field">
+                <label class="field-label" for="ct-2fa-codigo">Código que o aplicativo mostra agora</label>
+                <input type="text" id="ct-2fa-codigo" class="input ct-input-codigo" inputmode="numeric"
+                       autocomplete="one-time-code" maxlength="7" placeholder="000000" spellcheck="false"
+                       aria-describedby="ct-2fa-codigo-msg ct-2fa-codigo-hint" />
+              </div>
+              <div class="pub-msg" id="ct-2fa-codigo-msg" role="status" aria-live="polite"></div>
+              <small class="field-hint" id="ct-2fa-codigo-hint">
+                A verificação só passa a ser exigida depois que este código for aceito. Se você fechar agora,
+                continua entrando como antes. Ao confirmar, as outras sessões desta conta são encerradas;
+                esta continua aberta.
+              </small>
+              <div class="ct-acoes" style="margin-top:0">
+                <button type="submit" class="btn btn-primary" id="ct-2fa-codigo-btn">Confirmar e ativar</button>
+                <button type="button" class="btn btn-ghost" onclick="cancelar2faConta()">Cancelar cadastro</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Etapa: códigos de recuperação (mostrados UMA vez) -->
+          <div class="ct-etapa ct-etapa-codigos" id="ct-2fa-codigos" hidden tabindex="-1" role="group" aria-labelledby="ct-2fa-codigos-titulo">
+            <h3 class="ct-etapa-titulo" id="ct-2fa-codigos-titulo"></h3>
+            <p class="ct-etapa-desc" id="ct-2fa-codigos-desc"></p>
+            <div class="integ-note integ-note-warn">
+              <strong>Esta é a única vez que eles aparecem.</strong> O sistema guarda só um resumo —
+              nem o administrador consegue mostrá-los de novo. Cada código entra no lugar do aplicativo,
+              uma única vez. Guarde fora do telefone que gera os códigos.
+            </div>
+            <ul class="ct-lista-codigos" id="ct-2fa-lista" aria-label="Códigos de recuperação"></ul>
+            <div class="ct-acoes">
+              <button type="button" class="btn btn-ghost" onclick="copiarCodigosConta()" aria-label="Copiar todos os códigos de recuperação">Copiar todos</button>
+              <button type="button" class="btn btn-ghost" onclick="baixarCodigosConta()" aria-label="Baixar os códigos de recuperação em arquivo de texto">Baixar .txt</button>
+              <button type="button" class="btn btn-primary" onclick="fecharCodigosConta()">Já guardei</button>
+            </div>
+            <div class="pub-msg ct-msg" id="ct-2fa-codigos-msg" role="status" aria-live="polite"></div>
+          </div>
+
+          <details class="subs-more ct-ajuda">
+            <summary>Se você trocar ou perder o telefone</summary>
+            <div class="subs-more-body">
+              <ul>
+                <li>Trocou de telefone e ainda tem o antigo: use <strong>Trocar de aparelho</strong>. O código do aparelho antigo continua valendo até o novo ser confirmado.</li>
+                <li>Perdeu o telefone: entre com um código de recuperação e refaça o cadastro nesta tela.</li>
+                <li>Perdeu o telefone e os códigos: fale com o administrador. Não há como recuperar sozinho — é o que impede que um pedido por e-mail derrube a sua verificação.</li>
+              </ul>
+            </div>
+          </details>
+        </section>
+
+        <!-- ── 4. Sessões ativas ── -->
+        <section class="subs-panel" aria-labelledby="ct-sessoes-titulo">
+          <h2 class="subs-panel-title" id="ct-sessoes-titulo">
+            Sessões ativas <span class="subs-count" id="ct-sessoes-n"></span>
+          </h2>
+          <p class="subs-panel-hint">
+            Cada navegador ou aparelho em que você entrou. Encerrar uma sessão obriga a entrar de novo naquele aparelho.
+            Não reconhece alguma? Encerre e troque a senha.
+          </p>
+          <div class="pub-msg ct-msg" id="ct-sessoes-msg" role="status" aria-live="polite"></div>
+          <div class="integ-list" id="ct-sessoes-lista" aria-live="polite">
+            <div class="ct-carregando">Carregando…</div>
+          </div>
+          <div class="ct-acoes">
+            <button type="button" class="btn btn-ghost ct-btn-perigo" id="ct-sessoes-todas" onclick="encerrarOutrasSessoesConta()" hidden>Encerrar todas as outras</button>
+          </div>
+        </section>
+
+      </div>
+    </div><!-- /#card-conta -->
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('js/pages/conta.js') }}" defer></script>
+{% endblock %}

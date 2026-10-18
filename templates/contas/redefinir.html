@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <!-- O endereço desta página carrega um passe para a conta (?token=).
+       no-referrer impede que ele vaze para qualquer recurso que a página
+       peça; o servidor também manda o cabeçalho Referrer-Policy. -->
+  <meta name="referrer" content="no-referrer" />
+  <title>Criar senha — Transcritor</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <!-- Tema claro por padrão; respeita a escolha salva (mesma da tela principal). -->
+  <script>
+    (function () {
+      try {
+        if (localStorage.getItem('whisper-theme') === 'dark')
+          document.documentElement.setAttribute('data-theme', 'dark');
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/contas/auth.css" />
+  <script src="/static/contas/auth.js" defer></script>
+</head>
+<body class="login-body" data-tela="redefinir">
+
+  <main class="login-shell">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="login-brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="6" x2="16" y2="18"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+        </div>
+        <span class="login-brand-name">Transcritor</span>
+      </div>
+
+      <!-- ═══ Senha nova ═══
+           Começa escondido: só aparece depois que o JS achou o token. Sem JS
+           (ou sem token) o que se vê é o aviso de link incompleto. -->
+      <section id="etapa-senha-nova" aria-labelledby="titulo-senha-nova" hidden>
+        <h1 class="login-title" id="titulo-senha-nova" tabindex="-1">Crie uma nova senha</h1>
+        <p class="login-sub" id="sub-senha-nova">Escolha uma senha nova para a sua conta.</p>
+
+        <form class="login-form" id="form-redefinir" autocomplete="on" novalidate>
+          <!-- Usuário escondido (vazio: a página não sabe o e-mail, e não deve
+               saber — o token é o único dado que ela recebe). O navegador e o
+               gerenciador de senha esperam um campo de usuário no formulário de
+               senha nova para salvar a credencial; sem ele o Chrome reclama. -->
+          <input type="text" name="username" autocomplete="username" readonly hidden tabindex="-1" />
+          <div class="auth-campo">
+            <label class="login-label" for="senha-nova">Nova senha</label>
+            <div class="login-input-wrap">
+              <input type="password" id="senha-nova" name="new-password" class="login-input"
+                     autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false"
+                     minlength="10" maxlength="256" required
+                     aria-describedby="senha-ajuda msg-redefinir" />
+              <button type="button" class="login-eye" data-mostrar="senha-nova"
+                      aria-label="Mostrar senha" title="Mostrar senha" aria-pressed="false">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+            <p class="auth-ajuda" id="senha-ajuda">Pelo menos 10 caracteres. Uma frase que só você conhece funciona bem.</p>
+          </div>
+
+          <div class="auth-campo">
+            <label class="login-label" for="senha-repetir">Repita a nova senha</label>
+            <div class="login-input-wrap">
+              <input type="password" id="senha-repetir" name="new-password-repeat" class="login-input"
+                     autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false"
+                     minlength="10" maxlength="256" required
+                     aria-describedby="msg-redefinir" />
+              <button type="button" class="login-eye" data-mostrar="senha-repetir"
+                      aria-label="Mostrar senha" title="Mostrar senha" aria-pressed="false">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="login-msg" id="msg-redefinir" role="status" aria-live="polite"></div>
+
+          <button type="submit" class="login-submit" id="enviar-redefinir">Salvar senha</button>
+        </form>
+      </section>
+
+      <!-- ═══ Senha criada ═══ -->
+      <section id="etapa-pronto" aria-labelledby="titulo-pronto" hidden>
+        <h1 class="login-title" id="titulo-pronto" tabindex="-1">Senha criada</h1>
+        <div class="auth-painel is-ok" role="status" aria-live="polite">
+          <p>Senha criada. Entre com seu e-mail e a senha nova.</p>
+        </div>
+        <a class="login-submit auth-botao-link" href="/login">Ir para o login</a>
+      </section>
+
+      <!-- ═══ Link incompleto, inválido ou expirado ═══
+           Visível por padrão: é o que sobra quando não há token para usar. -->
+      <section id="etapa-link-ruim" aria-labelledby="titulo-link-ruim">
+        <h1 class="login-title" id="titulo-link-ruim" tabindex="-1">Link incompleto</h1>
+        <div class="auth-painel is-aviso" role="status" aria-live="polite">
+          <p id="texto-link-ruim">Link incompleto. Peça um novo.</p>
+        </div>
+        <a class="login-submit auth-botao-link" href="/recuperar-senha">Pedir um novo link</a>
+      </section>
+
+      <p class="login-foot" id="rodape-voltar"><a class="auth-link" href="/login">← Voltar para o login</a></p>
+    </div>
+  </main>
+
+</body>
+</html>

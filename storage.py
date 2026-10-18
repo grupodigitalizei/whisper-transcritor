@@ -415,11 +415,17 @@ def sobras() -> list:
     # videos/ (banco e mídia), webhooks.json e api_keys.json acabaram oferecidos
     # para exclusão (inclusive a uma chave de API, que é barrada em /api/videos-
     # salvos e /api/integracoes). Ao adicionar um módulo novo, inclua o nome aqui.
+    # auth.json e sessions.json são do login antigo (senha compartilhada): o app
+    # não lê mais, mas ficam como "esperados" para não serem oferecidos para
+    # exclusão por aqui — quem decide apagar é o dono, à mão.
     esperados = {"history.json", "media.json", "folders.json", "settings.json",
                  "auth.json", "sessions.json", "subscriptions.json",
                  "public_folders.json", "uploads", "results", "social", "carousels",
                  "videos", "api_keys.json", "api_jobs.json", "webhooks.json",
-                 "webhook_deliveries.json", "app.log", "server.out", "kb_folders.json"}
+                 "webhook_deliveries.json", "app.log", "server.out", "kb_folders.json",
+                 # contas/: banco das contas de login (usuários, sessões, 2FA,
+                 # auditoria). Apagar isso tranca todo mundo para fora do app.
+                 "contas"}
     out = []
     for nome in _listar(DATA_DIR):
         if nome in esperados or nome.startswith("."):

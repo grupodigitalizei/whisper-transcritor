@@ -5,6 +5,123 @@
 //  Não declare aqui um nome que também exista em static/js/pages/*.js: duas declarações de topo com o mesmo nome derrubam a
 //  página inteira (tests/test_paginas.py confere).
 // ═══════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════
+//  CSRF — embrulho de window.fetch (contrato: docs/PLANO-login-contas.md §8)
+// ═══════════════════════════════════════════════════════════════
+// O servidor exige o cabeçalho X-WT-CSRF em todo POST/PUT/PATCH/DELETE feito
+// com o cookie de sessão. Em vez de lembrar disso em cada um dos ~150 fetch do
+// app (carrosséis, vídeos salvos, telas antigas), o embrulho fica AQUI, no topo
+// do primeiro script de toda página logada: como os scripts têm `defer`, ele já
+// está instalado quando qualquer outro arquivo roda.
+//
+// O token vem do cookie wt_csrf (legível pelo JS de propósito; o banco guarda
+// só o hash). Só vai para a MESMA origem — mandar o token para outro host seria
+// entregar de graça o que ele protege.
+//
+// Se a resposta for 403 de CSRF (token velho: outra aba renovou, ou a sessão
+// foi reaberta), pede um token novo em /api/auth/csrf e repete UMA vez — e só
+// quando o corpo pode ser reenviado (um stream já foi consumido na primeira ida).
+// Tudo dentro de uma IIFE: nenhum nome de topo novo (tests/test_paginas.py
+// barra nome repetido entre common.js e pages/*.js).
+(function () {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+  if (window.fetch.__wtCsrf) return;            // já instalado (script carregado duas vezes)
+  const fetchOriginal = window.fetch.bind(window);
+  const SEGUROS = new Set(['GET', 'HEAD', 'OPTIONS']);
+  const COOKIE = 'wt_csrf';
+  const CABECALHO = 'X-WT-CSRF';
+
+  function lerCookie() {
+    const partes = (document.cookie || '').split(';');
+    for (const p of partes) {
+      const i = p.indexOf('=');
+      if (i < 0) continue;
+      if (p.slice(0, i).trim() === COOKIE) {
+        try { return decodeURIComponent(p.slice(i + 1).trim()); } catch { return p.slice(i + 1).trim(); }
+      }
+    }
+    return '';
+  }
+
+  function mesmaOrigem(url) {
+    try { return new URL(url, window.location.href).origin === window.location.origin; }
+    catch { return false; }
+  }
+
+  // Corpos que dá para mandar de novo sem ter guardado nada: o navegador
+  // serializa outra vez a partir do mesmo objeto. ReadableStream não entra.
+  function reenviavel(corpo) {
+    return corpo === undefined || corpo === null || typeof corpo === 'string'
+      || (typeof FormData !== 'undefined' && corpo instanceof FormData)
+      || (typeof URLSearchParams !== 'undefined' && corpo instanceof URLSearchParams)
+      || (typeof Blob !== 'undefined' && corpo instanceof Blob);
+  }
+
+  // Monta (input, init) com o cabeçalho. Para Request, o cabeçalho entra via
+  // init (o Request original é imutável).
+  function comToken(input, init) {
+    const token = lerCookie();
+    if (!token) return [input, init];
+    const ehRequest = typeof Request !== 'undefined' && input instanceof Request;
+    const base = (init && init.headers) || (ehRequest ? input.headers : undefined);
+    const headers = new Headers(base || {});
+    // O cookie é a fonte da verdade: um cabeçalho antigo que o chamador tenha
+    // guardado perderia para a renovação.
+    headers.set(CABECALHO, token);
+    return [input, Object.assign({}, init || {}, { headers })];
+  }
+
+  // Um pedido de renovação por vez: várias requisições recusadas juntas
+  // (ex.: lote de uploads) esperam a mesma renovação em vez de disparar N.
+  let renovando = null;
+  function renovar() {
+    if (!renovando) {
+      renovando = fetchOriginal('/api/auth/csrf', { credentials: 'same-origin', cache: 'no-store' })
+        .then(r => r.ok)
+        .catch(() => false)
+        .finally(() => { setTimeout(() => { renovando = null; }, 0); });
+    }
+    return renovando;
+  }
+
+  async function ehRecusaCsrf(resp) {
+    if (!resp || resp.status !== 403) return false;
+    try {
+      const d = await resp.clone().json();
+      return String((d && d.detail) || '').includes('CSRF');
+    } catch { return false; }
+  }
+
+  const embrulho = async function (input, init) {
+    const ehRequest = typeof Request !== 'undefined' && input instanceof Request;
+    const metodo = String((init && init.method) || (ehRequest ? input.method : 'GET')).toUpperCase();
+    const url = ehRequest ? input.url : (input instanceof URL ? input.href : String(input));
+    if (SEGUROS.has(metodo) || !mesmaOrigem(url)) return fetchOriginal(input, init);
+
+    // Request com corpo: guarda uma cópia ANTES de mandar, senão a repetição
+    // encontraria o corpo já consumido.
+    const corpoInit = init && 'body' in init ? init.body : undefined;
+    const podeRepetir = ehRequest ? !input.bodyUsed : reenviavel(corpoInit);
+    const reserva = ehRequest && podeRepetir ? input.clone() : null;
+
+    const enviado = lerCookie();
+    const [i1, o1] = comToken(input, init);
+    const resp = await fetchOriginal(i1, o1);
+    if (!podeRepetir || !(await ehRecusaCsrf(resp))) return resp;
+    // Outra requisição já renovou enquanto esta estava no ar: o cookie mudou e
+    // basta repetir. Renovar de novo trocaria o token que ELA acabou de usar.
+    const atual = lerCookie();
+    if (!atual || atual === enviado) {
+      if (!(await renovar())) return resp;        // sem sessão: devolve o 403 original
+    }
+    const [i2, o2] = comToken(reserva || input, init);
+    return fetchOriginal(i2, o2);
+  };
+  embrulho.__wtCsrf = true;
+  window.fetch = embrulho;
+})();
+
 let files    = [];     // [{id, file, name, date, dur, status, mode}]
 
 let pendingFiles = []; // File objects queued from input
@@ -15,30 +132,38 @@ let _syncFingerprint  = '';
 
 // Quem está logado. Preenchido por loadSession() antes de qualquer render, para
 // a tela nunca piscar controles de admin para um funcionário.
-let _me = { role: null, is_admin: false };
+// Formato de /api/me: {role, is_admin, usuario: {id, email, nome, iniciais, …} | null,
+// modulos, pagina_inicial, precisa_2fa, email_configurado}. `usuario` é null
+// só para chave de API (Bearer), que não abre esta tela no navegador.
+let _me = { role: null, is_admin: false, usuario: null };
 
 // ═══════════════════════════════════════════════════════════════
-//  SESSÃO (admin x funcionário)
+//  SESSÃO (conta de administrador x conta da equipe)
 // ═══════════════════════════════════════════════════════════════
-// O backend já filtra tudo por papel — isto aqui só ajusta a interface. Uma
-// falha aqui nunca expõe dado privado, no máximo esconde botões.
+// O backend já filtra tudo por papel e por módulo — isto aqui só ajusta a
+// interface. Uma falha aqui nunca expõe dado privado, no máximo esconde botões.
 async function loadSession() {
   try {
     const r = await fetch('/api/me');
     if (r.status === 401) { window.location.replace('/login'); return; }
     _me = await r.json();
   } catch {
-    _me = { role: 'public', is_admin: false };  // fail-closed na UI
+    _me = { role: 'public', is_admin: false, usuario: null };  // fail-closed na UI
   }
   // O CSS usa este atributo para esconder tudo que é .admin-only.
   document.body.dataset.role = _me.is_admin ? 'admin' : 'public';
 
+  const u      = _me.usuario || null;
   const avatar = document.getElementById('session-avatar');
   const role   = document.getElementById('session-role');
   const hint   = document.getElementById('session-hint');
-  if (avatar) avatar.textContent = _me.is_admin ? 'AD' : 'EQ';
-  if (role)   role.textContent   = _me.is_admin ? 'Administrador' : 'Acesso da equipe';
-  if (hint)   hint.textContent   = _me.is_admin ? 'vê tudo' : 'área pública';
+  // textContent (nunca innerHTML): o nome é digitado pela própria pessoa.
+  if (avatar) avatar.textContent = (u && u.iniciais) || (_me.is_admin ? 'AD' : 'EQ');
+  if (role) {
+    role.textContent = u ? (u.nome || u.email) : (_me.is_admin ? 'Administrador' : 'Equipe');
+    if (u && u.email) role.title = u.email;
+  }
+  if (hint) hint.textContent = _me.is_admin ? 'Administrador' : 'Equipe';
 
   // Funcionário: a tela dele JÁ é a área pública, então a faixa de contexto
   // fica fixa no topo e a aba "Públicas" não existe.
@@ -51,7 +176,7 @@ async function loadSession() {
 async function doLogout() {
   const ok = await showConfirm({
     title: 'Sair da conta',
-    message: 'Você vai precisar digitar a senha de novo para voltar.',
+    message: 'Você vai precisar entrar com e-mail e senha de novo.',
     confirmText: 'Sair',
   });
   if (!ok) return;
@@ -78,6 +203,8 @@ const PAGE_URLS = {
   'integracoes':   '/integracoes',
   'carrosseis':    '/carrosseis',
   'videos-salvos': '/videos-salvos',
+  'conta':         '/conta',
+  'usuarios':      '/admin/usuarios',
 };
 // Cada página define window.PAGE_INIT = async () => {...} no seu próprio .js;
 // o bootCommon chama depois de sessão, histórico, pastas e polls.
@@ -1247,13 +1374,14 @@ function _pubMsg(text, kind) {
 }
 
 function _refreshPublicPanel() {
+  // Antes mostrava também "N funcionários conectados" (sessões da senha
+  // compartilhada). Com contas individuais, quem está conectado é assunto da
+  // tela Admin > Usuários — aqui fica só o que foi publicado.
   const publicCount = files.filter(f => f.visibility === 'public').length;
-  const sessions    = _me.sessions?.public ?? 0;
   const txt = document.getElementById('pub-stat-text');
   if (txt) {
     txt.textContent =
-      `${publicCount} ${publicCount === 1 ? 'transcrição publicada' : 'transcrições publicadas'} · `
-      + `${sessions} ${sessions === 1 ? 'funcionário conectado' : 'funcionários conectados'}`;
+      `${publicCount} ${publicCount === 1 ? 'transcrição publicada' : 'transcrições publicadas'}`;
   }
   const link = document.getElementById('pub-link');
   if (link) link.value = window.location.origin;
@@ -1272,72 +1400,9 @@ async function copyPublicLink() {
   }
 }
 
-async function changePassword(target) {
-  const input   = document.getElementById(target === 'admin' ? 'pub-pw-admin' : 'pub-pw-public');
-  const confirm = document.getElementById(target === 'admin' ? 'pub-pw-admin-confirm' : 'pub-pw-public-confirm');
-  const pw   = (input?.value || '').trim();
-  const pw2  = (confirm?.value || '').trim();
-  if (pw.length < 8) {
-    _pubMsg('A senha precisa ter pelo menos 8 caracteres.', 'error');
-    input?.focus();
-    return;
-  }
-  // Confirmação evita que um typo tranque a equipe fora (o admin reemite a
-  // própria sessão, mas os funcionários ficariam com a senha errada).
-  if (pw !== pw2) {
-    _pubMsg('As duas senhas não são iguais. Repita a mesma senha nos dois campos.', 'error');
-    confirm?.focus();
-    return;
-  }
-  const label = target === 'admin' ? 'sua senha de admin' : 'a senha dos funcionários';
-  const ok = await showConfirm({
-    title: 'Trocar senha',
-    message: `Isso muda ${label} e desconecta quem estiver usando esse acesso agora. `
-           + 'Guarde a senha nova antes de confirmar — ela não pode ser recuperada depois.',
-    confirmText: 'Trocar senha',
-    danger: true,
-  });
-  if (!ok) return;
-  try {
-    const fd = new FormData();
-    fd.append('target', target);
-    fd.append('password', pw);
-    const r = await fetch('/api/auth/password', { method: 'POST', body: fd });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) { _pubMsg(d.detail || 'Não foi possível trocar a senha.', 'error'); return; }
-    if (input)   input.value   = '';
-    if (confirm) confirm.value = '';
-    _pubMsg(target === 'admin'
-      ? 'Senha de admin trocada. Você continua logado neste navegador.'
-      : 'Senha dos funcionários trocada. Envie a nova para a equipe — as sessões antigas caíram.', 'ok');
-    // A contagem de sessões mudou.
-    try { _me = await (await fetch('/api/me')).json(); } catch { /* mantém o valor anterior */ }
-    _refreshPublicPanel();
-  } catch {
-    _pubMsg('Erro de rede ao trocar a senha.', 'error');
-  }
-}
-
-async function revokePublicSessions() {
-  const ok = await showConfirm({
-    title: 'Desconectar funcionários',
-    message: 'Todos os funcionários conectados vão precisar digitar a senha de novo. '
-           + 'A senha continua a mesma.',
-    confirmText: 'Desconectar todos',
-    danger: true,
-  });
-  if (!ok) return;
-  try {
-    const r = await fetch('/api/auth/revoke-public', { method: 'POST' });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) { _pubMsg(d.detail || 'Não foi possível desconectar.', 'error'); return; }
-    _pubMsg(`${d.revoked} ${d.revoked === 1 ? 'sessão encerrada' : 'sessões encerradas'}.`, 'ok');
-    try { _me = await (await fetch('/api/me')).json(); } catch { /* mantém o valor anterior */ }
-    _refreshPublicPanel();
-  } catch {
-    _pubMsg('Erro de rede.', 'error');
-  }
-}
+// A troca das senhas compartilhadas e o "Desconectar todos os funcionários"
+// saíram com o login por conta: cada pessoa troca a própria senha em Minha
+// conta, e o admin derruba as sessões de alguém em Admin > Usuários.
 
 function _renderFolderPickerList() {
   const list = document.getElementById('folder-picker-list');

@@ -5,7 +5,7 @@
 # O app continua rodando 100% neste Mac (o Whisper precisa da CPU/GPU daqui).
 # O que este script faz é abrir um túnel HTTPS do Tailscale apontando para o
 # servidor local, gerando um endereço público que os funcionários acessam com a
-# senha da área pública.
+# própria conta (e-mail e senha criados pelo administrador).
 #
 # Usa o Tailscale em modo "userspace-networking": o daemon roda como o seu
 # usuário, sem precisar de senha de administrador do Mac e sem instalar extensão
@@ -121,8 +121,8 @@ URL="$(ts funnel status 2>/dev/null | grep -oE 'https://[a-zA-Z0-9._-]+' | head 
 printf '\n'
 if [ -n "$URL" ]; then
   ok "No ar: $URL"
-  printf '\n  Mande este link para os funcionários junto com a senha da área pública.\n'
-  printf '  A senha você troca em Configurações → Área Pública.\n\n'
+  printf '\n  Mande este link para os funcionários. Cada um entra com a própria conta:\n'
+  printf '  crie ou convide em Configurações → Gerenciar usuários e acessos.\n\n'
   printf '  Enquanto este Mac estiver ligado e o app rodando, o link funciona.\n'
   printf '  Para derrubar:  ./publicar.sh parar\n\n'
 else

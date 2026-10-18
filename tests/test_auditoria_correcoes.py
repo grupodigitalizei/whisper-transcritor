@@ -1,4 +1,4 @@
-"""Regressões das correções da auditoria de segurança (2026-10): lockout de login,
+"""Regressões das correções da auditoria de segurança (2026-10): trava de login,
 XSS na prévia de /api/storage, bloqueio de chave de API em /api/storage, poluição de
 protótipo por pasta, demuxer do ffmpeg (compressão e transcrição), SSRF por
 redirecionamento, caminho de exportação do Excel, coleções de vídeos por dono,
@@ -15,7 +15,8 @@ import types
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
-from _asgi import chamar, json_de, multipart  # noqa: E402
+from _asgi import chamar, json_de, json_corpo, multipart  # noqa: E402
+from _contas import criar_usuario, sessao  # noqa: E402
 
 _ROOT = os.path.join(os.path.dirname(__file__), "..")
 if _ROOT not in sys.path:
@@ -24,8 +25,6 @@ sys.modules.setdefault("whisper", types.ModuleType("whisper"))
 _spec = importlib.util.spec_from_file_location("wa_audit_fix", os.path.join(_ROOT, "whisper-app.py"))
 wa = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wa)
-
-import auth  # noqa: E402
 
 _FFMPEG = shutil.which("ffmpeg") or os.path.expanduser("~/.local/bin/ffmpeg")
 _TEM_FFMPEG = os.path.isfile(_FFMPEG) and bool(shutil.which("ffprobe") or
@@ -37,15 +36,6 @@ def env(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("rede em teste")
     # não bloqueia getaddrinfo (o teste de SSRF usa loopback), só conexões externas
-    monkeypatch.setattr(auth, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(auth, "AUTH_FILE", str(tmp_path / "auth.json"))
-    monkeypatch.setattr(auth, "SESSIONS_FILE", str(tmp_path / "sessions.json"))
-    monkeypatch.setattr(auth, "_sessions", {})
-    monkeypatch.setattr(auth, "_sessions_loaded", False)
-    monkeypatch.setattr(auth, "_failures", [])
-    monkeypatch.setattr(auth, "_locked_until", 0.0)
-    auth.set_password(auth.ROLE_ADMIN, "senha-admin-correta")
-    auth.set_password(auth.ROLE_PUBLIC, "senha-equipe-correta")
     monkeypatch.setattr(wa, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(wa, "UPLOAD_DIR", str(tmp_path / "uploads"))
     os.makedirs(tmp_path / "uploads", exist_ok=True)
@@ -57,7 +47,7 @@ def env(tmp_path, monkeypatch):
 
 
 def cookie(role):
-    return {auth.COOKIE_NAME: auth.create_session(role)}
+    return sessao(role)
 
 
 def post_form(path, campos, role=None, headers=None):
@@ -69,28 +59,81 @@ def post_form(path, campos, role=None, headers=None):
     return st, corpo
 
 
-# ── login: bloqueio global não nega a senha certa; sucesso não zera o freio ──
-def test_senha_certa_entra_mesmo_apos_muitas_erradas():
-    for _ in range(12):
-        auth.record_login_failure()
-    assert auth.login_locked_for() > 0                         # travado
-    st, h, _ = chamar(wa.app, "POST", "/api/auth/login",
-                      headers={"origin": "http://testserver",
-                               "content-type": "application/x-www-form-urlencoded"},
-                      body=b"password=senha-admin-correta")
-    assert st == 200                                           # a senha certa passa
-    st2, _h, _c = chamar(wa.app, "POST", "/api/auth/login",
-                         headers={"origin": "http://testserver",
-                                  "content-type": "application/x-www-form-urlencoded"},
-                         body=b"password=errada")
-    assert st2 == 429                                          # a errada ainda é freada
+# ── login: trava por e-mail (modelo do GC) ──────────────────────────────────
+# A senha compartilhada saiu (plano de contas, seção 2). O que estes testes provavam
+# continua valendo, ajustado ao modelo novo:
+#   • antes: trava GLOBAL que não negava a senha certa (senão um anônimo trancava todos);
+#     agora: a trava é POR E-MAIL — chutar contra uma conta não tranca as outras. Mudança
+#     de propósito: durante a trava, a senha certa DAQUELA conta também recebe 429.
+#   • sucesso não zera o histórico de falhas (as falhas só saem pela janela de tempo);
+#   • a tentativa barrada não empurra a soltura (lição do GC);
+#   • a senha não é aparada (o strip existia por causa da senha por variável de ambiente).
+_ORIGEM = {"origin": "http://testserver"}
+_SENHA = "senha-admin-correta"
+
+
+def _login(email, senha):
+    corpo, h = json_corpo({"email": email, "senha": senha})
+    st, hd, c = chamar(wa.app, "POST", "/api/auth/login", headers={**h, **_ORIGEM}, body=corpo)
+    return st, hd, (json_de(c) if c else {})
+
+
+def _relogio(monkeypatch):
+    """Troca contas.db.agora por um relógio que o teste adianta (o ponto único do plano)."""
+    from contas import db
+    t = {"agora": db.agora()}
+    monkeypatch.setattr(db, "agora", lambda: t["agora"])
+    return t
+
+
+def test_trava_e_por_email_e_nao_tranca_as_outras_contas():
+    from contas import config, tentativas
+    alvo = criar_usuario("admin", email="alvo@teste.local", senha=_SENHA)
+    outra = criar_usuario("public", email="outra@teste.local", senha="senha-equipe-correta")
+    for _ in range(config().login_max_tentativas):
+        tentativas.registrar_falha(alvo.email)
+    assert tentativas.travado(alvo.email)
+    st, hd, j = _login(alvo.email, _SENHA)
+    assert st == 429 and int(hd["retry-after"]) >= 1           # trancada inclusive a certa
+    assert "Aguarde" in j["detail"]
+    st, _hd, j = _login(outra.email, "senha-equipe-correta")
+    assert st == 200 and j["ok"] is True                       # a trava não é global
+    # E-mail em maiúsculas é o mesmo e-mail: a trava não se contorna pela caixa.
+    st, _hd, _j = _login(alvo.email.upper(), _SENHA)
+    assert st == 429
 
 
 def test_login_bem_sucedido_nao_zera_o_historico_de_falhas():
-    for _ in range(5):
-        auth.record_login_failure()
-    auth.record_login_success()
-    assert len(auth._failures) == 5                            # não limpou
+    from contas import config, tentativas
+    u = criar_usuario("admin", email="sucesso@teste.local", senha=_SENHA)
+    for _ in range(config().login_max_tentativas - 1):           # um a menos que o gatilho
+        tentativas.registrar_falha(u.email)
+    assert not tentativas.travado(u.email)
+    st, _hd, _j = _login(u.email, _SENHA)
+    assert st == 200                                             # entra…
+    st, _hd, _j = _login(u.email, "senha-errada-qualquer")
+    assert st == 401                                             # …e a próxima falha
+    assert tentativas.travado(u.email)                           # completa a trava
+
+
+def test_tentativa_barrada_nao_empurra_a_soltura(monkeypatch):
+    from contas import config, tentativas
+    cfg = config()
+    relogio = _relogio(monkeypatch)
+    u = criar_usuario("admin", email="barrada@teste.local", senha=_SENHA)
+    for _ in range(cfg.login_max_tentativas):
+        tentativas.registrar_falha(u.email)
+    inicio = relogio["agora"]
+    # Insistência durante a trava: barrada (429), mas não conta como falha nova.
+    relogio["agora"] = inicio + (cfg.trava_minutos - 1) * 60
+    for _ in range(3):
+        assert _login(u.email, "chute-durante-a-trava")[0] == 429
+    assert _login(u.email, _SENHA)[0] == 429
+    # A soltura é contada das falhas de verdade, não da última barrada.
+    relogio["agora"] = inicio + cfg.trava_minutos * 60 + 1
+    assert not tentativas.travado(u.email)
+    st, _hd, j = _login(u.email, _SENHA)
+    assert st == 200 and j["ok"] is True
 
 
 # ── prévia de /api/storage: HTML vai como anexo inerte, não text/html inline ──
@@ -99,7 +142,7 @@ def test_upload_html_servido_como_anexo_inerte():
     with open(os.path.join(tmp, "x_evil.html"), "w") as f:
         f.write("<script>alert(1)</script>")
     st, h, _ = chamar(wa.app, "GET", "/api/storage/uploads/arquivo/x_evil.html",
-                      cookies=cookie(auth.ROLE_ADMIN))
+                      cookies=cookie("admin"))
     assert st == 200
     assert h.get("content-type", "").startswith("application/octet-stream")
     assert "attachment" in h.get("content-disposition", "")
@@ -111,7 +154,7 @@ def test_upload_imagem_mantem_mime_proprio():
     with open(os.path.join(wa.UPLOAD_DIR, "x_capa.png"), "wb") as f:
         f.write(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
     st, h, _ = chamar(wa.app, "GET", "/api/storage/uploads/arquivo/x_capa.png",
-                      cookies=cookie(auth.ROLE_ADMIN))
+                      cookies=cookie("admin"))
     assert st == 200 and h.get("content-type") == "image/png"
     assert h.get("x-content-type-options") == "nosniff"
 
@@ -301,5 +344,13 @@ def test_link_compartilhado_nao_mostra_score(tmp_path, monkeypatch):
     assert "score" not in out and "source_carousel_id" not in out and "owner" not in out
 
 
-def test_login_aceita_senha_com_espacos_nas_pontas():
-    assert auth.role_for_password("  senha-admin-correta  ") == auth.ROLE_ADMIN
+def test_login_nao_apara_a_senha():
+    # Mudança de propósito (plano, seção 2): antes a senha era aparada nas pontas; agora
+    # o que a pessoa digitou é a senha, com espaço e tudo — como no GC.
+    u = criar_usuario("admin", email="espacos@teste.local", senha=_SENHA)
+    assert _login(u.email, f"  {_SENHA}  ")[0] == 401
+    assert _login(u.email, _SENHA)[0] == 200
+    com_espacos = "  senha com espaços nas pontas  "
+    v = criar_usuario("public", email="espacos2@teste.local", senha=com_espacos)
+    assert _login(v.email, com_espacos.strip())[0] == 401
+    assert _login(v.email, com_espacos)[0] == 200

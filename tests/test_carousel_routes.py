@@ -566,8 +566,25 @@ class _MwReq:
         self.state = types.SimpleNamespace()
 
 
-def _guard(path, role, monkeypatch, method="GET"):
-    monkeypatch.setattr(app.auth, "role_for_token", lambda t: role)
+def _sessao_falsa(role):
+    """Só o que o porteiro lê da sessão: .usuario.is_admin e .usuario.id."""
+    if role is None:
+        return None
+    return types.SimpleNamespace(usuario=types.SimpleNamespace(id=1, is_admin=(role == "admin")))
+
+
+def _guard(path, role, monkeypatch, method="GET", modulos=None):
+    """Roda o porteiro com uma sessão falsa do papel dado. Troca os três pontos que o
+    middleware usa para falar com contas (plano, seção 9): validar o cookie, conferir o
+    CSRF (aqui sempre válido — o CSRF tem teste próprio) e os módulos da pessoa.
+    `modulos` None = o padrão de quem a equipe cria hoje (todas as abas concedíveis)."""
+    from contas import modulos as contas_modulos
+    if modulos is None:
+        modulos = (contas_modulos.chaves() if role == "admin"
+                   else contas_modulos.PADRAO_NOVO_USUARIO)
+    monkeypatch.setattr(app, "_sessao_do_request", lambda r: _sessao_falsa(role))
+    monkeypatch.setattr(app, "_csrf_valido", lambda r, s: True)
+    monkeypatch.setattr(app, "_modulos_da_sessao", lambda s: frozenset(modulos))
     chegou = []
 
     async def call_next(req):
@@ -604,6 +621,17 @@ def test_middleware_libera_share_para_qualquer_sessao(path, monkeypatch):
     for role in ("public", "admin"):
         resp, chegou = _guard(path, role, monkeypatch)
         assert chegou and resp == "OK", role
+
+
+@pytest.mark.parametrize("path", ["/api/carousel", "/api/carousel/abcdef012345",
+                                  "/api/carousel-identities"])
+def test_middleware_equipe_sem_o_modulo_carrosseis_e_barrada(path, monkeypatch):
+    """Permissão por aba: sem o módulo "carrosseis", a API dele fecha para a pessoa."""
+    from contas import modulos as contas_modulos
+    sem = [m for m in contas_modulos.PADRAO_NOVO_USUARIO if m != "carrosseis"]
+    resp, chegou = _guard(path, "public", monkeypatch, "POST", modulos=sem)
+    assert not chegou and resp.status_code == 403
+    assert "Carrosséis" in json.loads(resp.body)["detail"]
 
 
 def test_middleware_sem_sessao_401(monkeypatch):
@@ -720,7 +748,7 @@ def test_lifespan_zera_jobs_velhos(tmp_path, monkeypatch):
         async with app._lifespan(app.app):
             pass
     monkeypatch.setattr(app, "_reset_stale_on_boot", lambda: None)
-    monkeypatch.setattr(app.auth, "ensure_initialized", lambda: {})
+    monkeypatch.setattr(app, "_contas_no_boot", lambda: None)
     monkeypatch.setattr(app, "_configure_subscriptions", lambda: None)
     monkeypatch.setattr(app.subscriptions, "start_poller", lambda: None)
     monkeypatch.setattr(app.subscriptions, "stop_poller", lambda: None)

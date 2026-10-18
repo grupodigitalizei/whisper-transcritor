@@ -21,7 +21,6 @@ _spec = importlib.util.spec_from_file_location("wa_api_v1", os.path.join(_ROOT, 
 wa = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wa)
 
-import auth
 import apikeys
 import webhooks as wh
 
@@ -51,11 +50,6 @@ def _Sync(target=None, args=(), kwargs=None, daemon=None, **kw):
 def env(tmp_path, monkeypatch):
     for nome in ("results", "uploads"):
         (tmp_path / nome).mkdir()
-    monkeypatch.setattr(auth, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(auth, "AUTH_FILE", str(tmp_path / "auth.json"))
-    monkeypatch.setattr(auth, "SESSIONS_FILE", str(tmp_path / "sessions.json"))
-    monkeypatch.setattr(auth, "_sessions", {})
-    monkeypatch.setattr(auth, "_sessions_loaded", False)
     monkeypatch.setattr(apikeys, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(apikeys, "KEYS_FILE", str(tmp_path / "api_keys.json"))
     monkeypatch.setattr(apikeys, "_keys", {})

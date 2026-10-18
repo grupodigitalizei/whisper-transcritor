@@ -1,0 +1,233 @@
+"""contas.tokens: os links de uso único de recuperação de senha e de convite
+(um mecanismo só, como no GC).
+
+O link é um passe para a conta. Por isso: o banco guarda só o hash, um link
+novo mata os anteriores (dois válidos dobram a exposição), e uma senha curta
+digitada na tela NÃO queima o link — senão a pessoa erra o tamanho e precisa
+pedir outro e-mail.
+"""
+import os
+import sys
+import time
+
+import pytest
+
+_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from contas import ContaErro, auditoria, convites, db, senhas, sessoes, tokens, usuarios  # noqa: E402
+
+NOVA = "senha-nova-pelo-link"
+
+
+@pytest.fixture(autouse=True)
+def _sem_email(monkeypatch):
+    for v in ("RESEND_API_KEY", "EMAIL_FROM", "EMAIL_REPLY_TO", "PUBLIC_URL",
+              "WHISPER_RESET_MIN", "WHISPER_CONVITE_HORAS"):
+        monkeypatch.delenv(v, raising=False)
+
+
+@pytest.fixture
+def relogio(monkeypatch):
+    estado = {"t": time.time()}
+    monkeypatch.setattr(db, "agora", lambda: estado["t"])
+
+    def avancar(s):
+        estado["t"] += s
+    return avancar
+
+
+def _u(email="token@teste.local", **kw):
+    return usuarios.criar(email, **kw)
+
+
+def _todo_texto_do_banco():
+    partes = []
+    with db.read() as c:
+        for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+            for linha in c.execute(f'SELECT * FROM "{t}"'):
+                partes.extend(str(v) for v in tuple(linha))
+    return "\n".join(partes)
+
+
+def test_criar_guarda_so_o_hash():
+    u = _u()
+    tok = tokens.criar(u.id)
+    assert len(tok) >= 30
+    assert tok not in _todo_texto_do_banco()
+    with db.read() as c:
+        linha = c.execute("SELECT tipo, criado_em, expira_em FROM tokens_senha WHERE usuario_id = ?",
+                          (u.id,)).fetchone()
+    assert linha["tipo"] == "recuperacao"
+    assert abs((linha["expira_em"] - linha["criado_em"]) - 30 * 60) < 2     # reset_minutos
+
+
+def test_validade_do_convite_e_em_horas(monkeypatch):
+    monkeypatch.setenv("WHISPER_CONVITE_HORAS", "48")
+    u = _u()
+    tokens.criar(u.id, "convite")
+    with db.read() as c:
+        linha = c.execute("SELECT tipo, criado_em, expira_em FROM tokens_senha").fetchone()
+    assert linha["tipo"] == "convite"
+    assert abs((linha["expira_em"] - linha["criado_em"]) - 48 * 3600) < 2
+
+
+def test_tipo_invalido_e_recusado():
+    u = _u()
+    assert tokens.TIPOS == ("recuperacao", "convite")
+    with pytest.raises(Exception):
+        tokens.criar(u.id, "outro")
+
+
+def test_uso_unico():
+    u = _u()
+    tok = tokens.criar(u.id)
+    assert tokens.redefinir_com_token(tok, NOVA) == u.id
+    assert tokens.redefinir_com_token(tok, NOVA + "2") is None
+    assert senhas.confere(usuarios.linha_por_email(u.email)["senha_hash"], NOVA)
+
+
+@pytest.mark.parametrize("ruim", ["", "inexistente", "x" * 400])
+def test_token_invalido_da_none(ruim):
+    assert tokens.redefinir_com_token(ruim, NOVA) is None
+
+
+def test_expirado(relogio):
+    u = _u()
+    tok = tokens.criar(u.id)
+    relogio(30 * 60 + 5)
+    assert tokens.redefinir_com_token(tok, NOVA) is None
+    assert usuarios.obter(u.id).tem_senha is False
+
+
+def test_minutos_explicitos(relogio):
+    u = _u()
+    tok = tokens.criar(u.id, minutos=1)
+    relogio(61)
+    assert tokens.redefinir_com_token(tok, NOVA) is None
+
+
+def test_senha_curta_nao_queima_o_link():
+    u = _u()
+    tok = tokens.criar(u.id)
+    with pytest.raises(ContaErro) as e:
+        tokens.redefinir_com_token(tok, "curta")
+    assert e.value.status == 400
+    with pytest.raises(ContaErro):
+        tokens.redefinir_com_token(tok, "x" * 257)
+    assert tokens.redefinir_com_token(tok, NOVA) == u.id
+
+
+def test_novo_token_invalida_o_anterior_de_qualquer_tipo():
+    u = _u()
+    rec = tokens.criar(u.id, "recuperacao")
+    conv = tokens.criar(u.id, "convite")
+    assert tokens.redefinir_com_token(rec, NOVA) is None
+    rec2 = tokens.criar(u.id)
+    assert tokens.redefinir_com_token(conv, NOVA) is None
+    assert tokens.redefinir_com_token(rec2, NOVA) == u.id
+
+
+def test_token_de_um_nao_mexe_no_outro_usuario():
+    a = _u("a@teste.local")
+    b = _u("b@teste.local")
+    ta = tokens.criar(a.id)
+    tokens.criar(b.id)
+    assert tokens.redefinir_com_token(ta, NOVA) == a.id
+    assert usuarios.obter(b.id).tem_senha is False
+
+
+def test_desativar_mata_link_pendente_mesmo_depois_de_reativar():
+    # O admin desativa por desconfiar do e-mail da pessoa. O convite (até 72 h)
+    # ou a recuperação que estava na caixa dela não podem escolher a senha que
+    # vai valer quando a conta voltar.
+    u = _u()
+    tok = tokens.criar(u.id, "convite")
+    usuarios.atualizar(u.id, ativo=False)
+    usuarios.atualizar(u.id, ativo=True)
+    assert tokens.redefinir_com_token(tok, NOVA) is None
+    assert usuarios.obter(u.id).tem_senha is False
+
+
+def test_conta_desativada_nao_redefine_nem_destranca():
+    # Cinto de segurança: mesmo um link que tenha escapado da limpeza do
+    # desativar não troca a senha nem apaga as falhas de login do e-mail.
+    from contas import tentativas
+    u = _u(senha="senha-antiga-do-teste")
+    usuarios.atualizar(u.id, ativo=False)
+    tok = tokens.criar(u.id)                      # criado DEPOIS de desativar
+    tentativas.registrar_falha(u.email)
+    assert tokens.redefinir_com_token(tok, NOVA) is None
+    assert senhas.confere(usuarios.linha_por_email(u.email)["senha_hash"], "senha-antiga-do-teste")
+    with db.read() as c:
+        assert c.execute("SELECT COUNT(*) FROM tentativas_login WHERE email = ?",
+                         (u.email,)).fetchone()[0] == 1
+
+
+def test_redefinir_revoga_todas_as_sessoes():
+    u = _u()
+    s1, _ = sessoes.abrir(u.id)
+    s2, _ = sessoes.abrir(u.id)
+    tokens.redefinir_com_token(tokens.criar(u.id), NOVA)
+    assert sessoes.validar(s1) is None and sessoes.validar(s2) is None
+    with db.read() as c:
+        motivos = {r[0] for r in c.execute("SELECT motivo_revogacao FROM sessoes")}
+    assert motivos == {"senha"}
+
+
+def test_redefinir_marca_convite_aceito_so_a_primeira_vez(relogio):
+    u = _u()
+    t = db.agora()
+    with db.write() as c:
+        c.execute("INSERT INTO convites (usuario_id, enviado_em, tentativas, atualizado_em) VALUES (?, ?, 1, ?)",
+                  (u.id, t, t))
+    tokens.redefinir_com_token(tokens.criar(u.id, "convite"), NOVA)
+    assert convites.estado(u.id)["estado"] == "aceito"
+    with db.read() as c:
+        primeiro = c.execute("SELECT aceito_em FROM convites WHERE usuario_id = ?", (u.id,)).fetchone()[0]
+    assert primeiro == pytest.approx(t)
+    relogio(3600)
+    tokens.redefinir_com_token(tokens.criar(u.id), NOVA + "!")
+    with db.read() as c:
+        depois = c.execute("SELECT aceito_em FROM convites WHERE usuario_id = ?", (u.id,)).fetchone()[0]
+    assert depois == primeiro
+
+
+def test_redefinir_audita_sem_o_token():
+    u = _u()
+    tok = tokens.criar(u.id)
+    tokens.redefinir_com_token(tok, NOVA)
+    textos = [i["texto"] for i in auditoria.listar()]
+    assert "Redefiniu a senha pelo link" in textos
+    assert tok not in repr(auditoria.listar())
+
+
+def test_link_sem_public_url_e_relativo():
+    assert tokens.link("abc123") == "/redefinir-senha?token=abc123"
+    assert tokens.link("abc123", convite=True) == "/redefinir-senha?token=abc123&convite=1"
+
+
+def test_link_com_public_url(monkeypatch):
+    monkeypatch.setenv("PUBLIC_URL", "https://mac.tailnet.ts.net/")
+    assert tokens.link("abc123") == "https://mac.tailnet.ts.net/redefinir-senha?token=abc123"
+    assert tokens.link("abc123", True) == "https://mac.tailnet.ts.net/redefinir-senha?token=abc123&convite=1"
+
+
+def test_link_nao_vai_para_o_log(caplog):
+    caplog.set_level("DEBUG")
+    u = _u()
+    tok = tokens.criar(u.id)
+    tokens.link(tok)
+    tokens.redefinir_com_token(tok, NOVA)
+    assert tok not in caplog.text
+
+
+def test_purgar(relogio):
+    u = _u()
+    usado = tokens.criar(u.id)
+    tokens.redefinir_com_token(usado, NOVA)
+    relogio(8 * 86400)
+    assert tokens.purgar() >= 1
+    with db.read() as c:
+        assert c.execute("SELECT COUNT(*) FROM tokens_senha").fetchone()[0] == 0

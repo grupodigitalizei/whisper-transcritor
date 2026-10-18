@@ -62,7 +62,16 @@ except Exception:
     SOCIAL_EXCEL_OK = False
     SOCIAL_MULTI_OK = False
     SOCIAL_COMMENTS_OK = False
-import auth
+import auth            # só os papéis (ROLE_ADMIN/ROLE_PUBLIC) e utilitários de JSON — ver auth.py
+# Contas de login (e-mail + senha, sessões no servidor, 2FA, módulos por usuário).
+# O modelo é o do GC Digital Care portado para FastAPI + SQLite; o contrato está
+# em docs/PLANO-login-contas.md. A pasta do banco NÃO é configurada aqui (o
+# padrão já é .whisper_data/contas): se o import do app chamasse set_base_dir,
+# um teste que recarrega o app desfaria o isolamento do conftest.
+import contas
+from contas import db as contas_db, sessoes as contas_sessoes, modulos as contas_modulos, \
+                   rotas as contas_rotas, usuarios as contas_usuarios, \
+                   dois_fatores as contas_2fa, convites as contas_convites
 import apikeys          # chaves de API (bearer) da API pública v1
 import webhooks         # webhooks da API: assinatura, fila e retentativas
 import carousel                                    # aba Carrosséis (pacote próprio)
@@ -111,7 +120,6 @@ FOLDERS_FILE = os.path.join(DATA_DIR, "folders.json")
 # já são deduzidas dos próprios itens.
 PUBLIC_FOLDERS_FILE = os.path.join(DATA_DIR, "public_folders.json")
 TEMPLATES_DIR = os.path.join(SCRIPT_DIR, "templates")
-LOGIN_FILE   = os.path.join(SCRIPT_DIR, "login.html")
 STATIC_DIR   = os.path.join(SCRIPT_DIR, "static")
 CAROUSELS_DIR = os.path.join(DATA_DIR, "carousels")
 VIDEOS_DIR   = os.path.join(DATA_DIR, "videos")
@@ -1583,11 +1591,13 @@ async def _lifespan(_app: FastAPI):
         webhooks.start()
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
         print(f"[api] webhooks/reconcile não iniciaram: {exc}")
-    # Cria auth.json na primeira execução e imprime as senhas geradas uma única
-    # vez no terminal — não há como recuperá-las depois, só trocar.
-    created = auth.ensure_initialized()
-    if created:
-        _anunciar_senhas_iniciais(created)
+    # Contas: cria/migra o banco e, se ainda não há administrador, diz no
+    # terminal como criar o primeiro (não existe cadastro público nem senha
+    # gerada no boot — a primeira conta nasce pela CLI).
+    try:
+        _contas_no_boot()
+    except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
+        print(f"[contas] banco de contas não inicializou: {type(exc).__name__}: {exc}")
     # Assinaturas: liga o módulo ao pipeline e sobe o poller de fundo.
     try:
         _configure_subscriptions()
@@ -1623,28 +1633,17 @@ async def _lifespan(_app: FastAPI):
     except Exception:   # noqa: BLE001
         pass
 
-def _anunciar_senhas_iniciais(created: dict) -> None:
-    """Mostra as senhas recém-geradas UMA vez. Num terminal, imprime. Com a saída
-    redirecionada para arquivo (nohup, launchd), imprimir deixaria as senhas
-    gravadas num log legível por outros usuários; então elas vão para um arquivo
-    0600 em .whisper_data e só o caminho é impresso."""
-    linhas = ["SENHAS DE ACESSO CRIADAS (anote — só aparecem desta vez)"]
-    for role, pw in created.items():
-        label = "ADMIN (você)" if role == auth.ROLE_ADMIN else "FUNCIONÁRIOS (área pública)"
-        linhas.append(f"    {label:<28} {pw}")
-    linhas.append("Troque quando quiser em Configurações → Área Pública.")
-    if sys.stdout.isatty():
-        print("\n" + "═" * 62)
-        for l in linhas:
-            print("  " + l)
-        print("═" * 62 + "\n")
-        return
-    destino = os.path.join(DATA_DIR, "senhas-iniciais.txt")
-    fd = os.open(destino, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(linhas) + "\nApague este arquivo depois de anotar as senhas.\n")
-    os.chmod(destino, 0o600)
-    print(f"Senhas iniciais criadas: veja {destino} (apague depois de anotar).")
+def _contas_no_boot() -> None:
+    """Garante o banco de contas (cria e migra) e avisa quando não há admin.
+
+    O aviso sai só no boot, uma vez: sem nenhuma conta de administrador ninguém
+    consegue entrar (é o estado logo depois de trocar a senha compartilhada pelo
+    login com contas). O comando impresso não carrega segredo nenhum — a senha
+    é digitada no próprio terminal, pela CLI."""
+    contas_db.schema_version()
+    if contas_usuarios.contar_admins() == 0:
+        print("Nenhuma conta de administrador. Crie a sua: "
+              "python -m contas.cli criar-admin seu@email")
 
 
 # Schema/Swagger internos desligados: a equipe (login público) veria o schema de
@@ -1671,6 +1670,10 @@ _PAGES = {
     "carrosseis": ("/carrosseis", "Carrosséis", False, "carrosseis"),
     "videos-salvos": ("/videos-salvos", "Vídeos salvos", False, "videos-salvos"),
     "admin-ia": ("/admin/ia", "Configurações de IA", True, "admin-ia"),
+    # Minha conta (perfil, senha, 2FA, sessões) vale para todo usuário logado;
+    # Usuários (contas, módulos, convites, auditoria) é só do administrador.
+    "conta": ("/conta", "Minha conta", False, "conta"),
+    "usuarios": ("/admin/usuarios", "Usuários", True, "usuarios"),
 }
 # Aba do antigo SPA -> página que a substituiu. O nav usa a rota limpa e o
 # "/?aba=<tab>" antigo (links e favoritos) redireciona para ela.
@@ -1678,7 +1681,8 @@ _TAB_TO_PAGE = {"send": "enviar", "transcriptions": "transcricoes", "public": "p
                 "storage": "armazenamento", "compress": "comprimir",
                 "subs": "assinaturas", "social": "redes-sociais",
                 "advanced": "download", "media": "biblioteca", "api": "integracoes",
-                "carousel": "carrosseis", "saved": "videos-salvos"}
+                "carousel": "carrosseis", "saved": "videos-salvos",
+                "account": "conta", "users": "usuarios"}
 # Quem não é admin e abre uma página admin-only é levado para cá (as APIs
 # continuam respondendo 403; o redirect só evita um beco sem saída na tela).
 _PAGE_FALLBACK = "/transcricoes"
@@ -1711,6 +1715,10 @@ _NAV_ICONS = {
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>'),
     'compress': (
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>'),
+    'account': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>'),
+    'users': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>'),
 }
 
 def _nav_item(tab, label, card, admin_only=False):
@@ -1740,6 +1748,10 @@ _NAV = [
         _nav_item("compress", "Comprimir Vídeo", "card-compress", True),
         _nav_item("api", "API e Integrações", "card-api", True),
     ]},
+    {"label": "Conta", "empty_for_public": False, "items": [
+        _nav_item("account", "Minha conta", "card-conta"),
+        _nav_item("users", "Usuários", "card-usuarios", True),
+    ]},
 ]
 
 _jinja = jinja2.Environment(
@@ -1759,14 +1771,26 @@ def _asset(rel: str) -> str:
 
 _jinja.globals["asset"] = _asset
 
-def _render_page(page_id: str, role: str) -> HTMLResponse:
+def _render_page(page_id: str, role: str, *, usuario=None, modulos=None) -> HTMLResponse:
     """Monta a página (layout + fragmento da tela). Síncrona e sem Request, para
-    poder ser chamada direto nos testes."""
+    poder ser chamada direto nos testes.
+
+    `usuario` (a conta logada) vira o dict público no template — nunca hash,
+    segredo ou token. `modulos` decide o menu: com ele, o template recebe
+    `paginas_permitidas` e esconde as abas que a pessoa não tem; sem ele
+    (testes, chamadas antigas `_render_page(pid, role)`), `None` = mostra todas,
+    como antes. Esconder no menu é só conforto: quem barra é o middleware."""
     _rota, titulo, _admin_only, _script = _PAGES[page_id]
     template = "transcricoes" if page_id == "publicas" else page_id
+    eh_admin = role == auth.ROLE_ADMIN
+    if usuario is not None and hasattr(usuario, "publico"):
+        usuario = usuario.publico()
+    paginas = (None if modulos is None
+               else contas_modulos.paginas_permitidas(frozenset(modulos), eh_admin))
     html = _jinja.get_template(f"pages/{template}.html").render(
-        page=page_id, title=titulo, role="admin" if role == auth.ROLE_ADMIN else "public",
-        nav=_NAV, show_search=page_id in _PAGES_WITH_SEARCH)
+        page=page_id, title=titulo, role="admin" if eh_admin else "public",
+        nav=_NAV, show_search=page_id in _PAGES_WITH_SEARCH,
+        usuario=usuario, paginas_permitidas=paginas)
     # O próprio HTML ficava cacheável: o navegador servia uma cópia antiga da
     # página com o JS novo. Como a página é a fonte dos IDs que o JS procura, um
     # elemento adicionado depois (um modal, um painel) simplesmente não existia
@@ -1785,7 +1809,10 @@ def _page_redirect_for(path: str, role, query_params=None) -> "str | None":
             return _PAGE_FALLBACK
     return None
 
-_OPEN_PATHS = {"/login", "/api/auth/login", "/api/auth/state", "/favicon.ico"}
+# Rotas que funcionam sem sessão: as do próprio login (entrar, 2º passo,
+# esqueci a senha, redefinir pelo link) — a lista mora em contas/rotas.py, junto
+# das rotas, para não divergir — mais o favicon. /static/* é aberto à parte.
+_OPEN_PATHS = frozenset(contas_rotas.CAMINHOS_ABERTOS) | {"/favicon.ico"}
 
 def _is_open_path(path: str) -> bool:
     return path in _OPEN_PATHS or path.startswith("/static/")
@@ -1846,8 +1873,17 @@ _BEARER_FORBIDDEN_PREFIXES = ("/api/auth/", "/api/integracoes/", "/api/admin/ia"
                               # chave de API chegava por ela ao que é proibido em
                               # /api/carousel e /api/videos-salvos (apagar carrosséis,
                               # ai.json, o banco de vídeos, webhooks.json).
-                              "/api/storage")
-_COOKIE_ADMIN_ONLY_PREFIXES = ("/api/v1/", "/api/integracoes/")
+                              "/api/storage",
+                              # /api/conta* e /api/contas/*: a conta de uma pessoa
+                              # (senha, 2FA, sessões) e a administração de usuários.
+                              # Uma chave de API vale como admin — se entrasse aqui,
+                              # um script vazado criaria contas e desligaria 2FA.
+                              "/api/conta")
+_COOKIE_ADMIN_ONLY_PREFIXES = ("/api/v1/", "/api/integracoes/",
+                               # Admin > Usuários. As rotas também conferem sozinhas
+                               # (e exigem 2FA); aqui é a segunda tranca, por prefixo,
+                               # para uma rota nova já nascer fechada.
+                               "/api/contas/admin")
 
 def _query_tem_chave(params) -> bool:
     """Chave de API na query string é recusada: vazaria em log/histórico/proxy."""
@@ -1878,6 +1914,17 @@ def _eh_criacao(request: Request) -> bool:
     return p in _V1_CREATE_PATHS or p in ("/api/transcribe", "/api/transcribe-url",
                                           "/api/transcribe-existing")
 
+# Helpers de sessão do porteiro. Ficam como funções de módulo (e não dentro do
+# middleware) para os testes poderem trocá-los por monkeypatch sem montar banco.
+def _sessao_do_request(request) -> "contas_sessoes.Sessao | None":
+    return contas_sessoes.validar(request.cookies.get(contas.COOKIE_SESSAO))
+
+def _csrf_valido(request, sessao) -> bool:
+    return contas_sessoes.csrf_confere(sessao, request.headers.get(contas.CSRF_HEADER))
+
+def _modulos_da_sessao(sessao) -> frozenset:
+    return contas_modulos.do_usuario(sessao.usuario.id, sessao.usuario.is_admin)
+
 @app.middleware("http")
 async def _auth_and_csrf_guard(request: Request, call_next):
     """Porteiro único: bearer (API) ou cookie de sessão (navegador).
@@ -1893,12 +1940,25 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     isso — então o app continua protegido depois de publicado num
     domínio/túnel, sem precisar manter uma lista fixa de domínios.
 
-    Autenticação: sem credencial válida, nada é servido além de /login e dos
-    estáticos. Não existe liberação por IP de propósito — atrás de um túnel
-    (Tailscale Funnel) TODO request chega como 127.0.0.1, então confiar no IP
-    daria acesso de administrador para a internet inteira."""
+    Cookie — sessão (contas/): o cookie wt_sessao leva o token; o banco guarda só
+    o sha256. Em método que muda estado, além do Origin/Referer, o cabeçalho
+    X-WT-CSRF tem que bater com o token CSRF da sessão (ver docs/PLANO-login-
+    contas.md, seção 8). Depois vêm as trancas de admin por prefixo e, para quem
+    não é admin, a permissão por módulo (abas concedidas na conta).
+
+    Autenticação: sem credencial válida, nada é servido além das telas de login
+    (contas_rotas.CAMINHOS_ABERTOS) e dos estáticos. Não existe liberação por IP
+    de propósito — atrás de um túnel (Tailscale Funnel) TODO request chega como
+    127.0.0.1, então confiar no IP daria acesso de administrador para a internet
+    inteira."""
     path = request.url.path
     request.state.api_key_id = None
+    # Valores de "ninguém logado" desde o início: qualquer saída antecipada (e as
+    # rotas abertas) encontra os atributos, sem AttributeError.
+    request.state.role = None
+    request.state.usuario = None
+    request.state.sessao = None
+    request.state.modulos = frozenset()
 
     if not _host_permitido(request.headers.get("host", "")):
         return JSONResponse({"detail": "Host não permitido."}, status_code=421)
@@ -1929,8 +1989,14 @@ async def _auth_and_csrf_guard(request: Request, call_next):
         if not ok:
             return _guard_error(path, 429, "Limite de requisições excedido.",
                                 "rate_limited", {"Retry-After": str(retry)})
+        # Chave de API vale como admin (como sempre valeu), mas não é uma conta:
+        # sem usuário e sem sessão, com todos os módulos (as rotas proibidas para
+        # chave já foram barradas acima por prefixo).
         request.state.role = auth.ROLE_ADMIN
         request.state.api_key_id = kid
+        request.state.usuario = None
+        request.state.sessao = None
+        request.state.modulos = frozenset(contas_modulos.chaves())
         grande = _v1_upload_grande(request)
         if grande is not None:
             return grande
@@ -1952,10 +2018,39 @@ async def _auth_and_csrf_guard(request: Request, call_next):
             if urlparse(src).netloc not in allowed:
                 return _guard_error(path, 403, "Origem não permitida (CSRF)")
 
-    role = auth.role_for_token(request.cookies.get(auth.COOKIE_NAME))
+    # Sessão do servidor (contas/sessoes.py): o cookie leva o token, o banco tem
+    # só o sha256 dele. Os estáticos não consultam o banco — não precisam saber
+    # quem é, e cada página puxa uma dúzia deles. A consulta roda numa thread
+    # porque é SQLite síncrono (e às vezes grava o "visto em"): no laço de
+    # eventos, um banco ocupado travaria o servidor inteiro.
+    sessao = None
+    if not path.startswith("/static/"):
+        sessao = await run_in_threadpool(_sessao_do_request, request)
+    usuario = sessao.usuario if sessao is not None else None
+    if usuario is None:
+        role = None
+        modulos = frozenset()
+    else:
+        role = auth.ROLE_ADMIN if usuario.is_admin else auth.ROLE_PUBLIC
+        modulos = await run_in_threadpool(_modulos_da_sessao, sessao)
+    request.state.usuario = usuario
+    request.state.sessao = sessao
     request.state.role = role
+    request.state.modulos = modulos
 
-    if role is None and not _is_open_path(path):
+    # CSRF (synchronizer token): além do Origin/Referer acima, quem está logado
+    # precisa mandar no cabeçalho X-WT-CSRF o token desta sessão. O Origin sozinho
+    # não basta — a checagem acima só age quando o navegador manda Origin ou
+    # Referer, e há caminhos (política de Referrer, proxies) em que nenhum dos
+    # dois chega. O cabeçalho, outro site não consegue pôr. As rotas isentas são as que
+    # ainda não têm sessão (entrar, esqueci, redefinir); o Origin continua valendo
+    # para elas.
+    if (sessao is not None and request.method in ("POST", "PUT", "PATCH", "DELETE")
+            and path not in contas_rotas.CSRF_ISENTOS
+            and not _csrf_valido(request, sessao)):
+        return _guard_error(path, 403, "Requisição inválida (CSRF). Recarregue a página.")
+
+    if sessao is None and not _is_open_path(path):
         if path.startswith("/api/"):
             return _guard_error(path, 401, "Não autenticado")
         return RedirectResponse("/login", status_code=303)
@@ -1977,6 +2072,21 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     # API v1 e gerenciamento de integrações: só admin (a equipe nunca).
     if role != auth.ROLE_ADMIN and path.startswith(_COOKIE_ADMIN_ONLY_PREFIXES):
         return _guard_error(path, 403, "Apenas o administrador pode fazer isso.")
+
+    # Módulos (abas) concedidos por conta. Só para quem não é admin — o admin vê
+    # tudo. A API do módulo responde 403; a página leva à primeira tela que a
+    # pessoa pode abrir (um 403 cru num link antigo seria um beco sem saída).
+    # Caminho que não pertence a módulo nenhum passa daqui; as checagens de
+    # admin de cada rota continuam valendo.
+    if role == auth.ROLE_PUBLIC:
+        mod = contas_modulos.bloqueio(path, modulos, False)
+        if mod:
+            if path.startswith("/api/"):
+                info = contas_modulos.obter(mod)
+                rotulo = info.rotulo if info is not None else mod
+                return _guard_error(path, 403, f"Você não tem acesso ao módulo {rotulo}.")
+            return RedirectResponse(contas_modulos.pagina_inicial(modulos, False),
+                                    status_code=303)
 
     dest = _page_redirect_for(path, role, request.query_params)
     if dest:
@@ -2003,108 +2113,44 @@ async def _cabecalhos_de_seguranca(request: Request, call_next):
 
 
 def _cookie_is_secure(request: Request) -> bool:
-    """Marca o cookie como Secure quando a página está em HTTPS.
-
-    Atrás do túnel o uvicorn vê http (o TLS termina no proxy), então olhamos o
-    X-Forwarded-Proto. E se o acesso NÃO é local, tratamos como HTTPS de todo
-    jeito: um túnel só serve https, e é justamente o caso em que o cookie
-    precisa da proteção — se ficasse sem Secure, um downgrade para http
-    conseguiria carregá-lo."""
-    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    if proto:
-        return proto == "https"
-    if request.url.scheme == "https":
-        return True
-    host = (request.headers.get("host") or "").split(":")[0].lower()
-    return host not in ("127.0.0.1", "localhost", "::1", "[::1]", "")
+    """Marca o cookie como Secure quando a página está em HTTPS (X-Forwarded-Proto
+    atrás do túnel; acesso não-local conta como HTTPS). A regra mora em
+    contas.rotas.cookie_seguro, que é quem grava os cookies de sessão agora —
+    este nome fica para quem ainda chama pelo app."""
+    return contas_rotas.cookie_seguro(request)
 
 # ── Login / sessão ─────────────────────────────────────────────
-@app.get("/login", response_class=HTMLResponse)
-async def serve_login(request: Request):
-    # Já logado? Não faz sentido mostrar o formulário.
-    if getattr(request.state, "role", None):
-        return RedirectResponse("/", status_code=303)
-    with open(LOGIN_FILE, encoding="utf-8") as f:
-        return f.read()
-
-@app.get("/api/auth/state")
-async def api_auth_state(request: Request):
-    """Usado pela tela de login para avisar de bloqueio por tentativas erradas."""
-    return {"authenticated": bool(getattr(request.state, "role", None)),
-            "locked_for": auth.login_locked_for()}
-
-@app.post("/api/auth/login")
-async def api_auth_login(request: Request, password: str = Form(...)):
-    # A senha correta SEMPRE entra, mesmo durante o "esfriamento": assim um
-    # anônimo mandando senhas erradas não consegue trancar o login de todo mundo
-    # (o bloqueio global negava até a senha certa). O freio contra força bruta é
-    # o custo do PBKDF2 (serializado) somado ao 429 nas tentativas erradas.
-    # PBKDF2 (260k rodadas) numa thread: no handler async ele travava o servidor
-    # inteiro ~0,3 s por tentativa. role_for_password serializa as checagens.
-    role = await run_in_threadpool(auth.role_for_password, password or "")
-    if not role:
-        auth.record_login_failure()
-        locked = auth.login_locked_for()
-        if locked:
-            raise HTTPException(429, f"Muitas tentativas erradas. Tente de novo em "
-                                     f"{max(1, locked // 60)} min.")
-        raise HTTPException(401, "Senha incorreta.")
-    auth.record_login_success()
-    token = auth.create_session(role)
-    resp = JSONResponse({"ok": True, "role": role})
-    resp.set_cookie(auth.COOKIE_NAME, token, max_age=auth.SESSION_TTL_SECS,
-                    httponly=True, samesite="lax", secure=_cookie_is_secure(request),
-                    path="/")
-    return resp
-
-@app.post("/api/auth/logout")
-async def api_auth_logout(request: Request):
-    auth.destroy_session(request.cookies.get(auth.COOKIE_NAME))
-    resp = JSONResponse({"ok": True})
-    resp.delete_cookie(auth.COOKIE_NAME, path="/")
-    return resp
+# Telas e API de login, Minha conta e Admin > Usuários moram em contas/rotas.py
+# (/login, /recuperar-senha, /redefinir-senha, /api/auth/*, /api/conta/*,
+# /api/contas/admin/*). Aqui fica só o /api/me, que o layout de toda página usa.
+app.include_router(contas_rotas.router)
 
 @app.get("/api/me")
 async def api_me(request: Request):
-    """Quem sou eu — o frontend usa isso para decidir o que mostrar."""
+    """Quem sou eu — o frontend usa isso para decidir o que mostrar.
+
+    `usuario` é null para chave de API (não é uma conta). `email_configurado`
+    só vai para o admin: é ele quem decide entre mandar convite por e-mail ou
+    gerar o link no terminal; para a equipe a informação não serve para nada."""
     role = _role_of(request)
+    eh_admin = role == auth.ROLE_ADMIN
+    usuario = getattr(request.state, "usuario", None)
+    modulos = getattr(request.state, "modulos", None)
+    if modulos is None:
+        # Request sem o middleware (testes que chamam a rota direto): o acesso de
+        # sempre — admin tudo, equipe os módulos padrão.
+        modulos = (frozenset(contas_modulos.chaves()) if eh_admin
+                   else frozenset(contas_modulos.PADRAO_NOVO_USUARIO))
     return {
         "role":     role,
-        "is_admin": role == auth.ROLE_ADMIN,
-        "sessions": {"public": auth.active_session_count(auth.ROLE_PUBLIC),
-                     "admin":  auth.active_session_count(auth.ROLE_ADMIN)}
-                    if role == auth.ROLE_ADMIN else None,
+        "is_admin": eh_admin,
+        "usuario":  usuario.publico() if usuario is not None else None,
+        # Na ordem do catálogo (a mesma do menu), não na de um set.
+        "modulos":  [k for k in contas_modulos.chaves() if k in modulos],
+        "pagina_inicial": contas_modulos.pagina_inicial(frozenset(modulos), eh_admin),
+        "precisa_2fa": bool(usuario is not None and contas_2fa.exige_2fa(usuario)),
+        "email_configurado": contas_convites.configurado() if eh_admin else None,
     }
-
-@app.post("/api/auth/password")
-async def api_auth_set_password(request: Request,
-                                target: str = Form(...),
-                                password: str = Form(...)):
-    """Troca a senha do admin ou da área pública. Só o admin pode.
-
-    Trocar a senha derruba todas as sessões ativas daquele papel — é assim que
-    se revoga o acesso de um funcionário que saiu."""
-    _require_admin(request)
-    if target not in (auth.ROLE_ADMIN, auth.ROLE_PUBLIC):
-        raise HTTPException(400, "Alvo inválido")
-    try:
-        auth.set_password(target, password)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    resp = JSONResponse({"ok": True, "target": target})
-    if target == auth.ROLE_ADMIN:
-        # A própria sessão do admin acabou de ser revogada — reemite uma nova
-        # para ele não ser expulso da tela que acabou de usar.
-        resp.set_cookie(auth.COOKIE_NAME, auth.create_session(auth.ROLE_ADMIN),
-                        max_age=auth.SESSION_TTL_SECS, httponly=True, samesite="lax",
-                        secure=_cookie_is_secure(request), path="/")
-    return resp
-
-@app.post("/api/auth/revoke-public")
-async def api_auth_revoke_public(request: Request):
-    """Desconecta todos os funcionários agora, sem trocar a senha."""
-    _require_admin(request)
-    return {"ok": True, "revoked": auth.destroy_sessions_for_role(auth.ROLE_PUBLIC)}
 
 # ── Publicar / despublicar ─────────────────────────────────────
 @app.post("/api/visibility")
@@ -2173,12 +2219,26 @@ def _home_redirect_for(query_params, role) -> str:
 
 @app.get("/")
 async def serve_home(request: Request):
-    return RedirectResponse(_home_redirect_for(request.query_params, _role_of(request)),
-                            status_code=303)
+    role = _role_of(request)
+    dest = _home_redirect_for(request.query_params, role)
+    # Quem não tem o módulo do destino (ex.: sem Transcrições) vai direto para a
+    # primeira tela que pode abrir, em vez de levar dois redirects seguidos.
+    modulos = getattr(request.state, "modulos", None)
+    if role == auth.ROLE_PUBLIC and modulos is not None and \
+            contas_modulos.bloqueio(urlparse(dest).path, modulos, False):
+        dest = contas_modulos.pagina_inicial(modulos, False)
+    return RedirectResponse(dest, status_code=303)
+
+def _conta_do_request(request: Request) -> dict:
+    """usuario/modulos que o middleware pôs no request, para o menu da página.
+    getattr com padrão: vários testes chamam as rotas com um Request falso que
+    só tem state.role — aí o menu sai completo, como antes das contas."""
+    return {"usuario": getattr(request.state, "usuario", None),
+            "modulos": getattr(request.state, "modulos", None)}
 
 def _registrar_pagina(pid: str, rota: str):
     async def _pagina(request: Request):
-        return _render_page(pid, _role_of(request))
+        return _render_page(pid, _role_of(request), **_conta_do_request(request))
     _pagina.__name__ = f"pagina_{pid.replace('-', '_')}"
     app.get(rota, response_class=HTMLResponse)(_pagina)
 
@@ -2196,14 +2256,14 @@ _registrar_pagina("admin-ia", "/admin/ia/uso")
 async def pagina_carrossel_editor(cid: str, request: Request):
     if cid == "novo" or not _carousel_valid_cid(cid):
         raise HTTPException(404, "Carrossel não encontrado.")
-    return _render_page("carrosseis", _role_of(request))
+    return _render_page("carrosseis", _role_of(request), **_conta_do_request(request))
 
 
 @app.get("/c/{token}", response_class=HTMLResponse)
 async def pagina_carrossel_compartilhado(token: str, request: Request):
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,128}", token or ""):
         raise HTTPException(404, "Link inválido.")
-    return _render_page("carrosseis", _role_of(request))
+    return _render_page("carrosseis", _role_of(request), **_conta_do_request(request))
 
 # -- History & stats
 @app.get("/api/history")

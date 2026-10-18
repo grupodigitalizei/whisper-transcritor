@@ -1,0 +1,275 @@
+"""contas.convites: convite por e-mail (com teto por hora) e o envio da
+recuperação de senha em segundo plano.
+
+O teto existe para o botão "reenviar convite" não virar canhão de e-mail. O
+pedido barrado não conta (senão quem insiste nunca sai do teto); o envio que
+FALHA conta (a tentativa saiu do servidor e pode ter chegado).
+"""
+import os
+import re
+import sys
+import time
+
+import pytest
+import requests
+
+_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from contas import auditoria, convites, db, email_resend, tokens, usuarios  # noqa: E402
+
+CHAVE = "re_chave_secreta_convites"
+_DISPARAR_REAL = convites.disparar      # guardado antes do autouse trocar por chamada direta
+
+
+class _Resp:
+    def __init__(self, status, corpo=None):
+        self.status_code = status
+        self._corpo = corpo
+
+    def json(self):
+        if self._corpo is None:
+            raise ValueError
+        return self._corpo
+
+
+class Correio:
+    """Dublê de requests.post que guarda os e-mails e devolve o status pedido."""
+
+    def __init__(self, status=200):
+        self.status = status
+        self.enviados = []
+
+    def __call__(self, url, *a, json=None, **k):
+        self.enviados.append(json)
+        if self.status == 200:
+            return _Resp(200, {"id": f"msg_{len(self.enviados)}"})
+        return _Resp(self.status, {"name": "validation_error", "message": "recusado"})
+
+    def tokens(self):
+        """Tokens dos links que saíram nos e-mails (o teste usa para aceitar)."""
+        achados = []
+        for e in self.enviados:
+            achados += re.findall(r"token=([A-Za-z0-9_\-]+)", e.get("text", "") or "")
+        return achados
+
+
+@pytest.fixture(autouse=True)
+def _ambiente(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("rede real em teste")
+    monkeypatch.setattr(requests.Session, "send", boom)
+    monkeypatch.setattr(requests, "post", boom)
+    monkeypatch.setattr(email_resend, "_pausa", lambda s: None)
+    monkeypatch.setattr(convites, "disparar", lambda tarefa: tarefa())
+    for v in ("RESEND_API_KEY", "EMAIL_FROM", "EMAIL_REPLY_TO", "PUBLIC_URL", "WHISPER_CONVITE_HORAS"):
+        monkeypatch.delenv(v, raising=False)
+
+
+@pytest.fixture
+def correio(monkeypatch):
+    monkeypatch.setenv("RESEND_API_KEY", CHAVE)
+    monkeypatch.setenv("EMAIL_FROM", "Transcritor <nao-responda@dominio.org>")
+    monkeypatch.setenv("PUBLIC_URL", "https://mac.tailnet.ts.net")
+    c = Correio()
+    monkeypatch.setattr(requests, "post", c)
+    return c
+
+
+@pytest.fixture
+def relogio(monkeypatch):
+    estado = {"t": time.time()}
+    monkeypatch.setattr(db, "agora", lambda: estado["t"])
+
+    class R:
+        t0 = estado["t"]
+
+        def ir(self, s):
+            estado["t"] = self.t0 + s
+    return R()
+
+
+def _convidado(email="convidado@teste.local", nome="Pessoa Convidada"):
+    return usuarios.criar(email, nome)
+
+
+def _n_tokens():
+    with db.read() as c:
+        return c.execute("SELECT COUNT(*) FROM tokens_senha").fetchone()[0]
+
+
+# ── teto por hora (reservar) ─────────────────────────────────────────────
+def test_teto_de_3_por_hora_e_barrado_nao_conta(relogio):
+    u = _convidado()
+    assert convites.LIMITE_POR_HORA == 3
+    for minuto in (0, 10, 20):
+        relogio.ir(minuto * 60)
+        assert convites.reservar(u.id, "1") is True
+    relogio.ir(50 * 60)
+    assert convites.reservar(u.id, "1") is False         # barrado
+    # no minuto 61 o envio do minuto 0 saiu da janela: abre UMA vaga. Se o
+    # barrado do minuto 50 tivesse contado, continuaria cheio.
+    relogio.ir(61 * 60)
+    assert convites.reservar(u.id, "1") is True
+    assert convites.reservar(u.id, "1") is False
+
+
+def test_teto_e_por_pessoa(relogio):
+    a, b = _convidado("a@teste.local"), _convidado("b@teste.local")
+    for _ in range(3):
+        assert convites.reservar(a.id, None)
+    assert convites.reservar(a.id, None) is False
+    assert convites.reservar(b.id, None) is True
+
+
+# ── enviar ────────────────────────────────────────────────────────────────
+def test_sem_configuracao_nao_cria_token_nem_chama_a_rede():
+    u = _convidado()
+    assert convites.configurado() is False
+    r = convites.enviar(u, por="1", por_nome="Admin")
+    assert r.ok is False and r.barrado is False
+    assert r.mensagem == convites.NAO_CONFIGURADO
+    assert "python -m contas.cli convite" in convites.NAO_CONFIGURADO
+    assert _n_tokens() == 0
+    assert convites.estado(u.id)["estado"] == "nenhum"
+
+
+def test_envio_com_sucesso(correio):
+    u = _convidado()
+    r = convites.enviar(u, por="1", por_nome="Admin Chefe")
+    assert r.ok is True and r.barrado is False and r.id == "msg_1"
+    assert len(correio.enviados) == 1
+    e = correio.enviados[0]
+    assert e["to"] == [u.email]
+    tok = correio.tokens()
+    assert len(tok) == 1
+    # o link é de convite e aponta para a PUBLIC_URL
+    assert f"https://mac.tailnet.ts.net/redefinir-senha?token={tok[0]}" in e["text"]
+    assert "convite=1" in e["text"]
+    with db.read() as c:
+        assert c.execute("SELECT tipo FROM tokens_senha").fetchone()[0] == "convite"
+    st = convites.estado(u.id)
+    assert st["estado"] == "enviado" and st["tentativas"] == 1 and st["enviado_em"]
+    assert st["ultimo_erro"] is None
+    assert any(i["texto"] == f"Enviou convite para {u.email}" for i in auditoria.listar())
+
+
+def test_mensagem_e_auditoria_nunca_levam_o_link(correio, caplog):
+    caplog.set_level("DEBUG")
+    u = _convidado()
+    r = convites.enviar(u, por="1", por_nome="Admin")
+    tok = correio.tokens()[0]
+    assert tok not in r.mensagem
+    assert tok not in repr(auditoria.listar())
+    assert tok not in caplog.text
+    assert tok not in repr(convites.estado(u.id))
+
+
+def test_falha_conta_no_teto_e_vira_estado_falhou(correio):
+    correio.status = 422
+    u = _convidado()
+    for _ in range(3):
+        r = convites.enviar(u, por="1")
+        assert r.ok is False and r.barrado is False and r.mensagem
+    st = convites.estado(u.id)
+    assert st["estado"] == "falhou" and st["ultimo_erro"] and st["tentativas"] == 3
+    # 3 falhas = teto cheio
+    r = convites.enviar(u, por="1")
+    assert r.barrado is True and r.ok is False
+    assert r.mensagem == convites.TETO.format(n=3)
+    assert len(correio.enviados) == 3                    # o barrado nem tenta
+    assert any(i["texto"].startswith(f"Convite para {u.email} não saiu:") for i in auditoria.listar())
+
+
+def test_falha_depois_sucesso_limpa_o_erro(correio):
+    u = _convidado()
+    correio.status = 500
+    convites.enviar(u)
+    assert convites.estado(u.id)["estado"] == "falhou"
+    correio.status = 200
+    assert convites.enviar(u).ok is True
+    st = convites.estado(u.id)
+    assert st["estado"] == "enviado" and st["ultimo_erro"] is None
+
+
+def test_reenviar_mata_o_link_anterior(correio):
+    u = _convidado()
+    convites.enviar(u)
+    convites.enviar(u)
+    primeiro, segundo = correio.tokens()
+    assert tokens.redefinir_com_token(primeiro, "senha-do-convidado-1") is None
+    assert tokens.redefinir_com_token(segundo, "senha-do-convidado-1") == u.id
+
+
+# ── estados ───────────────────────────────────────────────────────────────
+def test_estados_nenhum_enviado_expirado_aceito(correio, relogio):
+    u = _convidado()
+    assert convites.estado(u.id)["estado"] == "nenhum"
+    convites.enviar(u)
+    assert convites.estado(u.id)["estado"] == "enviado"
+    relogio.ir(73 * 3600)                               # convite_horas = 72
+    assert convites.estado(u.id)["estado"] == "expirado"
+    # reenviou e a pessoa aceitou: "aceito" vence tudo, calculado na leitura
+    convites.enviar(u)
+    tok = correio.tokens()[-1]
+    assert tokens.redefinir_com_token(tok, "senha-do-convidado-1") == u.id
+    assert convites.estado(u.id)["estado"] == "aceito"
+    relogio.ir(500 * 3600)
+    assert convites.estado(u.id)["estado"] == "aceito"
+
+
+def test_estado_tem_os_campos_do_contrato():
+    u = _convidado()
+    assert set(convites.estado(u.id)) >= {"estado", "enviado_em", "tentativas", "ultimo_erro"}
+
+
+def test_estados_em_lote(correio):
+    a, b = _convidado("l1@teste.local"), _convidado("l2@teste.local")
+    convites.enviar(a)
+    st = convites.estados([a.id, b.id])
+    assert st[a.id]["estado"] == "enviado" and st[b.id]["estado"] == "nenhum"
+    assert convites.estados([]) == {}
+
+
+# ── recuperação em segundo plano ─────────────────────────────────────────
+def test_enviar_recuperacao_cria_token_e_manda_o_email(correio):
+    u = usuarios.criar("rec@teste.local", "Rec", senha="senha-antiga-123")
+    convites.enviar_recuperacao(u)
+    assert len(correio.enviados) == 1
+    tok = correio.tokens()[0]
+    with db.read() as c:
+        assert c.execute("SELECT tipo FROM tokens_senha").fetchone()[0] == "recuperacao"
+    assert "convite=1" not in correio.enviados[0]["text"]
+    assert tokens.redefinir_com_token(tok, "senha-nova-12345") == u.id
+
+
+def test_enviar_recuperacao_nunca_levanta(correio, monkeypatch):
+    def quebra(*a, **k):
+        raise RuntimeError("falhou no meio")
+    monkeypatch.setattr(requests, "post", quebra)
+    u = usuarios.criar("rec2@teste.local")
+    convites.enviar_recuperacao(u)          # não pode levantar: roda fora da requisição
+
+
+def test_enviar_nunca_levanta(correio, monkeypatch):
+    def quebra(*a, **k):
+        raise RuntimeError("falhou no meio")
+    monkeypatch.setattr(requests, "post", quebra)
+    r = convites.enviar(_convidado())
+    assert r.ok is False
+
+
+def test_disparar_roda_a_tarefa_em_thread():
+    # disparar real (sem o dublê do autouse): roda fora da requisição, em thread
+    # daemon — a resposta do "esqueci" não espera o envio (tempo não vira oráculo).
+    import threading
+    feito = threading.Event()
+    quem = []
+
+    def tarefa():
+        quem.append(threading.current_thread())
+        feito.set()
+    _DISPARAR_REAL(tarefa)
+    assert feito.wait(5)
+    assert quem[0] is not threading.current_thread() and quem[0].daemon

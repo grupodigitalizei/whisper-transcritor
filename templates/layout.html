@@ -16,6 +16,19 @@
     })();
   </script>
   <link rel="stylesheet" href="{{ asset('style.css') }}" />
+  <style>
+    /* Nome na caixa de sessão vira link para Minha conta. Fica aqui (e não em
+       style.css) porque é a única regra nova que TODA página logada precisa. */
+    .session-link { display:block; color:inherit; text-decoration:none;
+      border-radius:var(--r-sm); padding:2px 4px; margin:-2px -4px; }
+    .session-link .session-role, .session-link .session-hint { display:block; }
+    /* "Administrador" em caixa alta não cabe ao lado dos dois botões e passava
+       por baixo do ícone de tema; em caixa normal cabe, e corta com reticências. */
+    .session-link .session-hint { text-transform:none; letter-spacing:0;
+      white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .session-link:hover .session-role { color:var(--blue); text-decoration:underline; }
+    .session-link:focus-visible { outline:3px solid var(--blue); outline-offset:1px; }
+  </style>
 {% block head %}{% endblock %}
 </head>
 <body data-page="{{ page }}" data-role="{{ role }}">
@@ -35,14 +48,22 @@
     </div>
 
     <nav class="app-nav" aria-label="Seções">
+{# paginas_permitidas: frozenset de ids de página liberados para quem está
+   logado (módulos da conta), ou None = todas (testes, chave de API). O menu
+   só esconde; quem barra de verdade é o middleware (303 na página, 403 na API).
+   Grupo sem nenhum item liberado some inteiro — senão sobra o rótulo solto. #}
+{% set _menu_livre = paginas_permitidas is not defined or paginas_permitidas is none %}
 {% for grp in nav %}
+{% set _itens = grp['items'] if _menu_livre else (grp['items'] | selectattr('page', 'in', paginas_permitidas) | list) %}
+{% if _itens %}
       <div class="nav-group-label{% if grp.empty_for_public %} group-empty-for-public{% endif %}" aria-hidden="true">{{ grp.label }}</div>
-{% for it in grp['items'] %}
+{% for it in _itens %}
       <a href="{{ it.href }}" id="main-tab-{{ it.tab }}" class="app-nav-item{% if it.admin_only %} admin-only{% endif %}"{% if it.page == page %} aria-current="page"{% endif %}>
         {{ it.icon }}
         {{ it.label }}
       </a>
 {% endfor %}
+{% endif %}
 {% endfor %}
       <button type="button" class="app-nav-item admin-only" onclick="openSettings()">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -65,13 +86,16 @@
       </div>
     </aside>
 
-    <!-- Identidade da sessão + sair -->
+    <!-- Identidade da sessão + sair. Já vem preenchida do servidor quando há
+         `usuario` (sem piscar "Carregando..."); loadSession() confirma depois.
+         O Jinja daqui roda com autoescape desligado: todo dado de pessoa
+         passa por |e. -->
     <div class="session-box" id="session-box">
-      <div class="session-avatar" id="session-avatar" aria-hidden="true">—</div>
-      <div class="session-info">
-        <div class="session-role" id="session-role">Carregando...</div>
-        <div class="session-hint" id="session-hint"></div>
-      </div>
+      <div class="session-avatar" id="session-avatar" aria-hidden="true">{% if usuario %}{{ usuario.iniciais | e }}{% else %}—{% endif %}</div>
+      <a class="session-info session-link" href="/conta" title="Abrir Minha conta"{% if page == 'conta' %} aria-current="page"{% endif %}>
+        <span class="session-role" id="session-role">{% if usuario %}{{ (usuario.nome or usuario.email) | e }}{% else %}Carregando...{% endif %}</span>
+        <span class="session-hint" id="session-hint">{% if usuario %}{{ 'Administrador' if usuario.is_admin else 'Equipe' }}{% endif %}</span>
+      </a>
       <button type="button" class="session-logout" id="theme-toggle" onclick="toggleTheme()" aria-label="Alternar tema claro/escuro" title="Tema claro/escuro">
         <span id="theme-icon" aria-hidden="true"></span>
       </button>
@@ -603,19 +627,21 @@
         <div id="car-settings-status" class="car-settings-status" role="status" aria-live="polite">Verificando…</div>
       </div>
 
-      <!-- ── ÁREA PÚBLICA ── só o admin enxerga este bloco ── -->
+      <!-- ── ÁREA PÚBLICA ── só o admin enxerga este bloco ──
+           As senhas compartilhadas saíram: cada pessoa tem conta própria, e
+           acessos, convites e sessões se gerenciam em Admin > Usuários. -->
       <div class="pub-section admin-only">
         <div class="pub-section-title">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
           Área Pública (funcionários)
         </div>
         <p class="pub-section-sub">
-          Quem entra com a senha de funcionário só vê o que você marcou como
+          Quem entra com uma conta da equipe só vê o que você marcou como
           <strong>Público</strong>. Todo o resto do seu acervo continua invisível para eles.
         </p>
 
         <div class="pub-stat" id="pub-stat">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
           <span id="pub-stat-text">—</span>
         </div>
 
@@ -633,36 +659,14 @@
           depois que o túnel estiver no ar.
         </p>
 
-        <div class="pub-msg" id="pub-msg"></div>
+        <div class="pub-msg" id="pub-msg" role="status" aria-live="polite"></div>
 
-        <div class="pub-row">
-          <div class="field">
-            <label for="pub-pw-public">Senha dos funcionários</label>
-            <input type="text" id="pub-pw-public" class="pub-input" placeholder="nova senha (mín. 8 caracteres)"
-                   autocomplete="off" spellcheck="false" />
-            <input type="text" id="pub-pw-public-confirm" class="pub-input" placeholder="repita a nova senha"
-                   autocomplete="off" spellcheck="false" style="margin-top:6px" aria-label="Repita a senha dos funcionários" />
-          </div>
-          <button type="button" class="btn btn-secondary" onclick="changePassword('public')">Trocar</button>
-        </div>
-
-        <div class="pub-row">
-          <div class="field">
-            <label for="pub-pw-admin">Sua senha de admin</label>
-            <input type="text" id="pub-pw-admin" class="pub-input" placeholder="nova senha (mín. 8 caracteres)"
-                   autocomplete="off" spellcheck="false" />
-            <input type="text" id="pub-pw-admin-confirm" class="pub-input" placeholder="repita a nova senha"
-                   autocomplete="off" spellcheck="false" style="margin-top:6px" aria-label="Repita sua senha de admin" />
-          </div>
-          <button type="button" class="btn btn-secondary" onclick="changePassword('admin')">Trocar</button>
-        </div>
-
-        <button type="button" class="btn btn-secondary" style="width:100%" onclick="revokePublicSessions()">
-          Desconectar todos os funcionários agora
-        </button>
+        <a class="btn btn-secondary" href="/admin/usuarios" style="width:100%;text-decoration:none">
+          Gerenciar usuários e acessos
+        </a>
         <p style="font-size:11.5px;color:var(--slate-500);margin-top:8px;line-height:1.5">
-          Trocar a senha também derruba todas as sessões abertas daquele acesso —
-          é assim que você revoga o acesso de quem saiu da empresa.
+          Crie ou convide as contas da equipe, escolha quais módulos cada pessoa vê e
+          encerre as sessões de quem saiu da empresa.
         </p>
       </div>
     </div>

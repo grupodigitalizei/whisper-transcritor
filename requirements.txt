@@ -60,5 +60,10 @@ cryptography==50.0.2
 cffi==2.1.1
 pycparser==3.11
 
+# Login com contas: QR code do cadastro da verificação em duas etapas (2FA).
+# Opcional — sem ele a tela mostra o segredo para digitar no aplicativo
+# autenticador (contas/qr.py devolve None). Python puro, sem dependência.
+segno==1.6.6
+
 # Dev/test only
 pytest==9.1.1

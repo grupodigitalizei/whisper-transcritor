@@ -1,18 +1,31 @@
-"""Proteções da suíte para os dados reais do app (.whisper_data/carousels e /videos).
+"""Proteções da suíte para os dados reais do app (.whisper_data/carousels, /videos e /contas).
 
 Jobs de carrossel rodam em threads. Se um teste terminar com um job ainda rodando, a
 fixture devolve o caminho de dados para o real e o job grava lá. Por isso:
   • depois de cada teste, espera os jobs de carrossel terminarem;
   • no fim da sessão, falha se algo novo apareceu na pasta real.
+
+Contas (login): cada teste ganha um banco de contas e uma chave de cifra próprios, em
+pasta temporária. Sem isso, um teste que cria usuário ou abre sessão gravaria no
+`.whisper_data/contas/contas.db` de verdade — e um teste veria as contas do outro (a
+trava por e-mail, por exemplo, vazaria de um teste para o seguinte).
 """
 import os
+import sys
 import time
 
 import pytest
 
-_DADOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".whisper_data")
+_RAIZ = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+# `import contas` (e auth, apikeys…) vivem na raiz do repo; vários testes já faziam este
+# insert por conta própria, mas a fixture abaixo precisa dele antes de qualquer um.
+if _RAIZ not in sys.path:
+    sys.path.insert(0, _RAIZ)
+
+_DADOS = os.path.join(_RAIZ, ".whisper_data")
 _REAL = os.path.join(_DADOS, "carousels")
 _REAL_VIDEOS = os.path.join(_DADOS, "videos")
+_REAL_CONTAS = os.path.join(_DADOS, "contas")
 
 
 def _listar(pasta=_REAL):
@@ -22,18 +35,25 @@ def _listar(pasta=_REAL):
         return set()
 
 
-def _assinatura_videos():
-    """Nome, tamanho e mtime de tudo em .whisper_data/videos (banco e mídia)."""
-    out = set()
-    for raiz, _dirs, arquivos in os.walk(_REAL_VIDEOS):
+def _assinatura(pasta, com_pasta=False):
+    """Nome, tamanho e mtime de tudo na pasta (banco e mídia). Com `com_pasta`, a
+    existência da própria pasta entra na assinatura: `contas.db.base_dir()` cria a pasta
+    ao ser chamado, então "a suíte criou .whisper_data/contas" (mesmo vazia) já é o sinal
+    de que o isolamento falhou."""
+    out = {("<pasta existe>", os.path.isdir(pasta), 0)} if com_pasta else set()
+    for raiz, _dirs, arquivos in os.walk(pasta):
         for f in arquivos:
             p = os.path.join(raiz, f)
             try:
                 st = os.stat(p)
             except OSError:
                 continue
-            out.add((os.path.relpath(p, _REAL_VIDEOS), st.st_size, st.st_mtime))
+            out.add((os.path.relpath(p, pasta), st.st_size, st.st_mtime))
     return out
+
+
+def _assinatura_videos():
+    return _assinatura(_REAL_VIDEOS)
 
 
 def _esperar_jobs(timeout=20.0):
@@ -50,6 +70,47 @@ def _esperar_jobs(timeout=20.0):
         time.sleep(0.05)
 
 
+def _modulo_de_contas(nome):
+    """`contas.<nome>` ou None enquanto esse módulo ainda não existe.
+
+    Só a ausência do PRÓPRIO módulo é tolerada (assim a suíte antiga roda enquanto os
+    blocos de produção não chegam), e cada um é isolado por conta própria: se `db` já
+    existe e `cripto` não, o banco continua isolado. Qualquer outro erro de import —
+    sintaxe, dependência quebrada dentro de contas — sobe e derruba o teste, em vez de
+    deixar a suíte rodar sem isolamento e gravar no banco real."""
+    import importlib
+    try:
+        return importlib.import_module(f"contas.{nome}")
+    except ModuleNotFoundError as e:
+        if e.name in ("contas", f"contas.{nome}"):
+            return None
+        raise
+
+
+@pytest.fixture(autouse=True)
+def _contas_isoladas(tmp_path_factory):
+    db = _modulo_de_contas("db")
+    cripto = _modulo_de_contas("cripto")
+    if db is None and cripto is None:
+        yield
+        return
+    pasta = tmp_path_factory.mktemp("contas_iso")
+    if db is not None:
+        db.set_base_dir(str(pasta / "contas"))
+    if cripto is not None:
+        cripto.set_key_path(str(pasta / ".k"))
+    try:
+        yield
+    finally:
+        # Volta ao padrão (None) mesmo se o teste falhou: o próximo teste reaplica o tmp,
+        # e qualquer gravação fora desta fixture cai no padrão, que a guarda de sessão
+        # abaixo pega.
+        if db is not None:
+            db.set_base_dir(None)
+        if cripto is not None:
+            cripto.set_key_path(None)
+
+
 @pytest.fixture(autouse=True)
 def _jobs_terminam_antes_do_teardown():
     yield
@@ -60,9 +121,12 @@ def _jobs_terminam_antes_do_teardown():
 def _dados_reais_intocados():
     antes = _listar()
     antes_videos = _assinatura_videos()
+    antes_contas = _assinatura(_REAL_CONTAS, com_pasta=True)
     yield
     _esperar_jobs()
     novos = _listar() - antes
     assert not novos, f"a suíte gravou na pasta real de carrosséis: {sorted(novos)}"
     mudou = _assinatura_videos() ^ antes_videos
     assert not mudou, f"a suíte mexeu na pasta real de Vídeos salvos: {sorted(mudou)[:5]}"
+    mudou = _assinatura(_REAL_CONTAS, com_pasta=True) ^ antes_contas
+    assert not mudou, f"a suíte mexeu na pasta real de contas (login): {sorted(mudou)[:5]}"

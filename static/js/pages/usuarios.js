@@ -1,0 +1,663 @@
+// ═══════════════════════════════════════════════════════════════
+//  ADMIN > USUÁRIOS — contas, módulos, convites, sessões e auditoria
+// ═══════════════════════════════════════════════════════════════
+// Tela só do administrador. Quem decide é o servidor: o menu esconde, o
+// middleware redireciona a equipe e /api/contas/admin/* responde 403 (não
+// admin) ou 409 precisa_2fa (admin sem verificação em duas etapas). Aqui só
+// se mostra o que veio e se explica o caminho quando a resposta é "não".
+//
+// Dados: GET /api/contas/admin/usuarios → {usuarios, modulos, email_configurado, eu}.
+// Todo texto vindo do servidor ou digitado por alguém passa por esc() antes de
+// virar HTML (nome é texto livre). Nenhum link de convite ou de senha passa por
+// esta tela: sem e-mail configurado, o link sai só pela CLI, no terminal do
+// servidor (contrato §7.4).
+//
+// Nomes de topo com "Usuario(s)"/"_usr": common.js e esta página dividem o
+// escopo global (tests/test_paginas.py barra repetição).
+
+let _usrDados = null;         // última resposta de GET /api/contas/admin/usuarios
+let _usrAlvo = null;          // usuário do modal aberto (módulos, 2FA, remover)
+let _usrAud = { itens: [], proximo: null, carregada: false, ocupado: false };
+let _usrOcupado = false;
+
+const _USR_CONVITE = {
+  nenhum:   { texto: '—',        classe: '' },
+  enviado:  { texto: 'Enviado',  classe: ' is-wait' },
+  expirado: { texto: 'Expirado', classe: ' is-off' },
+  falhou:   { texto: 'Falhou',   classe: ' is-off' },
+  aceito:   { texto: 'Aceito',   classe: ' is-on' },
+};
+
+const _USR_SEM_EMAIL = 'O e-mail não está configurado neste servidor: gere o link no terminal: '
+  + 'python -m contas.cli convite <e-mail>';
+
+// Ícones do menu de ações (miolo de SVG 24x24, como _DIALOG_ICONS do common.js).
+const _USR_ICONES = {
+  nome:    '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>',
+  modulos: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>',
+  admin:   '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+  ativo:   '<circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>',
+  convite: '<path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/>',
+  sessoes: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+  dois:    '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
+  remover: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/>',
+};
+
+// ── utilidades ─────────────────────────────────────────────────
+function _usrEl(id) { return document.getElementById(id); }
+
+function _usrMsg(id, texto, tipo) {
+  const el = _usrEl(id);
+  if (!el) return;
+  el.textContent = texto || '';
+  el.className = 'pub-msg' + (texto ? ' is-' + (tipo || 'ok') : '');
+}
+
+// Devolve {ok, status, data}; nunca levanta. 401 = sessão acabou → login.
+async function _usrApi(metodo, url, corpo) {
+  const opts = { method: metodo, cache: 'no-store' };
+  if (corpo !== undefined) {
+    opts.headers = { 'Content-Type': 'application/json' };
+    opts.body = JSON.stringify(corpo);
+  }
+  try {
+    const r = await fetch(url, opts);
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 401) window.location.replace('/login');
+    return { ok: r.ok, status: r.status, data: d || {} };
+  } catch {
+    return { ok: false, status: 0, data: { detail: 'Erro de rede. Confira a conexão e tente de novo.' } };
+  }
+}
+
+function _usrErro(r, alternativa) {
+  return (r && r.data && typeof r.data.detail === 'string' && r.data.detail) || alternativa;
+}
+
+// 403/409 de QUALQUER chamada desta tela viram o estado vazio com a explicação
+// do servidor (ex.: o 2FA do admin foi desligado em outra aba no meio do uso).
+function _usrTratarBloqueio(r) {
+  if (r.status === 409 && r.data && r.data.precisa_2fa) {
+    _usrMostrarBloqueio('Ative a verificação em duas etapas',
+      _usrErro(r, 'Ative a verificação em duas etapas em Minha conta para administrar usuários.'), true);
+    return true;
+  }
+  if (r.status === 403 && !String(r.data.detail || '').includes('CSRF')) {
+    _usrMostrarBloqueio('Sem acesso', _usrErro(r, 'Apenas o administrador pode fazer isso.'), false);
+    return true;
+  }
+  return false;
+}
+
+function _usrMostrarBloqueio(titulo, texto, comBotao) {
+  _usrEl('usr-bloqueio-titulo').textContent = titulo;
+  _usrEl('usr-bloqueio-texto').textContent = texto;
+  _usrEl('usr-bloqueio-acao').hidden = !comBotao;
+  _usrEl('usr-bloqueio').hidden = false;
+  _usrEl('usr-topo').hidden = true;
+  _usrEl('usr-painel-lista').hidden = true;
+  _usrEl('usr-painel-auditoria').hidden = true;
+  _usrMsg('usr-msg', '', '');
+  for (const id of ['usr-novo-overlay', 'usr-modulos-overlay', 'usr-senha-overlay', 'usr-remover-overlay']) {
+    if (_usrEl(id) && _usrEl(id).classList.contains('open')) fecharModalUsuarios(id);
+  }
+  if (comBotao) setTimeout(() => _usrEl('usr-bloqueio-acao').focus(), 30);
+}
+
+function _usrQuando(ts) {
+  if (!ts) return 'nunca';
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+}
+
+function _usrRotulo(u) { return (u && (u.nome || u.email)) || ''; }
+
+function _usrPorId(id) {
+  const lista = (_usrDados && _usrDados.usuarios) || [];
+  return lista.find(u => String(u.id) === String(id)) || null;
+}
+
+function _usrCatalogo() { return (_usrDados && Array.isArray(_usrDados.modulos)) ? _usrDados.modulos : []; }
+
+function alternarSenhaUsuarios(btn) {
+  const campo = _usrEl(btn.getAttribute('aria-controls'));
+  if (!campo) return;
+  const mostrar = campo.type === 'password';
+  campo.type = mostrar ? 'text' : 'password';
+  btn.setAttribute('aria-label', mostrar ? 'Ocultar senha' : 'Mostrar senha');
+  btn.title = mostrar ? 'Ocultar senha' : 'Mostrar senha';
+  btn.classList.toggle('is-on', mostrar);
+}
+
+// ── modais ─────────────────────────────────────────────────────
+function _usrAbrirModal(id, focoId) {
+  const ov = _usrEl(id);
+  if (!ov) return;
+  ov.classList.add('open');
+  document.body.style.overflow = 'hidden';
+  attachFocusTrap(id);
+  setTimeout(() => { const f = _usrEl(focoId); if (f) f.focus(); }, 60);
+}
+
+function fecharModalUsuarios(id) {
+  const ov = _usrEl(id);
+  if (!ov || !ov.classList.contains('open')) return;
+  ov.classList.remove('open');
+  document.body.style.overflow = '';
+  // Senha digitada não fica esperando no DOM do modal fechado.
+  ov.querySelectorAll('input[type="password"], .ct-input-senha').forEach(c => { c.value = ''; c.type = 'password'; });
+  ov.querySelectorAll('.login-eye.is-on').forEach(b => { b.classList.remove('is-on'); b.setAttribute('aria-label', 'Mostrar senha'); });
+  detachFocusTrap(id);
+  _usrAlvo = null;
+}
+
+function teclaModalUsuarios(ev, id) {
+  if (ev.key !== 'Escape') return;
+  ev.stopPropagation();
+  fecharModalUsuarios(id);
+}
+
+// ── abas (Usuários | Auditoria) ────────────────────────────────
+function abrirAbaUsuarios(aba) {
+  const lista = aba !== 'auditoria';
+  const tL = _usrEl('usr-tab-lista');
+  const tA = _usrEl('usr-tab-auditoria');
+  tL.setAttribute('aria-selected', String(lista)); tL.tabIndex = lista ? 0 : -1;
+  tA.setAttribute('aria-selected', String(!lista)); tA.tabIndex = lista ? -1 : 0;
+  _usrEl('usr-painel-lista').hidden = !lista;
+  _usrEl('usr-painel-auditoria').hidden = lista;
+  if (!lista && !_usrAud.carregada) carregarAuditoria();
+}
+
+function teclaAbaUsuarios(ev) {
+  const ordem = ['usr-tab-lista', 'usr-tab-auditoria'];
+  const i = ordem.indexOf(ev.currentTarget.id);
+  let j = null;
+  if (ev.key === 'ArrowRight') j = (i + 1) % ordem.length;
+  else if (ev.key === 'ArrowLeft') j = (i - 1 + ordem.length) % ordem.length;
+  else if (ev.key === 'Home') j = 0;
+  else if (ev.key === 'End') j = ordem.length - 1;
+  if (j === null) return;
+  ev.preventDefault();
+  abrirAbaUsuarios(j === 1 ? 'auditoria' : 'lista');
+  _usrEl(ordem[j]).focus();
+}
+
+// ── lista ──────────────────────────────────────────────────────
+async function carregarUsuarios() {
+  const r = await _usrApi('GET', '/api/contas/admin/usuarios');
+  if (r.status === 401) return;
+  if (!r.ok) {
+    if (_usrTratarBloqueio(r)) return;
+    _usrEl('usr-corpo').innerHTML = '';
+    _usrMsg('usr-msg', _usrErro(r, 'Não foi possível carregar os usuários.'), 'error');
+    return;
+  }
+  _usrDados = r.data || {};
+  _usrEl('usr-bloqueio').hidden = true;
+  _usrEl('usr-topo').hidden = false;
+  if (_usrEl('usr-tab-lista').getAttribute('aria-selected') === 'true') _usrEl('usr-painel-lista').hidden = false;
+  _usrEl('usr-novo-btn').disabled = false;
+  _usrEl('usr-sem-email').hidden = !!_usrDados.email_configurado;
+  _usrRenderLista();
+}
+
+function _usrCelula(rotulo, html, classe) {
+  return `<td data-rotulo="${esc(rotulo)}"${classe ? ` class="${classe}"` : ''}>${html}</td>`;
+}
+
+function _usrRenderLista() {
+  const corpo = _usrEl('usr-corpo');
+  const lista = (_usrDados && Array.isArray(_usrDados.usuarios)) ? _usrDados.usuarios : [];
+  const eu = _usrDados ? _usrDados.eu : null;
+  const cont = _usrEl('usr-contagem');
+  if (cont) cont.textContent = lista.length ? `(${lista.length})` : '';
+  if (!lista.length) {
+    corpo.innerHTML = '<tr><td colspan="8"><div class="subs-empty"><div class="subs-empty-title">Nenhuma conta ainda</div>'
+      + '<p class="subs-empty-text">Clique em Novo usuário para criar a primeira conta da equipe.</p></div></td></tr>';
+    return;
+  }
+  corpo.innerHTML = lista.map(u => {
+    const ehEu = String(u.id) === String(eu);
+    const conv = (u.convite && u.convite.estado) || 'nenhum';
+    let cv = _USR_CONVITE[conv] || _USR_CONVITE.nenhum;
+    let cvTexto = cv.texto;
+    if (conv === 'nenhum' && !u.tem_senha) cvTexto = 'Sem senha ainda';
+    if (conv === 'enviado' && u.convite && u.convite.enviado_em) cvTexto = `Enviado ${_usrQuando(u.convite.enviado_em)}`;
+    const cvTitulo = conv === 'falhou' && u.convite && u.convite.ultimo_erro ? ` title="${esc(u.convite.ultimo_erro)}"` : '';
+    const pessoa = `<div class="usr-nome">${esc(u.nome || 'Sem nome')}${ehEu ? '<span class="usr-eu">(você)</span>' : ''}</div>`
+      + `<div class="usr-email">${esc(u.email || '')}</div>`;
+    return `<tr class="${u.ativo ? '' : 'is-inativo'}">
+      ${_usrCelula('Pessoa', pessoa, 'usr-col-pessoa')}
+      ${_usrCelula('Papel', `<span class="integ-pill${u.is_admin ? ' is-on' : ''}">${u.is_admin ? 'Administrador' : 'Equipe'}</span>`)}
+      ${_usrCelula('Situação', `<span class="integ-pill${u.ativo ? ' is-on' : ' is-off'}">${u.ativo ? 'Ativa' : 'Desativada'}</span>`)}
+      ${_usrCelula('2FA', u.totp_ativo ? '<span class="integ-pill is-on">Ativa</span>' : '<span class="integ-pill">Desligada</span>')}
+      ${_usrCelula('Convite', `<span class="integ-pill${cv.classe}"${cvTitulo}>${esc(cvTexto)}</span>`)}
+      ${_usrCelula('Último login', esc(_usrQuando(u.ultimo_login_em)))}
+      ${_usrCelula('Sessões', esc(String(Number(u.sessoes_ativas || 0))))}
+      ${_usrCelula('Ações', `<button type="button" class="btn btn-ghost" data-uid="${esc(String(u.id))}"
+          aria-label="Ações para ${esc(_usrRotulo(u))}" aria-haspopup="dialog" onclick="acoesUsuario(this)">Ações</button>`)}
+    </tr>`;
+  }).join('');
+}
+
+// ── ações por linha ────────────────────────────────────────────
+// Menu em diálogo (showChoice do common.js) em vez de dropdown: no celular é
+// uma folha de botões grandes, e cada item já diz o que acontece.
+async function acoesUsuario(btn) {
+  const u = _usrPorId(btn && btn.dataset ? btn.dataset.uid : '');
+  if (!u || _usrOcupado) return;
+  const ehEu = String(u.id) === String(_usrDados.eu);
+  const opcoes = [];
+  opcoes.push({ value: 'nome', label: 'Editar nome', icon: _USR_ICONES.nome });
+  if (!u.is_admin) {
+    const n = Array.isArray(u.modulos) ? u.modulos.length : 0;
+    opcoes.push({ value: 'modulos', label: 'Editar módulos', icon: _USR_ICONES.modulos,
+      description: n === 1 ? '1 módulo liberado' : `${n} módulos liberados` });
+  }
+  if (!ehEu) {
+    opcoes.push(u.is_admin
+      ? { value: 'admin', label: 'Remover administrador', icon: _USR_ICONES.admin, description: 'Passa a ser da equipe' }
+      : { value: 'admin', label: 'Tornar administrador', icon: _USR_ICONES.admin, description: 'Vê e administra tudo' });
+    opcoes.push(u.ativo
+      ? { value: 'ativo', label: 'Desativar conta', icon: _USR_ICONES.ativo, danger: true, description: 'Não entra mais; as sessões caem agora' }
+      : { value: 'ativo', label: 'Reativar conta', icon: _USR_ICONES.ativo, description: 'Volta a poder entrar' });
+  }
+  if (!u.tem_senha) {
+    const jaFoi = u.convite && u.convite.estado && u.convite.estado !== 'nenhum';
+    opcoes.push({ value: 'convite', label: jaFoi ? 'Reenviar convite' : 'Enviar convite', icon: _USR_ICONES.convite,
+      description: _usrDados.email_configurado ? 'Por e-mail, com link para criar a senha' : 'E-mail não configurado: link pelo terminal' });
+  }
+  if (Number(u.sessoes_ativas || 0) > 0 && !ehEu) {
+    opcoes.push({ value: 'sessoes', label: 'Encerrar sessões', icon: _USR_ICONES.sessoes,
+      description: `${u.sessoes_ativas} ${Number(u.sessoes_ativas) === 1 ? 'sessão ativa' : 'sessões ativas'}` });
+  }
+  if (u.totp_ativo && !ehEu) {
+    opcoes.push({ value: 'dois', label: 'Desligar verificação em duas etapas', icon: _USR_ICONES.dois, danger: true,
+      description: 'Para quem perdeu o telefone e os códigos' });
+  }
+  if (!ehEu) opcoes.push({ value: 'remover', label: 'Remover conta', icon: _USR_ICONES.remover, danger: true });
+
+  const escolha = await showChoice({
+    title: _usrRotulo(u),
+    message: ehEu ? 'Esta é a sua conta. Senha, 2FA e sessões próprias ficam em Minha conta.' : (u.email || ''),
+    choices: opcoes,
+    iconKind: 'edit',
+  });
+  if (!escolha) return;
+  if (escolha === 'nome') return _usrEditarNome(u);
+  if (escolha === 'modulos') return _usrAbrirModulos(u);
+  if (escolha === 'admin') return _usrAlternarAdmin(u);
+  if (escolha === 'ativo') return _usrAlternarAtivo(u);
+  if (escolha === 'convite') return _usrConvite(u);
+  if (escolha === 'sessoes') return _usrEncerrarSessoes(u);
+  if (escolha === 'dois') return _usrAbrirDesligar2fa(u);
+  if (escolha === 'remover') return _usrAbrirRemover(u);
+}
+
+// Depois de qualquer ação, a linha é relida do servidor (sessões, convite e
+// 2FA mudam como efeito colateral — desativar derruba sessões, por exemplo).
+async function _usrDepois(r, textoOk) {
+  if (!r.ok) {
+    if (_usrTratarBloqueio(r)) return false;
+    showToast(_usrErro(r, 'Não foi possível concluir.'), 'error');
+    return false;
+  }
+  if (textoOk) showToast(textoOk, 'success');
+  await carregarUsuarios();
+  return true;
+}
+
+async function _usrPatch(u, corpo) {
+  return _usrApi('PATCH', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}`, corpo);
+}
+
+async function _usrEditarNome(u) {
+  const nome = await showPrompt({
+    title: 'Editar nome',
+    message: u.email || '',
+    initialValue: u.nome || '',
+    placeholder: 'Nome da pessoa',
+    confirmText: 'Salvar',
+    validator: (v) => (String(v || '').trim().length > 120 ? 'O nome pode ter até 120 caracteres.' : null),
+  });
+  if (nome === null) return;
+  await _usrDepois(await _usrPatch(u, { nome: String(nome).trim() }), 'Nome salvo.');
+}
+
+async function _usrAlternarAdmin(u) {
+  const tornar = !u.is_admin;
+  const ok = await showConfirm({
+    title: tornar ? 'Tornar administrador' : 'Remover administrador',
+    message: tornar
+      ? `${_usrRotulo(u)} passa a ver e administrar tudo, inclusive esta tela e o acervo privado. `
+        + 'Para gerenciar usuários, vai precisar ativar a verificação em duas etapas.'
+      : `${_usrRotulo(u)} volta a ser da equipe: vê só os módulos liberados e, no acervo, só o que é Público.`,
+    confirmText: tornar ? 'Tornar administrador' : 'Remover administrador',
+    danger: !tornar,
+  });
+  if (!ok) return;
+  await _usrDepois(await _usrPatch(u, { is_admin: tornar }),
+    tornar ? `${_usrRotulo(u)} agora é administrador.` : `${_usrRotulo(u)} agora é da equipe.`);
+}
+
+async function _usrAlternarAtivo(u) {
+  const desativar = !!u.ativo;
+  const ok = await showConfirm({
+    title: desativar ? 'Desativar conta' : 'Reativar conta',
+    message: desativar
+      ? `${_usrRotulo(u)} não consegue mais entrar, e as sessões abertas caem agora. A conta e o histórico ficam guardados; dá para reativar depois.`
+      : `${_usrRotulo(u)} volta a poder entrar com a senha que já tinha.`,
+    confirmText: desativar ? 'Desativar' : 'Reativar',
+    danger: desativar,
+  });
+  if (!ok) return;
+  await _usrDepois(await _usrPatch(u, { ativo: !desativar }),
+    desativar ? 'Conta desativada. As sessões dela foram encerradas.' : 'Conta reativada.');
+}
+
+async function _usrConvite(u) {
+  if (!_usrDados.email_configurado) {
+    await showAlert({
+      title: 'E-mail não configurado',
+      message: `Este servidor não manda e-mail. Gere o link no terminal do servidor e entregue à pessoa pelo canal de sempre: python -m contas.cli convite ${u.email}`,
+      iconKind: 'info',
+    });
+    return;
+  }
+  _usrOcupado = true;
+  const r = await _usrApi('POST', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/convite`);
+  _usrOcupado = false;
+  if (!r.ok) {
+    if (_usrTratarBloqueio(r)) return;
+    showToast(_usrErro(r, 'Não foi possível enviar o convite.'), 'error');
+    return;
+  }
+  // 200 mesmo quando o convite não saiu: a mensagem do servidor diz por quê
+  // (teto por hora, falha do Resend).
+  const d = r.data || {};
+  showToast(d.mensagem || (d.ok ? 'Convite enviado.' : 'O convite não saiu.'), d.ok ? 'success' : 'error');
+  await carregarUsuarios();
+}
+
+async function _usrEncerrarSessoes(u) {
+  const ok = await showConfirm({
+    title: 'Encerrar sessões',
+    message: `${_usrRotulo(u)} vai precisar entrar de novo em todos os aparelhos. A senha continua a mesma.`,
+    confirmText: 'Encerrar sessões',
+    danger: true,
+  });
+  if (!ok) return;
+  const r = await _usrApi('POST', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/sessoes/encerrar`);
+  const n = Number((r.data && r.data.encerradas) || 0);
+  await _usrDepois(r, n === 1 ? '1 sessão encerrada.' : `${n} sessões encerradas.`);
+}
+
+// ── módulos ────────────────────────────────────────────────────
+// Lista de checkboxes do catálogo. Os só-admin aparecem (para o admin saber
+// que existem) mas desmarcados e travados: o acesso a eles vem de ser
+// administrador, e marcar aqui não mudaria o que o servidor decide.
+function _usrHtmlModulos(prefixo, marcados) {
+  const sel = new Set(marcados || []);
+  return _usrCatalogo().map(m => {
+    const id = `${prefixo}-${m.chave}`;
+    if (m.so_admin) {
+      return `<label class="integ-check is-bloqueado" for="${esc(id)}">
+        <input type="checkbox" id="${esc(id)}" disabled />
+        <span>${esc(m.rotulo)} <span class="usr-so-admin">· só administrador</span></span></label>`;
+    }
+    return `<label class="integ-check" for="${esc(id)}">
+      <input type="checkbox" id="${esc(id)}" data-modulo="${esc(m.chave)}"${sel.has(m.chave) ? ' checked' : ''} />
+      <span>${esc(m.rotulo)}</span></label>`;
+  }).join('');
+}
+
+function _usrModulosMarcados(raizId) {
+  return Array.from(_usrEl(raizId).querySelectorAll('input[data-modulo]:checked')).map(c => c.dataset.modulo);
+}
+
+function _usrAbrirModulos(u) {
+  _usrAlvo = u;
+  _usrEl('usr-modulos-titulo').textContent = `Módulos de ${_usrRotulo(u)}`;
+  _usrEl('usr-modulos-texto').textContent = 'Marque as abas que esta pessoa vê. O que ficar desmarcado some do menu '
+    + 'e é recusado pelo servidor. Minha conta fica sempre disponível.';
+  _usrEl('usr-modulos-lista').innerHTML = _usrHtmlModulos('usr-mod', u.modulos || []);
+  _usrMsg('usr-modulos-msg', '', '');
+  const primeiro = _usrEl('usr-modulos-lista').querySelector('input[data-modulo]');
+  _usrAbrirModal('usr-modulos-overlay', primeiro ? primeiro.id : 'usr-modulos-salvar');
+}
+
+async function salvarModulosUsuario(ev) {
+  if (ev) ev.preventDefault();
+  const u = _usrAlvo;
+  if (!u || _usrOcupado) return;
+  const modulos = _usrModulosMarcados('usr-modulos-lista');
+  const btn = _usrEl('usr-modulos-salvar');
+  _usrOcupado = true; btn.disabled = true;
+  const r = await _usrApi('PUT', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/modulos`, { modulos });
+  _usrOcupado = false; btn.disabled = false;
+  if (!r.ok) {
+    if (_usrTratarBloqueio(r)) return;
+    _usrMsg('usr-modulos-msg', _usrErro(r, 'Não foi possível salvar os módulos.'), 'error');
+    return;
+  }
+  fecharModalUsuarios('usr-modulos-overlay');
+  showToast(modulos.length ? 'Módulos salvos. Valem a partir da próxima página que a pessoa abrir.'
+                           : 'Módulos salvos. Sem nenhum módulo, a pessoa vê só Minha conta.', 'success');
+  await carregarUsuarios();
+}
+
+// ── desligar o 2FA de outra pessoa ─────────────────────────────
+function _usrAbrirDesligar2fa(u) {
+  _usrAlvo = u;
+  _usrEl('usr-senha-texto').textContent = `${_usrRotulo(u)} volta a entrar só com a senha, e os códigos de `
+    + 'recuperação dela deixam de valer. Use quando a pessoa perdeu o telefone e os códigos. '
+    + 'Confirme com a SUA senha: uma sessão de administrador aberta e esquecida não pode bastar para isso.';
+  const me = (typeof _me === 'object' && _me && _me.usuario) ? _me.usuario.email : '';
+  document.querySelectorAll('.usr-usuario-oculto').forEach(c => { c.value = me || ''; });
+  _usrEl('usr-senha-campo').value = '';
+  _usrMsg('usr-senha-msg', '', '');
+  _usrAbrirModal('usr-senha-overlay', 'usr-senha-campo');
+}
+
+async function confirmarDesligar2faUsuario(ev) {
+  if (ev) ev.preventDefault();
+  const u = _usrAlvo;
+  if (!u || _usrOcupado) return;
+  const campo = _usrEl('usr-senha-campo');
+  if (!campo.value) { _usrMsg('usr-senha-msg', 'Digite sua senha para confirmar.', 'error'); campo.focus(); return; }
+  const btn = _usrEl('usr-senha-salvar');
+  _usrOcupado = true; btn.disabled = true;
+  const r = await _usrApi('POST', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/2fa/desligar`, { senha: campo.value });
+  _usrOcupado = false; btn.disabled = false;
+  campo.value = '';
+  if (!r.ok) {
+    // 403 aqui é senha errada (não "sem acesso"): fica no modal.
+    if (r.status === 409 && _usrTratarBloqueio(r)) return;
+    _usrMsg('usr-senha-msg', _usrErro(r, 'Não foi possível desligar a verificação.'), 'error');
+    campo.focus();
+    return;
+  }
+  const nome = _usrRotulo(u);
+  fecharModalUsuarios('usr-senha-overlay');
+  showToast(`Verificação em duas etapas de ${nome} desligada.`, 'success');
+  await carregarUsuarios();
+}
+
+// ── remover ────────────────────────────────────────────────────
+function _usrAbrirRemover(u) {
+  _usrAlvo = u;
+  _usrEl('usr-remover-texto').textContent = `A conta de ${_usrRotulo(u)} é apagada de vez, com as sessões, módulos `
+    + 'e códigos dela. O registro de auditoria fica. Se a ideia é só impedir a entrada, prefira Desativar — dá para desfazer.';
+  _usrEl('usr-remover-campo').value = '';
+  _usrEl('usr-remover-campo').placeholder = u.email || '';
+  _usrEl('usr-remover-salvar').disabled = true;
+  _usrMsg('usr-remover-msg', '', '');
+  _usrAbrirModal('usr-remover-overlay', 'usr-remover-campo');
+}
+
+function conferirRemoverUsuario() {
+  const u = _usrAlvo;
+  const v = (_usrEl('usr-remover-campo').value || '').trim().toLowerCase();
+  _usrEl('usr-remover-salvar').disabled = !(u && v && v === String(u.email || '').toLowerCase());
+}
+
+async function confirmarRemoverUsuario(ev) {
+  if (ev) ev.preventDefault();
+  const u = _usrAlvo;
+  conferirRemoverUsuario();
+  if (!u || _usrOcupado || _usrEl('usr-remover-salvar').disabled) {
+    if (u) _usrMsg('usr-remover-msg', 'Digite o e-mail exatamente como aparece na conta.', 'error');
+    return;
+  }
+  const btn = _usrEl('usr-remover-salvar');
+  _usrOcupado = true; btn.disabled = true;
+  const r = await _usrApi('DELETE', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}`);
+  _usrOcupado = false; btn.disabled = false;
+  if (!r.ok) {
+    if (_usrTratarBloqueio(r)) return;
+    _usrMsg('usr-remover-msg', _usrErro(r, 'Não foi possível remover a conta.'), 'error');
+    return;
+  }
+  const email = u.email;
+  fecharModalUsuarios('usr-remover-overlay');
+  showToast(`Conta de ${email} removida.`, 'success');
+  await carregarUsuarios();
+}
+
+// ── novo usuário ───────────────────────────────────────────────
+function abrirNovoUsuario() {
+  if (!_usrDados) return;
+  _usrEl('usr-novo-form').reset();
+  // Padrão: todos os concedíveis marcados — reproduz o acesso que a equipe
+  // tinha com a senha compartilhada (contas.modulos.PADRAO_NOVO_USUARIO).
+  const padrao = _usrCatalogo().filter(m => !m.so_admin).map(m => m.chave);
+  _usrEl('usr-novo-modulos-lista').innerHTML = _usrHtmlModulos('usr-novo-mod', padrao);
+  alternarAdminNovoUsuario();
+
+  const conv = _usrEl('usr-novo-convite');
+  const hint = _usrEl('usr-novo-convite-hint');
+  if (_usrDados.email_configurado) {
+    conv.disabled = false; conv.checked = true;
+    hint.textContent = 'A pessoa recebe um link para criar a própria senha. Sem o convite, você pode mandar depois pelo menu Ações.';
+  } else {
+    conv.disabled = true; conv.checked = false;
+    hint.textContent = _USR_SEM_EMAIL;
+  }
+  _usrEl('usr-novo-convite-rotulo').classList.toggle('is-bloqueado', conv.disabled);
+  _usrMsg('usr-novo-msg', '', '');
+  _usrAbrirModal('usr-novo-overlay', 'usr-novo-email');
+}
+
+function alternarAdminNovoUsuario() {
+  const admin = _usrEl('usr-novo-admin').checked;
+  const fs = _usrEl('usr-novo-modulos');
+  fs.disabled = admin;
+  _usrEl('usr-novo-modulos-hint').textContent = admin
+    ? 'Administrador vê todos os módulos — a lista não se aplica.'
+    : 'Os módulos "só administrador" ficam fora do alcance da equipe de propósito.';
+}
+
+async function criarUsuario(ev) {
+  if (ev) ev.preventDefault();
+  if (_usrOcupado || !_usrDados) return;
+  const campoEmail = _usrEl('usr-novo-email');
+  const email = (campoEmail.value || '').trim().toLowerCase();
+  const nome = (_usrEl('usr-novo-nome').value || '').trim();
+  const is_admin = _usrEl('usr-novo-admin').checked;
+  if (!email || !email.includes('@') || /\s/.test(email) || email.length > 254) {
+    _usrMsg('usr-novo-msg', 'Informe um e-mail válido.', 'error');
+    campoEmail.focus();
+    return;
+  }
+  const corpo = {
+    email, nome, is_admin,
+    enviar_convite: !!(_usrDados.email_configurado && _usrEl('usr-novo-convite').checked),
+  };
+  if (!is_admin) corpo.modulos = _usrModulosMarcados('usr-novo-modulos-lista');
+
+  const btn = _usrEl('usr-novo-salvar');
+  _usrOcupado = true; btn.disabled = true; btn.textContent = 'Criando…';
+  const r = await _usrApi('POST', '/api/contas/admin/usuarios', corpo);
+  _usrOcupado = false; btn.disabled = false; btn.textContent = 'Criar conta';
+  if (!r.ok) {
+    if (_usrTratarBloqueio(r)) return;
+    _usrMsg('usr-novo-msg', _usrErro(r, 'Não foi possível criar a conta.'), 'error');
+    campoEmail.focus();
+    return;
+  }
+  fecharModalUsuarios('usr-novo-overlay');
+  const conv = r.data && r.data.convite;
+  let texto, tipo = 'ok';
+  if (conv && conv.ok) texto = `Conta criada e convite enviado para ${email}.`;
+  else if (conv && !conv.ok) { texto = `Conta criada para ${email}, mas o convite não saiu: ${conv.mensagem || 'motivo desconhecido.'}`; tipo = 'error'; }
+  else if (!_usrDados.email_configurado) texto = `Conta criada para ${email}. Para a pessoa criar a senha, gere o link no terminal: python -m contas.cli convite ${email}`;
+  else texto = `Conta criada para ${email}, sem convite. Envie quando quiser pelo menu Ações.`;
+  _usrMsg('usr-msg', texto, tipo);
+  await carregarUsuarios();
+}
+
+// ── auditoria ──────────────────────────────────────────────────
+async function carregarAuditoria() {
+  _usrAud = { itens: [], proximo: null, carregada: false, ocupado: false };
+  _usrEl('usr-aud-lista').innerHTML = '<div class="ct-carregando">Carregando…</div>';
+  await _usrBuscarAuditoria();
+}
+
+async function carregarMaisAuditoria() { await _usrBuscarAuditoria(); }
+
+async function _usrBuscarAuditoria() {
+  if (_usrAud.ocupado) return;
+  _usrAud.ocupado = true;
+  const btn = _usrEl('usr-aud-mais');
+  btn.disabled = true;
+  const qs = new URLSearchParams({ limite: '100' });
+  if (_usrAud.proximo !== null && _usrAud.proximo !== undefined) qs.set('antes_de', String(_usrAud.proximo));
+  const r = await _usrApi('GET', `/api/contas/admin/auditoria?${qs.toString()}`);
+  _usrAud.ocupado = false;
+  btn.disabled = false;
+  if (!r.ok) {
+    if (_usrTratarBloqueio(r)) return;
+    if (!_usrAud.itens.length) _usrEl('usr-aud-lista').innerHTML = '';
+    _usrMsg('usr-msg', _usrErro(r, 'Não foi possível carregar a auditoria.'), 'error');
+    return;
+  }
+  const novos = Array.isArray(r.data.itens) ? r.data.itens : [];
+  const antes = _usrAud.itens.length;
+  _usrAud.itens = _usrAud.itens.concat(novos);
+  _usrAud.proximo = r.data.proximo === undefined ? null : r.data.proximo;
+  _usrAud.carregada = true;
+  _usrRenderAuditoria();
+  // "Carregar mais": o foco vai para a primeira linha nova, para o leitor de
+  // tela não voltar ao começo da lista.
+  if (antes && novos.length) {
+    const linha = _usrEl('usr-aud-lista').children[antes];
+    if (linha) { linha.setAttribute('tabindex', '-1'); linha.focus(); }
+  }
+}
+
+function _usrRenderAuditoria() {
+  const caixa = _usrEl('usr-aud-lista');
+  const itens = _usrAud.itens;
+  if (!itens.length) {
+    caixa.innerHTML = '<div class="subs-empty"><div class="subs-empty-title">Nada registrado ainda</div>'
+      + '<p class="subs-empty-text">Entradas, trocas de senha e mudanças de acesso aparecem aqui.</p></div>';
+  } else {
+    const classe = { Acesso: '', Conta: ' is-wait', Admin: ' is-on' };
+    caixa.innerHTML = itens.map(a => {
+      const quem = [a.ator_nome ? `por ${esc(a.ator_nome)}` : '', a.ip ? `IP ${esc(a.ip)}` : ''].filter(Boolean).join(' · ');
+      return `<div class="usr-aud-linha">
+        <span class="usr-aud-quando">${esc(_usrQuando(a.em))}</span>
+        <span><span class="integ-pill${classe[a.tipo] || ''}">${esc(a.tipo || '')}</span></span>
+        <span class="usr-aud-texto">${esc(a.texto || '')}</span>
+        ${quem ? `<span class="usr-aud-quem">${quem}</span>` : ''}
+      </div>`;
+    }).join('');
+  }
+  _usrEl('usr-aud-mais').hidden = _usrAud.proximo === null;
+}
+
+PAGE_INIT = async () => {
+  await carregarUsuarios();
+};

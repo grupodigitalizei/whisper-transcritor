@@ -4,6 +4,12 @@
                                     headers={"Authorization": "Bearer ..."})
 
 Não roda o lifespan. `headers` do retorno vem com chaves em minúsculas.
+
+CSRF (contrato do login, seção 8 do plano): em POST/PUT/PATCH/DELETE com cookie de
+sessão, o servidor exige o cabeçalho X-WT-CSRF igual ao cookie wt_csrf. O navegador faz
+isso pelo embrulho de fetch do common.js; aqui `chamar` faz o mesmo sozinho — copia o
+cookie `wt_csrf` para o cabeçalho quando o teste não mandou um. `csrf=False` desliga a
+cópia, para os testes que provam a recusa.
 """
 import asyncio
 import json
@@ -11,11 +17,21 @@ import uuid
 from urllib.parse import unquote
 
 
-def chamar(app, method, path, headers=None, body=b"", cookies=None):
+# Nomes fixos do contrato (contas.COOKIE_CSRF / contas.CSRF_HEADER). Ficam escritos aqui,
+# sem importar `contas`, para este cliente servir também a testes que nem carregam o app.
+_COOKIE_CSRF = "wt_csrf"
+_CSRF_HEADER = "x-wt-csrf"
+_METODOS_QUE_MUDAM = ("POST", "PUT", "PATCH", "DELETE")
+
+
+def chamar(app, method, path, headers=None, body=b"", cookies=None, csrf=True):
     path, _, query = path.partition("?")
     hdrs = {"host": "testserver"}
     for k, v in (headers or {}).items():
         hdrs[k.lower()] = v
+    if (csrf and cookies and method.upper() in _METODOS_QUE_MUDAM
+            and _CSRF_HEADER not in hdrs and cookies.get(_COOKIE_CSRF)):
+        hdrs[_CSRF_HEADER] = cookies[_COOKIE_CSRF]
     if cookies:
         hdrs["cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
     if body and "content-length" not in hdrs:
@@ -57,6 +73,16 @@ def chamar(app, method, path, headers=None, body=b"", cookies=None):
 
 def json_de(corpo):
     return json.loads(corpo.decode("utf-8"))
+
+
+def json_corpo(dados):
+    """Corpo e cabeçalhos de um POST JSON:
+
+        corpo, h = json_corpo({"email": "a@b.c", "senha": "..."})
+        chamar(app, "POST", "/api/auth/login", headers=h, body=corpo)
+
+    Só o Content-Type: quem quer testar Origin acrescenta no próprio teste."""
+    return json.dumps(dados).encode("utf-8"), {"Content-Type": "application/json"}
 
 
 def multipart(campos, arquivos=None):
