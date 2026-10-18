@@ -379,7 +379,18 @@ Na página **Roteiros** (grupo Criar) você responde às perguntas do método Me
 
 - **Chave:** coloca a chave da Anthropic em **Configurações de IA** (bloco Texto, provedor Anthropic).
 - **Método:** em **Roteiros → Configurações**, carrega os arquivos do método (V7 e INICIAR_AQUI). Pode importar da pasta `~/Projects/adin/mestre-viral-roteiros/metodo`, ou de outra definida em `ROTEIROS_METODO_DIR`, ou colar o conteúdo. O método não vem com o código.
-- **Padrões:** define modelo (Opus 5.5, Sonnet 5.5 ou Haiku 4.5), esforço e internet. A equipe sempre usa esses padrões; só o admin troca modelo e esforço numa mensagem.
+- **Padrões:** escolhe o provedor, o modelo, o esforço e se a internet fica ligada. A equipe sempre usa esses padrões; só o admin troca modelo e esforço numa mensagem.
+- **Provedores:** cada um tem a sua chave, cifrada, em Roteiros → Configurações.
+
+  | Provedor | Modelos | Esforço | Internet |
+  |---|---|---|---|
+  | Anthropic oficial | Opus 5.5, Sonnet 5.5, Haiku 4.5 | baixo a máximo | sim |
+  | Infinite Model (`api.infinitemodel.app`, compatível com a API da Anthropic) | Opus 5, Sonnet 5, Fable 5.1 (o Fable só no plano Max) | baixo, alto e máximo | não |
+
+  Cuidados com o Infinite Model:
+  - a chave dele fica presa a um IP (o deste computador), e outra rede exige "Editar IP" no painel dele;
+  - o conteúdo dos roteiros passa por esse serviço;
+  - a chave também pode vir da variável `INFINITEMODEL_API_KEY`.
 
 **Como funciona por dentro:**
 

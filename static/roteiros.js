@@ -132,7 +132,9 @@
     var lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
     var out = [], cur = { title: null, body: [] };
     lines.forEach(function (ln) {
-      var m = /^#{1,2}\s+(.*)$/.exec(ln.trim());
+      var tl = ln.trim();
+      // título "## ..." ou uma linha só em negrito que abre um bloco do método: **(A) FICHA ...**
+      var m = /^#{1,2}\s+(.*)$/.exec(tl) || /^\*\*(\([A-G]\)[^*]{2,120})\*\*:?$/.exec(tl);
       if (m) { if (cur.title !== null || cur.body.join('').trim()) out.push(cur); cur = { title: m[1].trim(), body: [] }; }
       else cur.body.push(ln);
     });
@@ -263,7 +265,7 @@
   // ─────────────────────────────────────────────────────────────
   var S = { root: null, boot: null, view: 'new', openId: null, conv: null, form: null, picks: null,
             pickQ: '', sending: false, pollT: null, draft: '', msgModel: '', msgEffort: '', cfg: null,
-            metodoEdit: null, open: {}, keyDraft: '', keyTest: null };
+            metodoEdit: null, open: {}, keyDraft: {}, keyTest: {} };
 
   function isAdmin() { return S.boot && S.boot.role === 'admin'; }
 
@@ -416,7 +418,7 @@
 
   function renderForm() {
     var f = S.form;
-    var web = S.boot.settings && S.boot.settings.web;
+    var web = S.boot.ai && S.boot.ai.web;
     var fontes = FONTES.filter(function (o) { return web || (o[0] !== 'link' && o[0] !== 'pesquisar'); });
 
     var fonteExtra = null;
@@ -777,12 +779,19 @@
 
   function renderConfig() {
     if (!S.cfg) return h('div', { class: 'rt-pane', text: 'Carregando…' });
-    var st = S.cfg.settings, met = S.cfg.metodo;
+    var st = S.cfg.settings, met = S.cfg.metodo, cat = S.cfg.catalog;
+    var modelos = cat.all_models[st.provider] || [], esforcos = cat.all_efforts[st.provider] || [];
+    if (!modelos.some(function (m) { return m.id === st.model; })) st.model = modelos.length ? modelos[0].id : '';
+    if (!esforcos.some(function (m) { return m.id === st.effort; })) st.effort = esforcos.some(function (m) { return m.id === 'high'; }) ? 'high' : (esforcos[0] || {}).id;
+    var sp = h('select', { class: 'rt-select', onchange: function (e) { st.provider = e.target.value; render(); } },
+      cat.providers.map(function (p) { return h('option', { value: p.id, text: p.label }); }));
+    sp.value = st.provider;
+    var provWeb = (cat.providers.filter(function (p) { return p.id === st.provider; })[0] || {}).web;
     var sm = h('select', { class: 'rt-select', onchange: function (e) { st.model = e.target.value; } },
-      S.cfg.catalog.models.map(function (m) { return h('option', { value: m.id, text: m.label }); }));
+      modelos.map(function (m) { return h('option', { value: m.id, text: m.label }); }));
     sm.value = st.model;
     var se = h('select', { class: 'rt-select', onchange: function (e) { st.effort = e.target.value; } },
-      S.cfg.catalog.efforts.map(function (m) { return h('option', { value: m.id, text: m.label }); }));
+      esforcos.map(function (m) { return h('option', { value: m.id, text: m.label }); }));
     se.value = st.effort;
     var web = h('select', { class: 'rt-select', onchange: function (e) { st.web = e.target.value === '1'; } },
       h('option', { value: '1', text: 'Ligada: pesquisa e abre links' }), h('option', { value: '0', text: 'Desligada: só o que o usuário traz' }));
@@ -808,10 +817,13 @@
         h('p', { class: 'rt-sub', text: 'Só o admin vê. A equipe sempre gera com estes padrões.' })),
       renderKeyCard(),
       h('div', { class: 'rt-card' }, h('div', { class: 'rt-label', text: 'Padrões da geração' }),
+        field('Provedor', sp, st.provider === 'infinitemodel'
+          ? 'Infinite Model: compatível com a API do Claude, sem pesquisa na internet e com a chave presa a um IP. O conteúdo dos roteiros passa por esse serviço.'
+          : 'API oficial da Anthropic.'),
         h('div', { class: 'rt-row' }, field('Modelo', sm), field('Esforço', se, 'Mais esforço: roteiro mais cuidadoso, mais lento e mais caro.')),
-        h('div', { class: 'rt-row' },
+        provWeb ? h('div', { class: 'rt-row' },
           field('Internet', web, 'US$ 10 a cada mil buscas, além dos tokens.'),
-          field('Buscas por resposta', ns, 'De 1 a 20.')),
+          field('Buscas por resposta', ns, 'De 1 a 20.')) : h('p', { class: 'rt-hint', text: 'Este provedor não pesquisa na internet: no formulário, as fontes "Link" e "Pesquisar" ficam desligadas.' }),
         h('div', { class: 'rt-actions' }, h('button', { class: 'rt-btn rt-btn-primary', type: 'button', onclick: saveSettings }, 'Salvar padrões'))),
       h('div', { class: 'rt-card' }, h('div', { class: 'rt-label', text: 'Método Mestre Viral' }),
         h('p', { class: 'rt-hint', text: 'Os arquivos do método não vêm com o sistema. Importe da pasta do repositório do método neste computador ou cole o conteúdo de cada arquivo.' }),
@@ -825,44 +837,56 @@
                  ambiente: 'variável ANTHROPIC_API_KEY do servidor', '': 'nenhuma' };
 
   function renderKeyCard() {
-    var ch = S.cfg.chave || {};
-    var campo = h('input', { class: 'rt-input', type: 'password', autocomplete: 'off', spellcheck: 'false',
-      placeholder: ch.propria ? 'Nova chave (deixe em branco para manter a atual)' : 'sk-ant-...', maxlength: 400, value: S.keyDraft,
-      oninput: function (e) { S.keyDraft = e.target.value; } });
-    var teste = S.keyTest ? h('div', { class: 'rt-banner ' + (S.keyTest.ok ? 'rt-banner-ok' : 'rt-banner-err'),
-      text: S.keyTest.message + (S.keyTest.ok && S.keyTest.latency_ms ? ' (' + S.keyTest.latency_ms + ' ms)' : '') }) : null;
-    return h('div', { class: 'rt-card' },
-      h('div', { class: 'rt-conv-head' }, h('div', { class: 'rt-label', text: 'Chave da API do Claude' }),
-        h('span', { class: 'rt-badge' + (ch.disponivel ? ' rt-badge-ok' : ' rt-badge-err'), text: ch.disponivel ? 'Funcionando com a ' + ORIGEM[ch.origem] : 'Sem chave' })),
-      h('p', { class: 'rt-hint', text: 'A chave fica cifrada no servidor e nunca volta para a tela. Sem chave aqui, o módulo usa a das Configurações de IA. Crie a chave no console da Anthropic (console.anthropic.com).' }),
+    var todas = (S.cfg.chave && S.cfg.chave.providers) || {};
+    var cards = S.cfg.catalog.providers.map(function (p) { return keyBlock(p.id, p.label, todas[p.id] || {}); });
+    return h('div', { class: 'rt-card' }, h('div', { class: 'rt-label', text: 'Chaves de API' }),
+      h('p', { class: 'rt-hint', text: 'Cada provedor tem a sua chave. Ficam cifradas no servidor e nunca voltam para a tela. O módulo usa a chave do provedor escolhido em Padrões.' }),
+      cards);
+  }
+
+  function keyBlock(pid, label, ch) {
+    if (!S.keyDraft || typeof S.keyDraft !== 'object') S.keyDraft = {};
+    if (!S.keyTest || typeof S.keyTest !== 'object' || 'ok' in S.keyTest) S.keyTest = {};
+    var draft = S.keyDraft[pid] || '';
+    var atual = S.cfg.settings.provider === pid;
+    var campo = h('input', { class: 'rt-input', type: 'password', autocomplete: 'off', spellcheck: 'false', maxlength: 400, value: draft,
+      placeholder: ch.propria ? 'Nova chave (em branco mantém a atual)' : (pid === 'anthropic' ? 'sk-ant-...' : 'sk-...'),
+      oninput: function (e) { S.keyDraft[pid] = e.target.value; } });
+    var t = S.keyTest[pid];
+    return h('div', { class: 'rt-sub-card' },
+      h('div', { class: 'rt-conv-head' }, h('div', { class: 'rt-label' }, label, atual ? h('span', { class: 'rt-badge rt-badge-run', text: 'em uso' }) : null),
+        h('span', { class: 'rt-badge' + (ch.disponivel ? ' rt-badge-ok' : ' rt-badge-err'), text: ch.disponivel ? 'Com a ' + ORIGEM[ch.origem] : 'Sem chave' })),
       ch.propria ? h('dl', { class: 'rt-kv' }, h('dt', { text: 'Chave salva' }), h('dd', { class: 'rt-mono', text: '•••• ' + (ch.last4 || '') }),
         h('dt', { text: 'Salva em' }), h('dd', { text: fmtDate(ch.at) })) : null,
       field(ch.propria ? 'Trocar a chave' : 'Colar a chave', campo),
       h('div', { class: 'rt-actions' },
-        h('button', { class: 'rt-btn rt-btn-primary', type: 'button', disabled: !S.keyDraft.trim(), onclick: saveKey }, 'Salvar chave'),
-        h('button', { class: 'rt-btn', type: 'button', disabled: !S.keyDraft.trim() && !ch.disponivel, onclick: testKey }, 'Testar conexão'),
-        ch.propria ? h('button', { class: 'rt-btn rt-btn-danger', type: 'button', onclick: removeKey }, 'Remover chave') : null),
-      teste);
+        h('button', { class: 'rt-btn rt-btn-primary rt-btn-sm', type: 'button', onclick: function () { saveKey(pid); } }, 'Salvar chave'),
+        h('button', { class: 'rt-btn rt-btn-sm', type: 'button', disabled: !ch.disponivel && !draft.trim(), onclick: function () { testKey(pid); } }, 'Testar conexão'),
+        ch.propria ? h('button', { class: 'rt-btn rt-btn-danger rt-btn-sm', type: 'button', onclick: function () { removeKey(pid); } }, 'Remover chave') : null),
+      t ? h('div', { class: 'rt-banner ' + (t.ok ? 'rt-banner-ok' : 'rt-banner-err'),
+        text: t.message + (t.ok && t.latency_ms ? ' (' + t.latency_ms + ' ms)' : '') }) : null);
   }
 
-  async function saveKey() {
+  async function saveKey(pid) {
+    var k = String((S.keyDraft || {})[pid] || '').trim();
+    if (!k) { toast('Cole a chave antes de salvar.', 'error'); return; }
     try {
-      S.cfg.chave = await api('PUT', '/admin/chave', { key: S.keyDraft.trim() });
-      S.keyDraft = ''; S.keyTest = null; toast('Chave salva.', 'success'); await refreshList(); render();
+      S.cfg.chave = await api('PUT', '/admin/chave', { provider: pid, key: k });
+      S.keyDraft[pid] = ''; S.keyTest[pid] = null; toast('Chave salva.', 'success'); await refreshList(); render();
     } catch (e) { toast(e.message, 'error'); }
   }
 
-  async function testKey() {
-    S.keyTest = { ok: true, message: 'Testando…' }; render();
-    try { S.keyTest = await api('POST', '/admin/chave/testar', { key: S.keyDraft.trim() }); }
-    catch (e) { S.keyTest = { ok: false, message: e.message }; }
+  async function testKey(pid) {
+    S.keyTest[pid] = { ok: true, message: 'Testando…' }; render();
+    try { S.keyTest[pid] = await api('POST', '/admin/chave/testar', { provider: pid, key: String((S.keyDraft || {})[pid] || '').trim() }); }
+    catch (e) { S.keyTest[pid] = { ok: false, message: e.message }; }
     render();
   }
 
-  async function removeKey() {
-    var ok = typeof window.showConfirm === 'function' ? await window.showConfirm({ title: 'Remover chave', message: 'Remover a chave deste módulo? Ele passa a usar a das Configurações de IA, se houver.', confirmText: 'Remover', danger: true }) : false;
+  async function removeKey(pid) {
+    var ok = typeof window.showConfirm === 'function' ? await window.showConfirm({ title: 'Remover chave', message: 'Remover a chave deste provedor?', confirmText: 'Remover', danger: true }) : false;
     if (!ok) return;
-    try { S.cfg.chave = await api('DELETE', '/admin/chave'); S.keyTest = null; toast('Chave removida.', 'success'); await refreshList(); render(); }
+    try { S.cfg.chave = await api('DELETE', '/admin/chave/' + pid); S.keyTest[pid] = null; toast('Chave removida.', 'success'); await refreshList(); render(); }
     catch (e) { toast(e.message, 'error'); }
   }
 
@@ -895,8 +919,11 @@
   async function saveSettings() {
     var st = S.cfg.settings;
     try {
-      var r = await api('PUT', '/admin/config', { model: st.model, effort: st.effort, web: !!st.web, max_searches: Number(st.max_searches) });
-      S.cfg.settings = r.settings; S.boot.settings = r.settings; S.form = S.form || emptyForm(r.settings);
+      var r = await api('PUT', '/admin/config', { provider: st.provider, model: st.model, effort: st.effort, web: !!st.web, max_searches: Number(st.max_searches) });
+      S.cfg.settings = r.settings;
+      await load();
+      S.cfg = await api('GET', '/admin/config');
+      S.form = emptyForm(S.boot.settings);
       toast('Padrões salvos.', 'success'); render();
     } catch (e) { toast(e.message, 'error'); }
   }

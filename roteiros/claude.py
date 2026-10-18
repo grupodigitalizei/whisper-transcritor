@@ -22,7 +22,8 @@ from dataclasses import dataclass, field
 
 from carousel import config as car_config
 from carousel.jobs import Cancelled
-from carousel.llm import (LLM, LLMError, LLMRefusal, LLMTruncated, NaoConfigurado, sanitize)
+from carousel.llm import (LLM, LLMAuthError, LLMError, LLMRateLimit, LLMRefusal, LLMTruncated,
+                          NaoConfigurado, sanitize)
 
 from . import settings
 
@@ -72,9 +73,9 @@ def billable_units(u: dict) -> int:
 
 
 def tools_for(model: str, web: bool, max_searches: int) -> list:
-    if not web:
-        return []
     ver = settings.MODELS[model]["web"]
+    if not web or not ver:          # provedor sem internet (Infinite Model) nunca recebe ferramentas
+        return []
     busca = "web_search_20260209" if ver == "20260209" else "web_search_20250305"
     leitura = "web_fetch_20260209" if ver == "20260209" else "web_fetch_20250910"
     return [{"type": busca, "name": "web_search", "max_uses": max_searches},
@@ -139,9 +140,43 @@ def _sources_of(content: list) -> list:
     return out
 
 
-def _make_client(key: str):
+def _make_client(key: str, base_url: str | None = None):
     import anthropic  # lazy, igual ao carousel/llm.py
-    return anthropic.Anthropic(api_key=key, timeout=TIMEOUT_S, max_retries=1)
+    return anthropic.Anthropic(api_key=key, base_url=base_url, timeout=TIMEOUT_S, max_retries=1)
+
+
+# Erros do Infinite Model (https://docs.infinitemodel.app/erros): o código vem no corpo da resposta.
+_ERROS_IM = {
+    "missing_api_key": "Falta a chave do Infinite Model. O admin coloca em Roteiros → Configurações.",
+    "invalid_api_key": "A chave do Infinite Model não existe ou foi revogada. Gere outra no painel deles.",
+    "ip_not_allowed": "O IP deste servidor não é o autorizado para a chave do Infinite Model. Atualize o "
+                      "IP no painel deles (Chaves e IP).",
+    "inactive_plan": "O plano do Infinite Model não está ativo (nunca ativado ou vencido).",
+    "tier_not_allowed": "Este modelo não está incluído no seu plano do Infinite Model (o Fable 5.1 é só "
+                        "do plano Max).",
+}
+
+
+def map_error(e: Exception, provider: str = "anthropic") -> Exception:
+    """Erro do SDK em exceção do carousel, com mensagens do provedor certo."""
+    if provider == "infinitemodel":
+        corpo = getattr(e, "body", None)
+        codigo = ""
+        if isinstance(corpo, dict):
+            err = corpo.get("error") if isinstance(corpo.get("error"), dict) else corpo
+            codigo = str(err.get("type") or err.get("code") or "")
+        texto = codigo or str(getattr(e, "message", "") or "")
+        for k, msg in _ERROS_IM.items():
+            if k in texto:
+                return (LLMAuthError if k in ("missing_api_key", "invalid_api_key", "ip_not_allowed")
+                        else LLMError)(msg)
+        status = getattr(e, "status_code", None)
+        if status == 429:
+            tem_espera = bool(getattr(getattr(e, "response", None), "headers", {}).get("retry-after"))
+            return LLMRateLimit("Limite do Infinite Model atingido. " + (
+                "Espere alguns minutos e tente de novo." if tem_espera else
+                "O saldo ou crédito do mês acabou: recarregue no painel deles."))
+    return LLM._map_error(e)
 
 
 def _stream_ctx(client, model: str, kw: dict):
@@ -154,11 +189,12 @@ def run(*, key: str | None, model: str, effort: str, system_text: str, history: 
         max_searches: int, on_text=None, on_status=None, check_cancel=None, client=None) -> Turno:
     if model not in settings.MODELS:
         raise LLMError("Modelo não disponível neste módulo.")
+    provider = settings.provider_of(model)
     if client is None:
         if not key:
-            raise NaoConfigurado("Falta a chave da API do Claude. O admin coloca em Roteiros → "
-                                 "Configurações.")
-        client = _make_client(key)
+            raise NaoConfigurado("Falta a chave da API do " + settings.PROVIDERS[provider]["label"]
+                                 + ". O admin coloca em Roteiros → Configurações.")
+        client = _make_client(key, settings.base_url(provider))
     messages = list(history)
     turno = Turno()
     for _ in range(MAX_CONTINUACOES + 1):
@@ -180,7 +216,7 @@ def run(*, key: str | None, model: str, effort: str, system_text: str, history: 
         except Cancelled:
             raise
         except Exception as e:  # noqa: BLE001 — mapeado para as exceções do carousel
-            raise LLM._map_error(e) from None
+            raise map_error(e, provider) from None
         content = [_dump(b) for b in (getattr(final, "content", None) or [])]
         texto = "".join(b.get("text") or "" for b in content if b.get("type") == "text")
         stop = getattr(final, "stop_reason", None)

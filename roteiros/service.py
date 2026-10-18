@@ -45,10 +45,13 @@ def fake() -> bool:
 
 
 def ai_ready() -> dict:
-    """Situação para a tela: método carregado e chave da Anthropic disponível."""
+    """Situação para a tela: método carregado e chave do provedor escolhido disponível."""
     met = metodo.status()["ready"]
-    chave = fake() or bool(chave_mod.efetiva()[0])
-    return {"metodo": met, "chave": chave, "ok": met and chave, "simulado": fake()}
+    cfg = settings.get()
+    chave = fake() or bool(chave_mod.efetiva(cfg["provider"])[0])
+    return {"metodo": met, "chave": chave, "ok": met and chave, "simulado": fake(),
+            "provider": cfg["provider"], "provider_label": settings.PROVIDERS[cfg["provider"]]["label"],
+            "web": settings.web_effective(cfg)}
 
 
 def _escape(texto: str) -> str:
@@ -214,12 +217,12 @@ def generate(job, cid: int, role: str, model: str, effort: str, feature: str) ->
     """Corpo do job: chama o Claude com a conversa toda e grava a resposta."""
     cfg = settings.get()
     conv = repo.get_conversa(cid)
-    web = bool(conv and conv["web"])
+    web = bool(conv and conv["web"]) and settings.supports_web(model)
     live.start(cid, job.id)
-    provider = aiconfig.FAKE if fake() else "anthropic"
+    provider = aiconfig.FAKE if fake() else settings.provider_of(model)
     try:
         system_text = metodo.system_prompt()
-        key = None if fake() else chave_mod.efetiva()[0]
+        key = None if fake() else chave_mod.efetiva(settings.provider_of(model))[0]
         client = claude.FakeClient() if fake() else None
         turno = claude.run(key=key, model=model, effort=effort, system_text=system_text,
                            history=repo.api_history(cid), web=web, max_searches=cfg["max_searches"],

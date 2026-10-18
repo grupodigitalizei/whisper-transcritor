@@ -8522,8 +8522,8 @@ def _rt_ready_or_503() -> None:
         raise HTTPException(503, "O método ainda não foi carregado. O admin carrega em Roteiros → "
                                  "Configurações.")
     if not st["chave"]:
-        raise HTTPException(503, "Falta a chave da API do Claude. O admin coloca em Roteiros → "
-                                 "Configurações.")
+        raise HTTPException(503, "Falta a chave da API do " + st["provider_label"] + ". O admin "
+                                 "coloca em Roteiros → Configurações.")
 
 
 def _rt_msg_view(m: dict, role: str) -> dict:
@@ -8596,6 +8596,7 @@ class RTRename(BaseModel):
 
 class RTConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    provider: "str | None" = Field(None, max_length=30)
     model: "str | None" = Field(None, max_length=60)
     effort: "str | None" = Field(None, max_length=10)
     web: "bool | None" = None
@@ -8605,6 +8606,7 @@ class RTConfig(BaseModel):
 class RTChave(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key: str = Field("", max_length=400)
+    provider: str = Field("anthropic", max_length=30)
 
 
 class RTMetodo(BaseModel):
@@ -8652,10 +8654,10 @@ async def api_rt_create(body: RTCreate, request: Request):
     except roteiros_service.FormError as e:
         raise HTTPException(400, str(e)) from None
     cfg = roteiros_settings.get()
-    web = bool(cfg["web"])
+    web = bool(cfg["web"]) and roteiros_settings.supports_web(model)
     if form["fonte"] in ("link", "pesquisar") and not web:
-        raise HTTPException(400, "A internet está desligada neste módulo. Cole o texto da fonte "
-                                 "ou peça ao admin para ligar.")
+        raise HTTPException(400, "A internet não está disponível neste módulo agora (desligada pelo "
+                                 "admin ou o provedor escolhido não pesquisa). Cole o texto da fonte.")
     transcricao = None
     if form["fonte"] == "transcricao":
         transcricao = await run_in_threadpool(_rt_transcript_text, form["transcricao"], role)
@@ -8782,21 +8784,29 @@ async def api_rt_admin_config():
 @_rt_admin_router.put("/chave")
 async def api_rt_admin_chave_put(body: RTChave):
     try:
-        return JSONResponse(await run_in_threadpool(roteiros_chave.salvar, body.key, "admin"),
+        return JSONResponse(await run_in_threadpool(roteiros_chave.salvar, body.provider, body.key, "admin"),
                             headers=_NO_STORE)
     except roteiros_chave.ChaveInvalida as e:
         raise HTTPException(400, str(e)) from None
 
 
-@_rt_admin_router.delete("/chave")
-async def api_rt_admin_chave_delete():
-    return JSONResponse(await run_in_threadpool(roteiros_chave.remover), headers=_NO_STORE)
+@_rt_admin_router.delete("/chave/{provider}")
+async def api_rt_admin_chave_delete(provider: str):
+    try:
+        return JSONResponse(await run_in_threadpool(roteiros_chave.remover, provider), headers=_NO_STORE)
+    except roteiros_chave.ChaveInvalida as e:
+        raise HTTPException(400, str(e)) from None
 
 
 @_rt_admin_router.post("/chave/testar")
 async def api_rt_admin_chave_testar(body: "RTChave | None" = None):
-    key = (body.key if body else "") or ""
-    r = await run_in_threadpool(roteiros_chave.testar, key, roteiros_settings.get()["model"])
+    body = body or RTChave()
+    cfg = roteiros_settings.get()
+    if body.provider not in roteiros_settings.PROVIDERS:
+        raise HTTPException(400, "Provedor desconhecido.")
+    model = cfg["model"] if body.provider == cfg["provider"] else \
+        next(iter(roteiros_settings.PROVIDERS[body.provider]["models"]))
+    r = await run_in_threadpool(roteiros_chave.testar, body.provider, body.key or "", model)
     return JSONResponse(r, headers=_NO_STORE)
 
 

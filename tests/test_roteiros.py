@@ -154,7 +154,7 @@ def test_metodo_carrega_monta_prompt_e_importa_da_pasta(tmp_path):
 def test_padroes_validam_modelo_esforco_e_buscas():
     assert settings.get() == settings.DEFAULTS
     s = settings.save({"model": "claude-sonnet-5-5", "effort": "max", "web": False, "max_searches": 3})
-    assert s == {"model": "claude-sonnet-5-5", "effort": "max", "web": False, "max_searches": 3}
+    assert s == {"provider": "anthropic", "model": "claude-sonnet-5-5", "effort": "max", "web": False, "max_searches": 3}
     for ruim in ({"model": "gpt-6"}, {"effort": "turbo"}, {"max_searches": 50}, {"temperatura": 1}):
         with pytest.raises(settings.SettingsError):
             settings.save(ruim)
@@ -496,14 +496,14 @@ def test_chave_do_modulo_cifrada_tem_prioridade_e_nunca_volta(tmp_path, monkeypa
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-do-ambiente-" + "y" * 30)
     assert chave.efetiva()[1] == "ambiente"
     with pytest.raises(chave.ChaveInvalida):
-        chave.salvar("abc", "admin")
-    st = chave.salvar(CHAVE, "admin")
+        chave.salvar("anthropic", "abc", "admin")
+    st = chave.salvar("anthropic", CHAVE, "admin")
     assert st["propria"] is True and st["last4"] == CHAVE[-4:] and st["origem"] == "modulo"
     assert chave.efetiva() == (CHAVE, "modulo")
     bruto = open(os.path.join(str(db.base_dir()), "chave.json"), encoding="utf-8").read()
     assert CHAVE not in bruto                                              # gravada cifrada
     assert oct(os.stat(os.path.join(str(db.base_dir()), "chave.json")).st_mode)[-3:] == "600"
-    assert chave.remover()["origem"] == "ambiente"
+    assert chave.remover("anthropic")["origem"] == "ambiente"
 
 
 def test_rotas_da_chave_so_admin_e_sem_devolver_a_chave(monkeypatch):
@@ -520,27 +520,134 @@ def test_rotas_da_chave_so_admin_e_sem_devolver_a_chave(monkeypatch):
     _, b, _ = req("admin", "GET", "/api/roteiros")
     assert b["ai"]["chave"] is True
     from roteiros import chave
-    monkeypatch.setattr(chave, "testar", lambda k, m: {"ok": False, "message": "A chave da Anthropic é inválida."})
+    monkeypatch.setattr(chave, "testar", lambda p, k, m: {"ok": False, "message": "A chave da Anthropic é inválida."})
     st, t, _ = req("admin", "POST", "/api/roteiros/admin/chave/testar", {})
     assert st == 200 and t["ok"] is False
-    assert req("admin", "DELETE", "/api/roteiros/admin/chave")[0] == 200
+    assert req("admin", "DELETE", "/api/roteiros/admin/chave/anthropic")[0] == 200
     _, b, _ = req("admin", "GET", "/api/roteiros")
     assert b["ai"]["chave"] is False
 
 
-def test_testar_chave_nao_vaza_a_chave_no_erro(monkeypatch):
+def test_testar_chave_nao_vaza_a_chave_e_usa_o_endereco_do_provedor(monkeypatch):
+    import anthropic
     from roteiros import chave
-    from carousel import llm
+    vistos = {}
 
-    class Boom:
-        def __init__(self, key=None, model=None):
-            self.k = key
+    class Cli:
+        def __init__(self, api_key=None, base_url=None, **kw):
+            vistos["base_url"] = base_url
+            self.k = api_key
+            self.models = self
 
-        def test(self):
-            raise llm.LLMAuthError(f"erro com {self.k}")
-    monkeypatch.setattr(llm, "LLM", Boom)
-    r = chave.testar(CHAVE, "claude-opus-5-5")
-    assert r["ok"] is False and CHAVE not in r["message"]
+        def list(self, limit=100):
+            if self.k.endswith("ruim"):
+                raise RuntimeError(f"falhou com {self.k}")
+            return [types.SimpleNamespace(id="claude-sonnet-5"), types.SimpleNamespace(id="claude-opus-5[1m]")]
+    monkeypatch.setattr(anthropic, "Anthropic", Cli)
+    ruim = "sk-" + "z" * 40 + "ruim"
+    r = chave.testar("infinitemodel", ruim, "claude-sonnet-5")
+    assert r["ok"] is False and ruim not in r["message"]
+    assert vistos["base_url"] == "https://api.infinitemodel.app"
+    r = chave.testar("infinitemodel", "sk-" + "a" * 43, "claude-sonnet-5")
+    assert r["ok"] is True and "Infinite Model" in r["message"]
+    r = chave.testar("infinitemodel", "sk-" + "a" * 43, "claude-fable-5-1[1m]")
+    assert r["ok"] is False and "não está liberado" in r["message"]
+    chave.testar("anthropic", CHAVE, "claude-opus-5-5")
+    assert vistos["base_url"] is None
+
+
+# ── provedor extra: Infinite Model ──────────────────────────────────────────
+IM_CHAVE = "sk-dw" + "Q" * 41
+
+
+def test_chaves_separadas_por_provedor_e_formato_de_cada_um(monkeypatch):
+    from roteiros import chave
+    with pytest.raises(chave.ChaveInvalida, match="Infinite"):
+        chave.salvar("infinitemodel", "abc", "admin")
+    with pytest.raises(chave.ChaveInvalida, match="sk-ant"):
+        chave.salvar("anthropic", IM_CHAVE, "admin")                    # chave do outro provedor
+    chave.salvar("infinitemodel", IM_CHAVE, "admin")
+    assert chave.efetiva("infinitemodel") == (IM_CHAVE, "modulo")
+    assert chave.efetiva("anthropic") == (None, "")
+    st = chave.status()
+    assert st["providers"]["infinitemodel"]["last4"] == IM_CHAVE[-4:] and st["provider"] == "anthropic"
+    monkeypatch.setenv("INFINITEMODEL_API_KEY", "sk-" + "e" * 30)
+    chave.remover("infinitemodel")
+    assert chave.efetiva("infinitemodel")[1] == "ambiente"
+
+
+def test_trocar_para_infinite_model_ajusta_modelo_esforco_e_internet():
+    s = settings.save({"provider": "infinitemodel"})
+    assert s["model"] == "claude-opus-5[1m]" and s["effort"] == "high" and s["web"] is True
+    assert settings.web_effective() is False                             # o provedor não pesquisa
+    with pytest.raises(settings.SettingsError):
+        settings.save({"effort": "medium"})                              # a doc lista só low/high/max
+    with pytest.raises(settings.SettingsError):
+        settings.save({"model": "claude-opus-5-5"})                      # modelo do outro provedor
+    with pytest.raises(settings.SettingsError):
+        settings.validate("claude-sonnet-5-5", None)
+    assert settings.validate("claude-sonnet-5", "max") == ("claude-sonnet-5", "max")
+    cat = settings.catalog()
+    assert [m["id"] for m in cat["models"]] == ["claude-opus-5[1m]", "claude-sonnet-5", "claude-fable-5-1[1m]"]
+    assert [e["id"] for e in cat["efforts"]] == ["low", "high", "max"]
+    s = settings.save({"provider": "anthropic"})
+    assert s["model"] == "claude-opus-5-5"
+
+
+def test_infinite_model_sem_ferramentas_sem_fallback_e_no_endereco_certo(monkeypatch):
+    kw = claude.request_kwargs("claude-opus-5[1m]", "high", "S", [], web=True, max_searches=5)
+    assert "tools" not in kw and kw["output_config"] == {"effort": "high"}
+    monkeypatch.setenv("CARROSSEL_FALLBACK", "1")
+    fake = FakeAnthropic([{"content": [{"type": "text", "text": "ok"}]}])
+    claude.run(key=None, model="claude-sonnet-5", effort="low", system_text="S", history=[], web=True,
+               max_searches=5, client=fake)
+    assert fake.calls[0][0] == "plain" and "fallbacks" not in fake.calls[0][1]
+    feitos = {}
+    monkeypatch.setattr(claude, "_make_client", lambda k, b=None: feitos.update(k=k, b=b) or
+                        FakeAnthropic([{"content": [{"type": "text", "text": "ok"}]}]))
+    claude.run(key=IM_CHAVE, model="claude-sonnet-5", effort="low", system_text="S", history=[], web=False,
+               max_searches=1)
+    assert feitos == {"k": IM_CHAVE, "b": "https://api.infinitemodel.app"}
+
+
+def test_erros_do_infinite_model_viram_mensagens_claras():
+    import anthropic
+    import httpx2
+    from carousel.llm import LLMAuthError, LLMError, LLMRateLimit
+
+    def erro(status, codigo, headers=None):
+        req_ = httpx2.Request("POST", "https://api.infinitemodel.app/v1/messages")
+        resp = httpx2.Response(status, request=req_, headers=headers or {},
+                               json={"type": "error", "error": {"type": codigo, "message": codigo}})
+        cls = {401: anthropic.AuthenticationError, 403: anthropic.PermissionDeniedError,
+               429: anthropic.RateLimitError}[status]
+        return cls(codigo, response=resp, body={"type": "error", "error": {"type": codigo}})
+    e = claude.map_error(erro(403, "ip_not_allowed"), "infinitemodel")
+    assert isinstance(e, LLMAuthError) and "IP" in str(e)
+    e = claude.map_error(erro(403, "tier_not_allowed"), "infinitemodel")
+    assert isinstance(e, LLMError) and "plano" in str(e)
+    e = claude.map_error(erro(429, "rate_limit", {"retry-after": "30"}), "infinitemodel")
+    assert isinstance(e, LLMRateLimit) and "Espere" in str(e)
+    e = claude.map_error(erro(429, "rate_limit"), "infinitemodel")
+    assert "saldo" in str(e)
+
+
+def test_rotas_com_infinite_model_bloqueiam_internet_e_usam_a_chave_dele(monkeypatch):
+    carregar_metodo()
+    assert req("admin", "PUT", "/api/roteiros/admin/config", {"provider": "infinitemodel"})[0] == 200
+    _, b, _ = req("public", "GET", "/api/roteiros")
+    assert b["ai"]["provider"] == "infinitemodel" and b["ai"]["web"] is False
+    assert [m["id"] for m in b["catalog"]["models"]][0] == "claude-opus-5[1m]"
+    st, r, _ = req("public", "POST", "/api/roteiros", {**FORM, "fonte": "pesquisar"})
+    assert st == 400 and "internet" in r["detail"]
+    monkeypatch.setenv("CARROSSEL_LLM", "")
+    st, r, _ = req("public", "POST", "/api/roteiros", {**FORM})
+    assert st == 503 and "Infinite Model" in r["detail"]
+    st, _, _ = req("admin", "PUT", "/api/roteiros/admin/chave", {"provider": "infinitemodel", "key": IM_CHAVE})
+    assert st == 200
+    _, b, _ = req("admin", "GET", "/api/roteiros")
+    assert b["ai"]["chave"] is True
+    assert req("admin", "DELETE", "/api/roteiros/admin/chave/xpto")[0] == 400
 
 
 # ── perguntas do método no formulário ───────────────────────────────────────
@@ -572,10 +679,14 @@ def test_front_divide_entrega_em_blocos_e_abre_o_roteiro():
 const m = require(process.argv[1]);
 const a = m.splitSections("## (A) Ficha da pauta\nx\n## (B) Alavancas\ny\n## (C) Roteiro pronto para gravar\nz");
 const b = m.splitSections("Entendi assim:\n- item");
-console.log(JSON.stringify({n: a.length, titulos: a.map(x => x.title), aberta: m.openIndex(a), b}));
+const c = m.splitSections("**(A) FICHA DA PAUTA (resumida)**\n1. x\n\n---\n\n**(C) ROTEIRO PRONTO PARA GRAVAR**\nTexto\n\n**(F) Auditoria**\nok");
+console.log(JSON.stringify({n: a.length, titulos: a.map(x => x.title), aberta: m.openIndex(a), b,
+  ct: c.map(x => x.title), ca: m.openIndex(c)}));
 """
     out = subprocess.run(["node", "-e", script, os.path.join(_ROOT, "static", "roteiros.js")],
                          capture_output=True, text=True, check=True).stdout
     r = json.loads(out)
     assert r["n"] == 3 and r["aberta"] == 2 and r["titulos"][2].startswith("(C)")
     assert r["b"] == [{"title": None, "body": "Entendi assim:\n- item"}]
+    assert r["ct"] == ["(A) FICHA DA PAUTA (resumida)", "(C) ROTEIRO PRONTO PARA GRAVAR", "(F) Auditoria"]
+    assert r["ca"] == 1
