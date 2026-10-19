@@ -1573,6 +1573,46 @@ def _open_task_count() -> int:
         return sum(1 for t in _tasks.values() if t.get("status") in _ACTIVE_STATES)
 
 
+# Trabalho de REDE disparado por pedido (yt-dlp listando playlist, DNS de lotes de URL,
+# disparo de downloads): pool próprio e pequeno. No pool padrão (40 threads, o mesmo do
+# porteiro que valida a sessão), 40 pedidos para um host lento deixavam o login de todo
+# mundo esperando (revisão, volta 8). Cheio, responde 429 em vez de enfileirar.
+_REDE_THREADS = 6
+_REDE_POR_PESSOA = 2
+_rede_limitador = None
+_rede_em_uso: dict[str, int] = {}
+
+
+def _quem_chama(request: Request | None) -> str:
+    if request is None:
+        return "interno"
+    usuario = getattr(request.state, "usuario", None)
+    if usuario is not None:
+        return f"u:{usuario.id}"
+    kid = getattr(request.state, "api_key_id", None)
+    return f"k:{kid}" if kid else (getattr(request.state, "role", None) or "anon")
+
+
+async def _em_thread_de_rede(request: Request | None, fn, *args):
+    """`run_in_threadpool` para trabalho de rede, com teto global e por pessoa."""
+    global _rede_limitador
+    import anyio
+    import functools
+    if _rede_limitador is None:
+        _rede_limitador = anyio.CapacityLimiter(_REDE_THREADS)
+    quem = _quem_chama(request)
+    if (_rede_limitador.borrowed_tokens >= _rede_limitador.total_tokens
+            or _rede_em_uso.get(quem, 0) >= _REDE_POR_PESSOA):
+        raise HTTPException(429, "Há muitas buscas de link em andamento. Espere alguns segundos e tente de novo.")
+    _rede_em_uso[quem] = _rede_em_uso.get(quem, 0) + 1
+    try:
+        return await anyio.to_thread.run_sync(functools.partial(fn, *args), limiter=_rede_limitador)
+    finally:
+        _rede_em_uso[quem] -= 1
+        if _rede_em_uso[quem] <= 0:
+            _rede_em_uso.pop(quem, None)
+
+
 def _assert_task_capacity(novos: int = 1) -> None:
     if _open_task_count() + max(0, int(novos)) > _MAX_OPEN_TASKS:
         raise HTTPException(429, "Há muitas transcrições ou downloads em andamento. "
@@ -3656,7 +3696,7 @@ async def api_download_media_zip(request: Request, files: str = Form(...),
     filenames = list(dict.fromkeys(filenames))
     if len(filenames) > _ZIP_MAX_ITENS:
         raise HTTPException(400, f"Seleção grande demais (máximo de {_ZIP_MAX_ITENS} itens por ZIP).")
-    conferir = _acesso_em_lote(request)
+    conferir = await run_in_threadpool(_acesso_em_lote, request)   # lê os catálogos (disco)
 
     uploads_real = os.path.realpath(UPLOAD_DIR)
 
@@ -3979,7 +4019,7 @@ async def api_transcribe_existing(request: Request,
     _assert_task_capacity(len(pedidos))
 
     iniciados, ignorados = [], []
-    conferir = _acesso_em_lote(request)
+    conferir = await run_in_threadpool(_acesso_em_lote, request)   # lê os catálogos (disco)
     eh_admin = _is_admin(request)
     await run_in_threadpool(_transcrever_existentes, pedidos, conferir, eh_admin, folder, model,
                             language, task, filter_fillers, iniciados, ignorados)
@@ -4012,6 +4052,10 @@ def _transcrever_existentes(pedidos, conferir, eh_admin, folder, model, language
 
         task_id = str(uuid.uuid4())
         nome_exibicao = _original_media_name_for(filename) or filename
+        # registra já: conta no teto de tarefas e o "já está sendo processado" do próximo
+        # pedido enxerga esta, mesmo antes de a thread ganhar vaga (revisão, volta 8)
+        _set_task(task_id, status="queued", progress=0,
+                  name=nome_exibicao, filename=filename)
         ja_no_historico = any(h.get("file") == filename for h in _load_history())
         if not ja_no_historico:
             # A entrada nova do histórico herda a visibilidade que o arquivo JÁ
@@ -5086,7 +5130,7 @@ async def api_transcribe_batch(
 
     # A validação resolve DNS de até 150 hosts: numa thread, para não travar o
     # servidor inteiro enquanto isso.
-    validadas = await run_in_threadpool(lambda: [_validar(u) for u in clean])
+    validadas = await _em_thread_de_rede(request, lambda: [_validar(u) for u in clean])
     for u in validadas:
         try:
             if u is None:
@@ -5244,19 +5288,24 @@ async def api_retry_batch(request: Request, files: str = Form(...)):
         raise HTTPException(400, f"No máximo {_BATCH_MAX_ITEMS} itens por vez.")
     _assert_task_capacity(len(filenames))
 
-    results = []
-    conferir = _acesso_em_lote(request)
-    for fn in filenames:
-        if not isinstance(fn, str):
-            continue
-        try:
-            conferir(fn)
-            r = _retry_item(fn)
-            results.append({"file": fn, "ok": True, **r})
-        except HTTPException as e:
-            results.append({"file": fn, "ok": False, "error": e.detail})
-        except Exception as e:
-            results.append({"file": fn, "ok": False, "error": str(e)})
+    conferir = await run_in_threadpool(_acesso_em_lote, request)   # lê os catálogos (disco)
+
+    def _refazer_todos() -> list[dict]:
+        # Em thread (revisão, volta 8): cada item relê os catálogos e resolve o DNS da URL salva.
+        out = []
+        for fn in filenames:
+            if not isinstance(fn, str):
+                continue
+            try:
+                conferir(fn)
+                r = _retry_item(fn)
+                out.append({"file": fn, "ok": True, **r})
+            except HTTPException as e:
+                out.append({"file": fn, "ok": False, "error": e.detail})
+            except Exception as e:
+                out.append({"file": fn, "ok": False, "error": str(e)})
+        return out
+    results = await _em_thread_de_rede(request, _refazer_todos)
     return {
         "submitted": sum(1 for r in results if r["ok"]),
         "failed":    sum(1 for r in results if not r["ok"]),
@@ -5893,6 +5942,11 @@ def _kickoff_download_only(url: str, media_type: str, quality: str, **advanced) 
     # `visibility` chega junto com os kwargs avançados e segue direto para o
     # worker — ver _run_download_only.
     task_id = str(uuid.uuid4())
+    # Registrada já, na fila: a thread só se registra depois de descobrir o tipo (rede, até
+    # 8 s por operação), e até lá o teto de tarefas e a trava por arquivo não a viam
+    # (revisão, volta 8). O worker troca para "processing" ao começar.
+    _set_task(task_id, status="queued", progress=0, phase="download", phase_progress=0,
+              name="Download (na fila…)", filename=advanced.get("existing_filename"))
     # Google Drive: caminho dedicado. As opções avançadas do yt-dlp (legendas,
     # thumbnail, qualidade) não se aplicam a um arquivo cru do Drive — só
     # herdamos existing_filename (retry) e visibility.
@@ -5999,7 +6053,7 @@ class _ResolvePlaylistBody(BaseModel):
 
 
 @app.post("/api/resolve-playlist")
-async def api_resolve_playlist(body: _ResolvePlaylistBody):
+async def api_resolve_playlist(body: _ResolvePlaylistBody, request: Request):
     """Deixa a UI mostrar 'N vídeos encontrados' e pedir confirmação antes de
     disparar vários downloads de uma vez.
 
@@ -6012,9 +6066,11 @@ async def api_resolve_playlist(body: _ResolvePlaylistBody):
     alvo lento parava o app inteiro para todo mundo."""
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado.")
-    url = await run_in_threadpool(_validate_media_url, body.url)
+    url = await _em_thread_de_rede(request, _validate_media_url, body.url)
     try:
-        urls, playlist_title = await run_in_threadpool(_resolve_playlist_urls, url)
+        urls, playlist_title = await _em_thread_de_rede(request, _resolve_playlist_urls, url)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(400, f"Não foi possível ler a URL: {e}")
     return {
@@ -6081,7 +6137,7 @@ async def api_download_advanced(
                 continue  # URL inválida — pula sem derrubar o restante do lote
         return ok
     # DNS síncrono: fora do laço de eventos
-    validated_seeds = await run_in_threadpool(_validar_todas)
+    validated_seeds = await _em_thread_de_rede(request, _validar_todas)
     if not validated_seeds:
         raise HTTPException(400, "Nenhuma URL válida informada")
 
@@ -6096,7 +6152,9 @@ async def api_download_advanced(
                 break                  # já bateu o teto: não expande as que sobram
             try:
                 # yt-dlp síncrono (até minutos num alvo lento): em thread, como /api/resolve-playlist
-                expanded, titulo = await run_in_threadpool(_resolve_playlist_urls, seed)
+                expanded, titulo = await _em_thread_de_rede(request, _resolve_playlist_urls, seed)
+            except HTTPException:
+                raise                  # rede cheia (429): não vira item único
             except Exception:
                 expanded, titulo = [seed], None  # falhou ao expandir — item único
             if len(expanded) > 1:
@@ -6121,15 +6179,20 @@ async def api_download_advanced(
         visibility=_visibility_for_new(request),
         container=container, audio_format=audio_format,
     )
-    task_ids: list[str | None] = []
-    for u, vinculo in final_urls:
-        try:
-            u = _validate_media_url(u)   # SSRF + scheme guard per URL (finding #10)
-            res = _kickoff_download_only(u, media_type, quality, **advanced, **vinculo)
-            task_ids.append(res["task_id"])
-        except Exception:
-            # Não derruba o lote inteiro por causa de um item; pula.
-            task_ids.append(None)
+    def _disparar_todas() -> list[str | None]:
+        # Em thread (revisão, volta 8): validar resolve DNS, e as URLs expandidas da
+        # playlist vêm de fora — no laço de eventos, um DNS lento parava o servidor.
+        ids: list[str | None] = []
+        for u, vinculo in final_urls:
+            try:
+                u = _validate_media_url(u)   # SSRF + scheme guard per URL (finding #10)
+                res = _kickoff_download_only(u, media_type, quality, **advanced, **vinculo)
+                ids.append(res["task_id"])
+            except Exception:
+                # Não derruba o lote inteiro por causa de um item; pula.
+                ids.append(None)
+        return ids
+    task_ids = await _em_thread_de_rede(request, _disparar_todas)
     return {
         "submitted":  sum(1 for t in task_ids if t),
         "skipped":    sum(1 for t in task_ids if not t),

@@ -179,6 +179,18 @@ def test_arquivo_repetido_no_pedido_transcreve_uma_vez(cliente):
     assert corpo["count"] == 1 and len(cliente.disparados) == 1
 
 
+def test_segundo_pedido_do_mesmo_arquivo_ve_a_tarefa_na_fila(cliente):
+    """Revisão volta 8: a tarefa só aparecia quando a thread ganhava vaga; dois pedidos
+    seguidos transcreviam o mesmo arquivo duas vezes e nada contava no teto de tarefas."""
+    _cria(cliente, "aula.mp4")
+    assert _post(files="aula.mp4")["count"] == 1
+    assert app._open_task_count() == 1
+    with pytest.raises(HTTPException) as e:
+        _post(files="aula.mp4")
+    assert "já está sendo processado" in e.value.detail
+    assert len(cliente.disparados) == 1
+
+
 def test_parametros_chegam_na_thread(cliente):
     """Modelo, idioma, tarefa e filtro de vícios têm que passar adiante."""
     _cria(cliente, "aula.mp4")

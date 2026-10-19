@@ -100,6 +100,11 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(apikeys, "_invalid_locked_until", 0.0)
     monkeypatch.setattr(apikeys, "_usage", deque(maxlen=200))
     monkeypatch.setattr(wa, "HISTORY_FILE", str(tmp_path / "history.json"))
+    # tarefas em memória por teste: desde a volta 8 a tarefa nasce "queued" no pedido, e uma
+    # de um teste anterior travava o arquivo de mesmo nome no seguinte (409)
+    monkeypatch.setattr(wa, "_tasks", {})
+    monkeypatch.setattr(wa, "_rede_em_uso", {})
+    monkeypatch.setattr(wa, "_rede_limitador", None)
     # Pastas também: /api/transcribe-existing com {"folder": ...} grava a pasta
     # nova no folders.json, e sem isto ia para o .whisper_data de verdade.
     monkeypatch.setattr(wa, "FOLDERS_FILE", str(tmp_path / "folders.json"))
@@ -3661,3 +3666,61 @@ def test_transcrever_de_novo_nao_aceita_item_privado(acervo_com_privado, monkeyp
     ck = sessao("public", modulos=["biblioteca"])
     s, _h, b = _form_lote("/api/transcribe-existing", {"files": "priv.mp4"}, ck)
     assert s == 404 and disparados == [], (s, b)
+
+
+# ── revisão volta 8: tarefas registradas na hora e rede fora do laço de eventos ──
+def _fora_do_laco() -> bool:
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+        return False
+    except RuntimeError:
+        return True
+
+
+def test_download_em_modo_auto_conta_no_teto_antes_da_thread(monkeypatch):
+    class ThreadParada:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            pass
+    monkeypatch.setattr(wa.threading, "Thread", ThreadParada)
+    res = wa._kickoff_download_only("https://exemplo.com/x", "auto", "best", existing_filename="a.mp4")
+    assert wa._tasks[res["task_id"]]["status"] == "queued"
+    assert wa._open_task_count() == 1 and wa._active_task_for("a.mp4") == res["task_id"]
+
+
+def test_download_avancado_e_retry_batch_validam_e_disparam_fora_do_laco(monkeypatch):
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    onde = []
+    monkeypatch.setattr(wa, "_validate_media_url", lambda u: onde.append(_fora_do_laco()) or u)
+    monkeypatch.setattr(wa, "_kickoff_download_only",
+                        lambda *a, **k: onde.append(_fora_do_laco()) or {"task_id": "t"})
+    ck = sessao("admin")
+    s, _h, b = _form_lote("/api/download-advanced", {"urls": "https://a.exemplo/1\nhttps://b.exemplo/2"}, ck)
+    assert s == 200 and json_de(b)["submitted"] == 2, (s, b)
+    assert onde and all(onde), onde
+    onde.clear()
+    monkeypatch.setattr(wa, "_retry_item", lambda fn: onde.append(_fora_do_laco()) or {"task_id": "t"})
+    s, _h, b = _form_lote("/api/retry-batch", {"files": json.dumps(["x.mp4", "y.mp4"])}, ck)
+    assert s == 200 and onde == [True, True], (s, b, onde)
+
+
+def test_rede_tem_teto_por_pessoa_e_global(monkeypatch):
+    import asyncio
+    import types as _t
+    pedido = _t.SimpleNamespace(state=_t.SimpleNamespace(usuario=_t.SimpleNamespace(id=5), api_key_id=None,
+                                                         role="public"))
+    monkeypatch.setattr(wa, "_rede_em_uso", {"u:5": wa._REDE_POR_PESSOA})
+    with pytest.raises(wa.HTTPException) as e:
+        asyncio.run(wa._em_thread_de_rede(pedido, lambda: 1))
+    assert e.value.status_code == 429
+    monkeypatch.setattr(wa, "_rede_em_uso", {})
+    assert asyncio.run(wa._em_thread_de_rede(pedido, lambda x: x + 1, 1)) == 2
+    assert wa._rede_em_uso == {}                                # devolve a vaga
+    lotado = _t.SimpleNamespace(borrowed_tokens=wa._REDE_THREADS, total_tokens=wa._REDE_THREADS)
+    monkeypatch.setattr(wa, "_rede_limitador", lotado)
+    with pytest.raises(wa.HTTPException) as e:
+        asyncio.run(wa._em_thread_de_rede(pedido, lambda: 1))
+    assert e.value.status_code == 429

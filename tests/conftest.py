@@ -194,13 +194,13 @@ def _dados_reais_intocados():
     novos = _listar() - antes
     assert not novos, f"a suíte gravou na pasta real de carrosséis: {sorted(novos)}"
     mudou = _assinatura_videos() ^ antes_videos
-    assert not mudou, f"a suíte mexeu na pasta real de Vídeos salvos: {sorted(mudou)[:5]}"
+    assert not mudou, f"a suíte mexeu na pasta real de Vídeos salvos: {sorted(mudou, key=str)[:5]}"
     mudou = _assinatura(_REAL_CONTAS, com_pasta=True) ^ antes_contas
-    assert not mudou, f"a suíte mexeu na pasta real de contas (login): {sorted(mudou)[:5]}"
+    assert not mudou, f"a suíte mexeu na pasta real de contas (login): {sorted(mudou, key=str)[:5]}"
     mudou = _assinatura_pastas() ^ antes_pastas
-    assert not mudou, f"a suíte mexeu nas pastas reais do acervo (folders.json): {sorted(mudou)}"
+    assert not mudou, f"a suíte mexeu nas pastas reais do acervo (folders.json): {sorted(mudou, key=str)}"
     mudou = _assinatura(_REAL_ROTEIROS) ^ antes_roteiros
-    assert not mudou, f"a suíte mexeu na pasta real de Roteiros: {sorted(mudou)[:5]}"
+    assert not mudou, f"a suíte mexeu na pasta real de Roteiros: {sorted(mudou, key=str)[:5]}"
 
 
 @pytest.fixture(autouse=True)
