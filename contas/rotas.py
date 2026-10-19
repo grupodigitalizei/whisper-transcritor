@@ -806,9 +806,9 @@ def _esqueci_em_segundo_plano(email: str, ip: "str | None", ua: "str | None") ->
             # validade: quem pede quase sempre apagou ou nunca achou o e-mail
             # do convite. Sai o PRÓPRIO convite de novo — um link de
             # recuperação no lugar mataria o convite e a tela de Usuários
-            # seguiria dizendo "enviado". Sai sem matar os anteriores
-            # (`manter_anteriores`): quem sabe o e-mail do convidado não
-            # derruba o link que ele já tem. O teto é o PRÓPRIO do "esqueci"
+            # seguiria dizendo "enviado". O convite novo, se o e-mail sair, mata os
+            # anteriores (decisão do usuário, como no GC): o mais novo está na
+            # caixa da pessoa. O teto é o PRÓPRIO do "esqueci"
             # (`convites.LIMITE_ESQUECI_POR_HORA`, e nada sai com
             # `LINKS_VIVOS_ESQUECI` convites valendo), separado do teto do
             # botão do admin: senão três pedidos anônimos por hora barravam o

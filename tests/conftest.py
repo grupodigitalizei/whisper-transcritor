@@ -209,3 +209,20 @@ def _sem_email_real_e_memoria_limpa(monkeypatch):
     yield
     convites._avisos_codigo.clear()
     tentativas._barradas_auditadas.clear()
+
+
+@pytest.fixture(autouse=True)
+def _roteiros_isolados(tmp_path_factory):
+    """Banco de Roteiros temporário em todo teste (revisão volta 5): sem isto, um teste que
+    roda o boot do app (lifespan) abria o .whisper_data/roteiros real e marcava como erro os
+    roteiros que estavam gerando. Quem precisa de outro lugar troca dentro do teste."""
+    try:
+        from roteiros import db as rdb
+    except ImportError:
+        yield
+        return
+    rdb.set_base_dir(str(tmp_path_factory.mktemp("roteiros_iso")))
+    try:
+        yield
+    finally:
+        rdb.set_base_dir(None)

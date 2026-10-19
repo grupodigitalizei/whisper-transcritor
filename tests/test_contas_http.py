@@ -3530,3 +3530,20 @@ def test_reivindicar_de_novo_com_o_mesmo_segredo_e_aceito():
     assert _bruto("POST", "/api/auth/redefinir/abrir", {"aba": meu}, headers=org, cookies={"wt_link": reiv})[0] == 200
     s, _h, b = _bruto("POST", "/api/auth/redefinir/abrir", {"aba": "b" * 36}, headers=org, cookies={"wt_link": reiv})
     assert s == 400 and "outra aba" in json_de(b)["detail"]
+
+
+def test_visibilidade_em_lista_le_os_catalogos_uma_vez(monkeypatch):
+    """Revisão volta 5: a regra por item relia os JSON a cada nome (O(N²) no laço de eventos)."""
+    hist = [{"file": f"a{i}.mp4", "status": "done", "visibility": "public"} for i in range(300)]
+    hist.append({"file": "priv.webm", "status": "done", "visibility": "private"})
+    leituras = {"n": 0}
+
+    def le():
+        leituras["n"] += 1
+        return [dict(h) for h in hist]
+    monkeypatch.setattr(wa, "_load_history", le)
+    monkeypatch.setattr(wa, "_load_media", lambda: [{"file": "priv.mp4", "status": "done", "visibility": "public"}])
+    visivel = wa._visibilidade_da_equipe()
+    assert all(visivel(f"a{i}.mp4") for i in range(300)) and leituras["n"] == 1
+    assert not visivel("priv.webm") and not visivel("priv.mp4")      # stem com entrada privada
+    assert visivel("a1.mp4") == wa._arquivo_visivel_para_equipe("a1.mp4")

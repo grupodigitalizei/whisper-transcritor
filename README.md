@@ -313,9 +313,8 @@ para abrir o link do e-mail de novo — ele continua valendo até a senha ser sa
 
 Quem foi convidado e ainda tem o convite na validade recebe pelo "esqueci" o
 **próprio convite de novo** (e não um link de recuperação), até 3 vezes por
-hora. Esse reenvio tem teto próprio e para quando a pessoa já tem 5 convites
-valendo; ele não gasta os 3 envios por hora do "Reenviar convite" do menu
-Ações.
+hora; cada convite que sai mata os anteriores. Esse reenvio tem teto próprio e
+não gasta os 3 envios por hora do "Reenviar convite" do menu Ações.
 
 Outras variáveis (todas opcionais, com o padrão): `WHISPER_SESSAO_DIAS=30`,
 `WHISPER_2FA_ADMIN=1`, `WHISPER_LOGIN_MAX_TENTATIVAS=8`,

@@ -291,32 +291,48 @@ def _arquivo_visivel_para_equipe(filename: str) -> bool:
     """A regra inteira de `_require_file_access` (nome exato + stem), para quem confere fora de
     um pedido — o job do carrossel relê a transcrição depois (revisão, volta 3: só o nome
     exato deixava o provisório público ler a transcrição que o admin despublicou)."""
-    history, media = _load_history(), _load_media()
-    if _visibility_for_file(filename, history, media) != VIS_PUBLIC:
-        return False
-    # Resultado (results/<stem>/), extras (<stem>.capa.jpg, .meta.json…) e a
-    # remoção de transcrição são achados pelo STEM, não pelo nome exato. Um
-    # download que trocou de extensão (formato "Original", Google Drive,
-    # imagem, redes sociais) deixa um segundo nome com o mesmo stem — o
-    # provisório, às vezes ainda marcado público. Se QUALQUER entrada com esse
-    # stem for privada, o nome pedido também é: senão o provisório lia e
-    # apagava a transcrição do item que o admin despublicou.
-    #
-    # Fica de fora só a entrada provisória presa em "processando" sem arquivo
-    # no disco (restos de downloads antigos): ela não guarda nada, e contá-la
-    # trancava para a equipe um item que o admin publicou depois.
-    stem = os.path.splitext(filename)[0]
+    return _visibilidade_da_equipe()(filename)
+
+
+def _visibilidade_da_equipe(history: list | None = None, media: list | None = None):
+    """Devolve `visivel(nome) -> bool` com os catálogos lidos UMA vez e um índice dos stems
+    com entrada privada. Para listas (download-all, active-tasks, ZIP de selecionados):
+    chamar a regra item por item relia os dois JSON e varria tudo de novo — O(N²) no laço
+    de eventos, e 5 mil itens travavam o servidor por ~30 s (revisão, volta 5).
+
+    A regra: o nome exato precisa ser público (o histórico vence a mídia, e quem não está em
+    catálogo nenhum usa a intenção do kickoff), e nenhuma OUTRA entrada com o mesmo stem pode
+    ser privada. Resultado (results/<stem>/), extras (<stem>.capa.jpg, .meta.json…) e a
+    remoção de transcrição são achados pelo STEM: um download que trocou de extensão deixa
+    um segundo nome com o mesmo stem, às vezes ainda público. Fica de fora a entrada
+    provisória presa em "processando" sem arquivo no disco (resto de download antigo)."""
+    history = _load_history() if history is None else history
+    media = _load_media() if media is None else media
+    exato: dict = {}
+    for entry in list(history) + list(media):      # o histórico vence (como _visibility_for_file)
+        nome = entry.get("file") or ""
+        if nome and nome not in exato:
+            exato[nome] = _vis_of(entry)
+    privados_por_stem: dict = {}
     for entry in list(history) + list(media):
-        outro = entry.get("file") or ""
-        if outro == filename or os.path.splitext(outro)[0] != stem:
+        nome = entry.get("file") or ""
+        if not nome or _vis_of(entry) == VIS_PUBLIC:
             continue
-        if _vis_of(entry) == VIS_PUBLIC:
+        if entry.get("status") == "processing" and not os.path.exists(os.path.join(UPLOAD_DIR, nome)):
             continue
-        if (entry.get("status") == "processing"
-                and not os.path.exists(os.path.join(UPLOAD_DIR, outro))):
-            continue
-        return False
-    return True
+        privados_por_stem.setdefault(os.path.splitext(nome)[0], set()).add(nome)
+
+    def visivel(filename: str) -> bool:
+        if not filename:
+            return False
+        vis = exato.get(filename)
+        if vis is None:
+            vis = _pending_visibility(filename)
+        if vis != VIS_PUBLIC:
+            return False
+        outros = privados_por_stem.get(os.path.splitext(filename)[0], ())
+        return not any(o != filename for o in outros)
+    return visivel
 
 def _atomic_write_json(path: str, data) -> None:
     """Write JSON to `path` atomically: dump to a temp file in the same dir,
@@ -4061,10 +4077,9 @@ async def api_active_tasks(request: Request, include_paused: bool = False):
                  if t.get("status") in wanted}
     if role == auth.ROLE_ADMIN:
         return alive
-    # Carrega os catálogos uma vez e reaproveita para todas as tarefas.
-    history, media = _load_history(), _load_media()
-    return {tid: t for tid, t in alive.items()
-            if _visibility_for_file(t.get("filename") or "", history, media) == VIS_PUBLIC}
+    # Carrega os catálogos uma vez e aplica a regra inteira (nome exato + stem) a todas.
+    visivel = _visibilidade_da_equipe()
+    return {tid: t for tid, t in alive.items() if visivel(t.get("filename") or "")}
 
 @app.post("/api/reset-stale")
 async def api_reset_stale(request: Request):
@@ -4188,10 +4203,13 @@ async def api_download_all(request: Request):
     # inteiro. Montamos a lista de diretórios permitidos a partir do histórico
     # já filtrado pelo papel de quem pediu.
     papel = _role_of(request)
-    # equipe: além do recorte da lista, a regra inteira do acesso direto (nome exato + stem)
+    # equipe: além do recorte da lista, a regra inteira do acesso direto (nome exato + stem),
+    # com os catálogos lidos uma vez só
+    historico = _load_history()
+    visivel = None if papel == auth.ROLE_ADMIN else _visibilidade_da_equipe(historico, _load_media())
     allowed_dirs = {_result_base(h.get("file") or "")
-                    for h in _scope_entries(_load_history(), papel)
-                    if papel == auth.ROLE_ADMIN or _arquivo_visivel_para_equipe(h.get("file") or "")}
+                    for h in _scope_entries(historico, papel)
+                    if visivel is None or visivel(h.get("file") or "")}
     allowed_dirs.discard("")
 
     def _montar():
@@ -4223,6 +4241,13 @@ async def api_download_selected_zip(request: Request, files: str = Form(...),
 
     if not filenames:
         raise HTTPException(400, "Nenhum arquivo selecionado")
+    if not all(isinstance(f, str) for f in filenames):
+        raise HTTPException(400, "Cada item de 'files' deve ser string")
+    # nomes repetidos não pesam duas vezes, e a lista tem teto (cada item é conferido)
+    filenames = list(dict.fromkeys(filenames))
+    if len(filenames) > 5000:
+        raise HTTPException(400, "Seleção grande demais (máximo de 5000 itens por ZIP).")
+    visivel = None if _is_admin(request) else _visibilidade_da_equipe()
 
     # Parse format whitelist
     valid_formats = {"txt", "srt", "json", "timestamps", "md"}
@@ -4254,7 +4279,8 @@ async def api_download_selected_zip(request: Request, files: str = Form(...),
         # Um item privado no meio da seleção derruba o ZIP inteiro com 404, em
         # vez de sair sem ele: a tela de um usuário público só lista itens
         # públicos, então uma seleção mista significa pedido forjado.
-        _require_file_access(fn, request)
+        if visivel is not None and not visivel(fn):
+            raise HTTPException(404, "Arquivo não encontrado")
         base = _result_base(fn)
         d = os.path.join(RESULTS_DIR, base)
         # Defense-in-depth: ensure path stays inside RESULTS_DIR

@@ -805,6 +805,9 @@ def test_lifespan_zera_jobs_velhos(tmp_path, monkeypatch):
     app.carousel_store.patch_server(doc["id"], lambda d: d.update(status="gerando_imagens"))
     monkeypatch.setattr(app, "CAROUSELS_DIR", app.carousel_store.base_dir())   # o lifespan religa o base dir
     monkeypatch.setattr(app, "VIDEOS_DIR", str(tmp_path / "videos"))           # idem para Vídeos salvos
+    # e para Roteiros: o boot marca como erro os roteiros "gerando" — no banco REAL, isso
+    # quebrava a geração em andamento de quem usava o app enquanto a suíte rodava (volta 5)
+    monkeypatch.setattr(app, "ROTEIROS_DIR", str(tmp_path / "roteiros"))
 
     async def go():
         async with app._lifespan(app.app):
@@ -818,6 +821,7 @@ def test_lifespan_zera_jobs_velhos(tmp_path, monkeypatch):
         run(go())
     finally:
         app.videos_db.set_base_dir(None)
+        app.roteiros_db.set_base_dir(None)
     assert os.path.isfile(tmp_path / "videos" / "videos.db")                  # o boot cria o banco
     assert run(R.api_carousel_get(doc["id"]))["status"] == "pronto"
     assert carousel.deps()["transcribe"] is app._carousel_transcribe
@@ -856,11 +860,13 @@ def test_storage_conhece_a_categoria_carrosseis():
 def test_carrossel_da_equipe_nao_le_transcricao_que_virou_privada(monkeypatch):
     """Revisão (itens privados): o job lê depois do pedido; o item pode ter virado privado."""
     monkeypatch.setattr(app, "_load_result_files", lambda f: {"text": "texto da aula"})
-    monkeypatch.setattr(app, "_visibility_for_file", lambda f, *a, **k: app.VIS_PRIVATE)
+    vis = {"v": app.VIS_PRIVATE}
+    monkeypatch.setattr(app, "_load_history", lambda: [{"file": "aula.mp4", "status": "done", "visibility": vis["v"]}])
+    monkeypatch.setattr(app, "_load_media", lambda: [])
     with pytest.raises(ValueError):
         app._carousel_load_transcript("aula.mp4", user=app.auth.ROLE_PUBLIC)
     assert app._carousel_load_transcript("aula.mp4", user=app.auth.ROLE_ADMIN) == "texto da aula"
-    monkeypatch.setattr(app, "_visibility_for_file", lambda f, *a, **k: app.VIS_PUBLIC)
+    vis["v"] = app.VIS_PUBLIC
     assert app._carousel_load_transcript("aula.mp4", user=app.auth.ROLE_PUBLIC) == "texto da aula"
 
 

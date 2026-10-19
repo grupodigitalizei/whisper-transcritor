@@ -372,6 +372,9 @@ async function _usrDepois(r, textoOk, focoUid) {
   if (!r.ok) {
     if (_usrTratarBloqueio(r)) return false;
     showToast(_usrErro(r, 'Não foi possível concluir.'), 'error');
+    // 400 pedindo senha numa ação que a tela achava que não pedia: outro admin mudou o papel
+    // desta conta — relê a lista para o próximo clique abrir o pedido de senha
+    if (r.status === 400) { await carregarUsuarios(focoUid); return false; }
     // 404: a conta (ou a sessão) sumiu — removida por outro admin, por
     // exemplo. Relê a lista, senão a linha velha ficava na tabela e cada
     // clique dava o mesmo erro.
@@ -817,7 +820,8 @@ async function criarUsuario(ev) {
   _usrOcupado = true; btn.disabled = true; btn.textContent = 'Criando…';
   const r = await _usrApi('POST', '/api/contas/admin/usuarios', corpo);
   _usrOcupado = false; btn.disabled = false; btn.textContent = 'Criar conta';
-  _usrEl('usr-novo-senha').value = '';
+  // a senha do admin só sai quando ela foi o problema (403/429) ou deu certo
+  if (r.ok || r.status === 403 || r.status === 429) _usrEl('usr-novo-senha').value = '';
   if (!r.ok) {
     // 403 aqui pode ser a senha do admin errada (criar administrador): fica no modal.
     // Só o 409 (falta o 2FA de quem administra) vira o aviso de bloqueio.

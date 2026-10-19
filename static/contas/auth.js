@@ -494,6 +494,8 @@
   const PRECISA_ABRIR = '__abrir__';
 
   function telaRedefinir() {
+    // (Caminho legado, para links com ?token= que o servidor não redirecionou: hoje todo link
+    // chega por ?link=1, com o token num cookie — ver o ramo PRECISA_ABRIR abaixo.)
     // O token é um passe para a conta. Sai da barra de endereço na hora
     // (histórico, print, quem olha por cima do ombro, extensão que lê a
     // URL) e fica nesta variável — e no sessionStorage desta aba, para um
@@ -575,7 +577,8 @@
       const textoAbrindo = $('texto-abrindo');
       const tentar = $('tentar-abrir');
       if (etapaAbrindo) etapaAbrindo.hidden = false;
-      if (textoAbrindo) focar(textoAbrindo);
+      // o texto entra DEPOIS de a região aparecer, para o leitor de tela anunciar
+      if (textoAbrindo) { textoAbrindo.textContent = ''; textoAbrindo.textContent = 'Abrindo o link…'; focar(textoAbrindo); }
       const sairDoAbrindo = () => { if (etapaAbrindo) etapaAbrindo.hidden = true; };
       // O segredo é gerado AQUI e fica só na memória desta página; repetir com o mesmo
       // segredo é aceito (a 1ª resposta pode ter se perdido no caminho).

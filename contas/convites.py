@@ -60,9 +60,9 @@ LIMITE_POR_HORA = 3
 # em rotas.py). Esse pedido é ANÔNIMO — qualquer um que saiba o e-mail — e por isso
 # tem um teto PRÓPRIO, em memória, separado do `envios` que o botão do admin e a CLI
 # usam: no mesmo teto, 3 pedidos anônimos por hora barravam o "Reenviar convite" do
-# admin para sempre. E como esse reenvio não mata os links anteriores
-# (`manter_anteriores`), ele também para quando a pessoa já tem
-# `LINKS_VIVOS_ESQUECI` convites valendo: a caixa dela já tem esses e-mails.
+# admin para sempre. Ele também para quando a pessoa já tem `LINKS_VIVOS_ESQUECI`
+# convites valendo (só acontece se os envios anteriores falharam: cada envio que sai
+# mata os anteriores — decisão do usuário).
 LIMITE_ESQUECI_POR_HORA = 3
 LINKS_VIVOS_ESQUECI = 5
 POR_ESQUECI = "esqueci"

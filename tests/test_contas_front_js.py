@@ -305,6 +305,8 @@ def test_cinco_401_seguidos_no_prazo_voltam_para_a_senha():
 
 
 def test_redefinir_guarda_o_token_na_aba_e_sobrevive_ao_recarregar():
+    # (caminho LEGADO: links com ?token= que o servidor não redirecionou; hoje todo link chega
+    # por ?link=1 — ver test_link_pelo_cookie_*)
     r = _rodar_auth(r"""
       const a = montarAuth({ tela: 'redefinir', search: '?token=TOK123&convite=1', respostas: () => ({}) });
       const guardado = a.sess['wt:redefinir'];
@@ -881,3 +883,34 @@ def test_link_pelo_cookie_reivindica_tenta_de_novo_e_nao_guarda_o_segredo():
     assert abrir1[0] == abrir2[0] == "/api/auth/redefinir/abrir"
     assert abrir1[1]["aba"] == abrir2[1]["aba"] and len(abrir1[1]["aba"]) == 36   # o mesmo segredo
     assert troca == ["/api/auth/redefinir", {"token": "", "aba": abrir1[1]["aba"], "senha": "senha-nova-123456"}]
+
+
+
+def test_link_pelo_cookie_segunda_aba_e_cookie_vencido_mostram_abrir_de_novo():
+    """Revisão volta 5: os dois "abra o link de novo" do fluxo por cookie."""
+    r = _rodar_auth(r"""
+      const outra = montarAuth({ tela: 'redefinir', search: '?link=1', respostas: (url) =>
+        ({ status: 400, json: { detail: 'Este link já foi aberto em outra aba ou janela.', sem_link: true } }) });
+      await espera(); await espera();
+      const venc = montarAuth({ tela: 'redefinir', search: '?link=1', respostas: (url, corpo) => url.endsWith('/abrir')
+        ? { status: 200, json: { ok: true, aba: corpo.aba } }
+        : { status: 400, json: { detail: 'Abra de novo o link que você recebeu.', sem_link: true } } });
+      await espera(); await espera();
+      venc.els('senha-nova').value = 'senha-nova-123456';
+      venc.els('senha-repetir').value = 'senha-nova-123456';
+      await venc.els('form-redefinir').disparar('submit'); await espera();
+      console.log(JSON.stringify({
+        outra: { titulo: outra.els('titulo-link-ruim').textContent, form: outra.els('etapa-senha-nova').hidden === false,
+                 botao: outra.els('botao-novo-link').textContent },
+        venc: { titulo: venc.els('titulo-link-ruim').textContent, ruim: venc.els('etapa-link-ruim').hidden === false } }));
+    """)
+    assert r["outra"] == {"titulo": "Abra o link de novo", "form": False, "botao": "O link expirou? Peça um novo"}
+    assert r["venc"] == {"titulo": "Abra o link de novo", "ruim": True}
+
+
+def test_conta_erro_de_codigo_mantem_a_senha_e_foca_o_codigo():
+    """Revisão volta 5: o conserto da volta 4 não tinha teste."""
+    codigo = _ler("static/js/pages/conta.js")
+    assert "const erroDeCodigo = !r.ok && r.status === 403 && /^Código/.test(_contaErro(r, ''));" in codigo
+    assert "if (!erroDeCodigo) campo.value = '';" in codigo
+    assert "(erroDeCodigo ? campoCodigo : campo).focus();" in codigo
