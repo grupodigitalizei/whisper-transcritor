@@ -1135,7 +1135,8 @@
   //  Adicionar vídeos (um ou vários links)
   // ─────────────────────────────────────────────────────────────
   var addEl = null;
-  var BATCH_MAX = 50;
+  var BATCH_MAX = 50;      // links por pedido (o servidor aceita até 50 por POST)
+  var ENVIO_MAX = 200;     // links por colagem: o tamanho da fila do servidor (_VS_MAX_QUEUE)
   var SINGLE_POLL_MS = 1500;
   var BATCH_POLL_MS = 2500;
 
@@ -1176,18 +1177,42 @@
     var a = S.add;
     if (!a || a.mode !== 'input' || a.sending) return;
     var p = parseLinks(a.text);
-    var enviar = p.valid.slice(0, BATCH_MAX);
+    // Todos os links colados (até o tamanho da fila), em pacotes de BATCH_MAX, um depois do
+    // outro: antes só os primeiros 50 iam e o resto ficava "envie de novo".
+    var enviar = p.valid.slice(0, ENVIO_MAX);
     if (!enviar.length) return;
-    var body = { urls: enviar.map(function (x) { return x.url; }) };
-    if (a.col === '__new') { if (a.newCol.trim()) body.new_collection = a.newCol.trim(); }
-    else if (a.col) body.collection_id = Number(a.col);
-    a.error = null; a.dup = null; a.sending = true; renderAdd();
+    var base = {};
+    if (a.col === '__new') { if (a.newCol.trim()) base.new_collection = a.newCol.trim(); }
+    else if (a.col) base.collection_id = Number(a.col);
+    var semColecao = !base.collection_id && !base.new_collection;
+    a.error = null; a.dup = null; a.sending = true; a.progresso = null; renderAdd();
     try {
-      var r = await api('POST', '/batch', body);
+      var res = [];
+      var r = {};
+      for (var i = 0; i < enviar.length; i += BATCH_MAX) {
+        var body = { urls: enviar.slice(i, i + BATCH_MAX).map(function (x) { return x.url; }) };
+        // coleção nova: criada no 1º pacote; os outros entram nela pelo id
+        if (r.collection_id) body.collection_id = r.collection_id;
+        else if (base.collection_id) body.collection_id = base.collection_id;
+        else if (base.new_collection) body.new_collection = base.new_collection;
+        if (enviar.length > BATCH_MAX) {
+          a.progresso = 'Enviando ' + Math.min(i + BATCH_MAX, enviar.length) + ' de ' + enviar.length + '…';
+          renderAdd();
+        }
+        try {
+          r = await api('POST', '/batch', body);
+        } catch (e) {
+          if (!res.length) throw e;            // nada entrou: mostra o erro no próprio modal
+          // pacotes anteriores já estão na fila: mostra o que entrou e o que ficou de fora
+          res = res.concat(enviar.slice(i).map(function (x) {
+            return { url: x.url, status: 'full', detail: 'Não enviado (' + e.message + '): envie este de novo.' };
+          }));
+          break;
+        }
+        res = res.concat(r.results || []);
+      }
       await reloadList();
       schedulePoll();
-      var res = r.results || [];
-      var semColecao = !body.collection_id && !body.new_collection;
       if (enviar.length === 1 && res.length === 1 && res[0].status === 'queued') {
         startTracking(res[0].video_id, res[0].url);
         return;
@@ -1200,8 +1225,8 @@
       S.add = { mode: 'batch', collectionId: r.collection_id, jobs: {},
                 items: res.concat(p.invalid.map(function (x) {
                   return { url: x.raw, status: 'invalid', detail: 'Não é um link do Instagram, TikTok ou Facebook.' };
-                })).concat(p.valid.slice(BATCH_MAX).map(function (x) {
-                  return { url: x.url, status: 'full', detail: 'Mais de ' + BATCH_MAX + ' links: envie este de novo.' };
+                })).concat(p.valid.slice(ENVIO_MAX).map(function (x) {
+                  return { url: x.url, status: 'full', detail: 'Mais de ' + ENVIO_MAX + ' links: envie este de novo.' };
                 })) };
       renderAdd();
       pollBatch();
@@ -1320,15 +1345,15 @@
     // só resumo, lista, erro e botão mudam enquanto digita: o campo nunca é recriado
     var sync = function () {
       var p = parseLinks(a.text);
-      var n = Math.min(p.valid.length, BATCH_MAX);
+      var n = Math.min(p.valid.length, ENVIO_MAX);
       resumo.textContent = !p.valid.length && !p.invalid.length ? 'Aguardando links'
         : plural(p.valid.length, 'link válido', 'links válidos')
           + (p.invalid.length ? ' · ' + plural(p.invalid.length, 'ignorado', 'ignorados') : '')
-          + (p.valid.length > BATCH_MAX ? ' · só os primeiros ' + BATCH_MAX + ' vão agora' : '');
+          + (p.valid.length > ENVIO_MAX ? ' · só os primeiros ' + ENVIO_MAX + ' vão agora' : '');
       resumo.style.color = p.valid.length ? 'var(--cv-blue)' : 'var(--cv-muted)';
       clear(lista);
       if (p.valid.length + p.invalid.length > 1) {
-        p.valid.slice(0, BATCH_MAX).forEach(function (x) {
+        p.valid.slice(0, ENVIO_MAX).forEach(function (x) {
           add(lista, h('div', { class: 'vs-linkrow' }, h('span', { class: 'vs-tag-plat vs-tag-sm', text: PLAT[x.platform] }),
             h('span', { class: 'vs-linkurl', text: x.url })));
         });
@@ -1337,7 +1362,7 @@
             h('span', { class: 'vs-linkurl', text: x.raw })));
         });
       }
-      go.textContent = a.sending ? 'Enviando…' : (n > 1 ? 'Transcrever e categorizar ' + n + ' vídeos' : 'Transcrever e categorizar');
+      go.textContent = a.sending ? (a.progresso || 'Enviando…') : (n > 1 ? 'Transcrever e categorizar ' + n + ' vídeos' : 'Transcrever e categorizar');
       go.disabled = !n || !!a.sending;
       clear(errBox);
       if (a.error) add(errBox, h('div', { class: 'vs-alert vs-alert-err', role: 'alert' }, a.error,
