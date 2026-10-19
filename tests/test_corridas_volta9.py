@@ -218,3 +218,35 @@ def test_tentar_de_novo_de_um_item_usa_thread_e_reserva(monkeypatch):
     with pytest.raises(app.HTTPException) as e:
         asyncio.run(app.api_retry("x.mp4", _admin_req()))
     assert e.value.status_code == 429
+
+
+class _UploadLento:
+    """A leitura do Starlette cede a vez (await) acima de 1 MB; aqui, sempre."""
+    def __init__(self):
+        self.filename = "a.mp3"
+        self.n = 0
+
+    async def read(self, _k):
+        await asyncio.sleep(0.05)
+        self.n += 1
+        return b"x" if self.n == 1 else b""
+
+
+def test_uploads_simultaneos_respeitam_o_teto(tmp_path, monkeypatch):
+    """Revisão volta 11: o upload conferia o teto e só registrava depois de ler o arquivo."""
+    monkeypatch.setattr(app, "UPLOAD_DIR", str(tmp_path))
+    for f in ("_save_to_history", "_save_media", "_mark_pending_visibility", "_ensure_folder_tree",
+              "_pasta_nova_exige_modulo"):
+        monkeypatch.setattr(app, f, lambda *a, **k: None)
+    monkeypatch.setattr(app, "_visibility_for_new", lambda r: "public")
+    monkeypatch.setattr(app.threading, "Thread", _ThreadParada)
+    monkeypatch.setattr(app, "_tasks", {f"v{i}": {"status": "queued"} for i in range(app._MAX_OPEN_TASKS - 5)})
+
+    async def varios():
+        return await asyncio.gather(*[app.api_transcribe(_req(1), None, file=_UploadLento(), model="turbo",
+                                                         language="pt", task="transcribe", filter_fillers="false",
+                                                         folder="") for _ in range(50)], return_exceptions=True)
+    r = asyncio.run(varios())
+    assert app._open_task_count() <= app._MAX_OPEN_TASKS
+    assert sum(1 for x in r if isinstance(x, dict)) == 5, r
+    assert app._vagas_reservadas == 0

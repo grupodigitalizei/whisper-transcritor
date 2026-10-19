@@ -22,7 +22,7 @@
 >   (ZIP da Biblioteca sem repetidos e com teto; visibilidade em lote com os catálogos lidos uma
 >   vez; a suíte isola Roteiros, jobs da API v1 e webhooks do boot). Volta 7: limites de tarefas
 >   e catálogos lidos fora do laço de eventos, testes das regras em lote. Suíte (2026-10-19, sem
->   `test_carousel_render.py`, que depende do Ego Browser exportar slides): 2390 passando,
+>   `test_carousel_render.py`, que depende do Ego Browser exportar slides): 2391 passando,
 >   2 pulados (os dois do werkzeug, que não é dependência). Voltas 8 e 9: pool próprio para
 >   trabalho de rede (8 vagas, 2 só do admin, 2 por pessoa), teto e trava por arquivo reservados
 >   sem janela. Com o app no ar na mesma cópia (processo do app escutando numa porta), contas,

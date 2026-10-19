@@ -4016,50 +4016,52 @@ async def api_transcribe(
     folder:          str        = Form(""),
 ):
     _validate_transcribe_params(model, task)
-    _assert_task_capacity(1)      # o teto agregado valia só para as rotas de URL (revisão volta 7)
-    original_name = file.filename or f"audio_{uuid.uuid4().hex[:8]}.mp3"
-    task_id  = str(uuid.uuid4())
-    # O nome de exibição (original_name) é preservado como veio. Já o nome que vai
-    # para o disco tem separadores e caracteres de controle trocados por "_": o
-    # prefixo aleatório já barrava traversal na prática, mas sanitizar é defesa
-    # bem menos frágil e ainda evita que um "\n" no nome contamine as listas
-    # separadas por quebra de linha usadas nas operações em lote.
-    safe_stem = re.sub(r"[/\\\x00-\x1f]+", "_", original_name).strip() \
-                or f"audio_{uuid.uuid4().hex[:8]}.mp3"
-    filename = f"{task_id[:8]}_{safe_stem}"
-    # Enviado por funcionário nasce público; enviado pelo admin nasce privado.
-    _mark_pending_visibility(filename, _visibility_for_new(request))
+    # vaga reservada até a tarefa existir: a leitura do upload cede a vez (await), e uploads
+    # simultâneos passavam todos pela conferência do teto (revisão, volta 11)
+    with _reservar_vagas(1):
+        original_name = file.filename or f"audio_{uuid.uuid4().hex[:8]}.mp3"
+        task_id  = str(uuid.uuid4())
+        # O nome de exibição (original_name) é preservado como veio. Já o nome que vai
+        # para o disco tem separadores e caracteres de controle trocados por "_": o
+        # prefixo aleatório já barrava traversal na prática, mas sanitizar é defesa
+        # bem menos frágil e ainda evita que um "\n" no nome contamine as listas
+        # separadas por quebra de linha usadas nas operações em lote.
+        safe_stem = re.sub(r"[/\\\x00-\x1f]+", "_", original_name).strip() \
+                    or f"audio_{uuid.uuid4().hex[:8]}.mp3"
+        filename = f"{task_id[:8]}_{safe_stem}"
+        # Enviado por funcionário nasce público; enviado pelo admin nasce privado.
+        _mark_pending_visibility(filename, _visibility_for_new(request))
 
-    # Validate/normalize destination folder (auto-create ancestors so the tree shows it)
-    folder = _validate_folder_name(folder) if folder else ""
-    _pasta_nova_exige_modulo(request, folder)
-    _ensure_folder_tree(folder)
+        # Validate/normalize destination folder (auto-create ancestors so the tree shows it)
+        folder = _validate_folder_name(folder) if folder else ""
+        _pasta_nova_exige_modulo(request, folder)
+        _ensure_folder_tree(folder)
 
-    # Stream the upload to disk in chunks (never buffer the whole file in RAM)
-    # and enforce a size ceiling — prevents memory exhaustion (audit finding #2).
-    upload_path = os.path.join(UPLOAD_DIR, filename)
-    size = 0
-    try:
-        with open(upload_path, "wb") as f:
-            while True:
-                chunk = await file.read(UPLOAD_CHUNK)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    raise HTTPException(
-                        413, f"Arquivo excede o limite de {MAX_UPLOAD_BYTES // (1024*1024)} MB")
-                f.write(chunk)
-    except HTTPException:
-        _safe_remove(upload_path)   # drop the partial upload
-        raise
-    except Exception as e:
-        _safe_remove(upload_path)
-        _log_interno("upload", e)
-        raise HTTPException(500, "Erro ao salvar o upload. Detalhes no log do servidor.")
+        # Stream the upload to disk in chunks (never buffer the whole file in RAM)
+        # and enforce a size ceiling — prevents memory exhaustion (audit finding #2).
+        upload_path = os.path.join(UPLOAD_DIR, filename)
+        size = 0
+        try:
+            with open(upload_path, "wb") as f:
+                while True:
+                    chunk = await file.read(UPLOAD_CHUNK)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            413, f"Arquivo excede o limite de {MAX_UPLOAD_BYTES // (1024*1024)} MB")
+                    f.write(chunk)
+        except HTTPException:
+            _safe_remove(upload_path)   # drop the partial upload
+            raise
+        except Exception as e:
+            _safe_remove(upload_path)
+            _log_interno("upload", e)
+            raise HTTPException(500, "Erro ao salvar o upload. Detalhes no log do servidor.")
 
-    _set_task(task_id, status="queued", progress=0,
-              name=original_name, filename=filename)
+        _set_task(task_id, status="queued", progress=0,
+                  name=original_name, filename=filename)
 
     # Register immediately in history so it survives refresh
     _save_to_history(filename, {}, model, status="queued", task_id=task_id, original_name=_result_base(original_name),
@@ -10369,7 +10371,9 @@ async def v1_create_from_url(
     Para arquivos grandes, prefira este caminho ao upload."""
     if not YT_DLP_OK:
         raise _V1HTTPError(503, "unavailable", "O download por link está indisponível neste servidor.")
-    url = _validate_media_url(body.url)     # SSRF; pelo atributo do módulo (monkeypatch nos testes)
+    # SSRF; pelo atributo do módulo (monkeypatch nos testes). Em thread: resolve DNS, e no laço
+    # de eventos um host lento parava o servidor (registrado na revisão, volta 11)
+    url = await run_in_threadpool(_validate_media_url, body.url)
     language, folder = _v1_validate_common(body.model, body.task, body.language, body.folder)
     meta = _v1_parse_metadata(body.metadata)
     wh_url, wh_inc = _v1_webhook_plan(body.webhook_url, body.webhook_include_text)
