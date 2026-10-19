@@ -1,0 +1,127 @@
+    <div class="settings-grid cfg-geral-grid">
+      <div class="settings-col">
+      <p style="font-size:12.5px;color:var(--slate-600);line-height:1.55;margin-bottom:4px">
+        Controle quantos downloads e transcrições rodam ao mesmo tempo. Aumente para acelerar o lote; diminua se a máquina ficar lenta ou o site bloquear muitos downloads simultâneos.
+      </p>
+
+      <div>
+        <label class="field-label" for="set-download-concurrent">Downloads em paralelo</label>
+        <small style="display:block;font-size:11px;color:var(--slate-500);margin:-4px 0 6px">
+          Quantos vídeos/áudios o yt-dlp baixa ao mesmo tempo. Recomendado: 2–4.
+        </small>
+        <select id="set-download-concurrent" class="select" style="height:40px;padding:0 12px">
+          <option value="1">1</option><option value="2">2</option><option value="3" selected>3</option>
+          <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+          <option value="8">8</option><option value="10">10</option><option value="12">12</option><option value="16">16</option>
+        </select>
+      </div>
+
+      <div>
+        <label class="field-label" for="set-transcribe-concurrent">Transcrições em paralelo</label>
+        <small style="display:block;font-size:11px;color:var(--slate-500);margin:-4px 0 6px">
+          Quantas transcrições Whisper rodam ao mesmo tempo. Cada uma usa CPU/GPU pesada — só aumente em máquinas potentes.
+        </small>
+        <select id="set-transcribe-concurrent" class="select" style="height:40px;padding:0 12px">
+          <option value="1" selected>1</option><option value="2">2</option><option value="3">3</option>
+          <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+          <option value="8">8</option><option value="10">10</option><option value="12">12</option><option value="16">16</option>
+        </select>
+      </div>
+
+      <div>
+        <label class="field-label" for="set-compress-concurrent">Compressões em paralelo</label>
+        <small style="display:block;font-size:11px;color:var(--slate-500);margin:-4px 0 6px">
+          Quantos vídeos são comprimidos ao mesmo tempo. Neste Mac a compressão usa o chip de mídia,
+          que tem poucas sessões simultâneas — valores altos não aceleram e ainda tiram CPU da transcrição.
+        </small>
+        <select id="set-compress-concurrent" class="select" style="height:40px;padding:0 12px">
+          <option value="1">1</option><option value="2" selected>2</option><option value="3">3</option>
+          <option value="4">4</option><option value="6">6</option><option value="8">8</option>
+        </select>
+      </div>
+
+      <p id="settings-hint" style="font-size:11.5px;color:var(--slate-500);margin-top:4px;line-height:1.5">
+        ⚙️ Mudanças valem imediatamente — tarefas em andamento terminam normalmente; as novas respeitam o novo limite.
+      </p>
+      <div class="cfg-actions">
+        <button type="button" class="btn btn-primary" onclick="saveSettings()" id="settings-save-btn">Salvar paralelismo</button>
+      </div>
+
+      </div><!-- /settings-col -->
+
+      <div class="settings-col">
+      <!-- ── SITUAÇÃO DAS IAs ── só leitura; chaves e modelos ficam na aba IA ── -->
+      <div class="pub-section admin-only" id="car-settings-section">
+        <div class="pub-section-title">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          Situação das IAs
+        </div>
+        <div id="car-settings-status" class="car-settings-status" role="status" aria-live="polite">Verificando…</div>
+      </div>
+
+      <!-- ── ÁREA PÚBLICA ── só o admin enxerga este bloco ── -->
+      <div class="pub-section admin-only">
+        <div class="pub-section-title">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          Área Pública (funcionários)
+        </div>
+        <p class="pub-section-sub">
+          Quem entra com a senha de funcionário só vê o que você marcou como
+          <strong>Público</strong>. Todo o resto do seu acervo continua invisível para eles.
+        </p>
+
+        <div class="pub-stat" id="pub-stat">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/></svg>
+          <span id="pub-stat-text">—</span>
+        </div>
+
+        <div class="pub-row">
+          <div class="field">
+            <label for="pub-link">Link para os funcionários</label>
+            <input type="text" id="pub-link" class="pub-input" readonly
+                   onclick="this.select()" aria-describedby="pub-link-hint" />
+          </div>
+          <button type="button" class="btn btn-secondary" onclick="copyPublicLink()">Copiar</button>
+        </div>
+        <p id="pub-link-hint" style="font-size:11.5px;color:var(--slate-500);margin:-4px 0 14px;line-height:1.5">
+          É o endereço por onde você está acessando agora. Enquanto for
+          <code>localhost</code>, só funciona neste Mac — o link de internet aparece aqui
+          depois que o túnel estiver no ar.
+        </p>
+
+        <div class="pub-msg" id="pub-msg"></div>
+
+        <div class="pub-row">
+          <div class="field">
+            <label for="pub-pw-public">Senha dos funcionários</label>
+            <input type="text" id="pub-pw-public" class="pub-input" placeholder="nova senha (mín. 8 caracteres)"
+                   autocomplete="off" spellcheck="false" />
+            <input type="text" id="pub-pw-public-confirm" class="pub-input" placeholder="repita a nova senha"
+                   autocomplete="off" spellcheck="false" style="margin-top:6px" aria-label="Repita a senha dos funcionários" />
+          </div>
+          <button type="button" class="btn btn-secondary" onclick="changePassword('public')">Trocar</button>
+        </div>
+
+        <div class="pub-row">
+          <div class="field">
+            <label for="pub-pw-admin">Sua senha de admin</label>
+            <input type="text" id="pub-pw-admin" class="pub-input" placeholder="nova senha (mín. 8 caracteres)"
+                   autocomplete="off" spellcheck="false" />
+            <input type="text" id="pub-pw-admin-confirm" class="pub-input" placeholder="repita a nova senha"
+                   autocomplete="off" spellcheck="false" style="margin-top:6px" aria-label="Repita sua senha de admin" />
+          </div>
+          <button type="button" class="btn btn-secondary" onclick="changePassword('admin')">Trocar</button>
+        </div>
+
+        <button type="button" class="btn btn-secondary" style="width:100%" onclick="revokePublicSessions()">
+          Desconectar todos os funcionários agora
+        </button>
+        <p style="font-size:11.5px;color:var(--slate-500);margin-top:8px;line-height:1.5">
+          Trocar a senha também derruba todas as sessões abertas daquele acesso —
+          é assim que você revoga o acesso de quem saiu da empresa.
+        </p>
+      </div>
+    </div>
+
+    </div><!-- /settings-col -->
+

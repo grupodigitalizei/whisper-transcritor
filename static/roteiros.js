@@ -276,21 +276,30 @@
     render();
   }
 
+  var CONFIG_URL = '/configuracoes/roteiros';
+
   function mount(root) {
     S.root = root;
     var q = new URLSearchParams(location.search);
-    if (q.get('v') === 'config') S.view = 'config';
     var id = Number(q.get('id'));
     load().then(function () {
       if (!S.boot) return;
-      if (S.view === 'config') { if (isAdmin()) openConfig(); else { S.view = 'new'; render(); } }
-      else if (id) openConv(id);
+      // link antigo /roteiros?v=config: as configurações agora ficam em Configurações e Integrações
+      if (q.get('v') === 'config' && isAdmin()) { location.replace(CONFIG_URL); return; }
+      if (id) openConv(id);
     });
   }
 
+  // Aba Roteiros de Configurações e Integrações: só a tela de configurações, sem a lista.
+  function mountConfig(root) {
+    S.root = root;
+    S.configOnly = true;
+    load().then(function () { if (S.boot) openConfig(); });
+  }
+
   function setUrl() {
+    if (S.configOnly) return;
     var p = new URLSearchParams();
-    if (S.view === 'config') p.set('v', 'config');
     if (S.view === 'conv' && S.openId) p.set('id', String(S.openId));
     var qs = p.toString();
     history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
@@ -305,17 +314,14 @@
   function render() {
     if (!S.boot) return;
     clear(S.root);
+    if (S.configOnly) { add(S.root, renderConfig()); return; }
     var shell = h('div', { class: 'rt-shell' }, renderSide(), h('main', { class: 'rt-main' }, renderMain()));
     add(S.root, shell);
     setUrl();
   }
 
   function renderSide() {
-    var tabs = h('div', { class: 'rt-tabs', role: 'tablist' },
-      h('button', { class: 'rt-tab', type: 'button', role: 'tab', 'aria-selected': S.view !== 'config' ? 'true' : 'false',
-        onclick: function () { S.view = S.openId ? 'conv' : 'new'; render(); } }, 'Roteiros'),
-      isAdmin() ? h('button', { class: 'rt-tab', type: 'button', role: 'tab', 'aria-selected': S.view === 'config' ? 'true' : 'false',
-        onclick: openConfig }, 'Configurações') : null);
+    var tabs = isAdmin() ? h('a', { class: 'rt-config-link', href: CONFIG_URL }, 'Configurar Roteiros (chave, modelo, método)') : null;
     var lista = h('div', { class: 'rt-list', role: 'list' });
     var convs = S.boot.conversas || [];
     if (!convs.length) add(lista, h('div', { class: 'rt-empty', text: 'Nenhum roteiro ainda. Comece pelo botão acima.' }));
@@ -340,15 +346,13 @@
     var sim = ai.simulado ? h('div', { class: 'rt-banner rt-banner-info', text: 'Modo simulado: as respostas são de teste e não usam a API do Claude.' }) : null;
     if (ai.ok) return sim;
     var msgs = [];
-    if (!ai.metodo) msgs.push(isAdmin() ? 'Carregue o método (V7 e INICIAR_AQUI) em Configurações.' : 'O método ainda não foi carregado. Peça ao admin.');
-    if (!ai.chave) msgs.push(isAdmin() ? 'Coloque a chave da API do Claude em Configurações.' : 'Falta a chave da API do Claude. Peça ao admin.');
+    if (!ai.metodo) msgs.push(isAdmin() ? 'Carregue o método (V7 e INICIAR_AQUI) em Configurações e Integrações → Roteiros.' : 'O método ainda não foi carregado. Peça ao admin.');
+    if (!ai.chave) msgs.push(isAdmin() ? 'Coloque a chave da API do Claude em Configurações e Integrações → Roteiros.' : 'Falta a chave da API do Claude. Peça ao admin.');
     return h('div', { style: 'display:flex;flex-direction:column;gap:8px' }, sim, h('div', { class: 'rt-banner rt-banner-warn' }, h('span', { text: msgs.join(' ') }),
-      isAdmin() && !ai.metodo ? h('button', { class: 'rt-btn rt-btn-sm', type: 'button', onclick: openConfig }, 'Abrir Configurações') : null,
-      isAdmin() && !ai.chave && ai.metodo ? h('button', { class: 'rt-btn rt-btn-sm', type: 'button', onclick: openConfig }, 'Abrir Configurações') : null));
+      isAdmin() ? h('a', { class: 'rt-btn rt-btn-sm', href: CONFIG_URL }, 'Abrir as configurações') : null));
   }
 
   function renderMain() {
-    if (S.view === 'config') return renderConfig();
     if (S.view === 'conv' && S.conv) return renderConv();
     return renderForm();
   }
@@ -773,7 +777,6 @@
     stopPoll();
     try { S.cfg = await api('GET', '/admin/config'); }
     catch (e) { toast(e.message, 'error'); return; }
-    S.view = 'config';
     render();
   }
 
@@ -813,7 +816,7 @@
     });
 
     return h('div', { class: 'rt-pane' },
-      h('div', null, h('h1', { class: 'rt-h1', text: 'Configurações de Roteiros' }),
+      h('div', null, h('h2', { class: 'rt-h1', text: 'Roteiros' }),
         h('p', { class: 'rt-sub', text: 'Só o admin vê. A equipe sempre gera com estes padrões.' })),
       renderKeyCard(),
       h('div', { class: 'rt-card' }, h('div', { class: 'rt-label', text: 'Padrões da geração' }),
@@ -833,14 +836,14 @@
       arquivos);
   }
 
-  var ORIGEM = { modulo: 'chave deste módulo', configuracoes_ia: 'chave das Configurações de IA (bloco Texto)',
+  var ORIGEM = { modulo: 'chave deste módulo', configuracoes_ia: 'chave do módulo IA de texto',
                  ambiente: 'variável ANTHROPIC_API_KEY do servidor', '': 'nenhuma' };
 
   function renderKeyCard() {
     var todas = (S.cfg.chave && S.cfg.chave.providers) || {};
     var cards = S.cfg.catalog.providers.map(function (p) { return keyBlock(p.id, p.label, todas[p.id] || {}); });
     return h('div', { class: 'rt-card' }, h('div', { class: 'rt-label', text: 'Chaves de API' }),
-      h('p', { class: 'rt-hint', text: 'Cada provedor tem a sua chave. Ficam cifradas no servidor e nunca voltam para a tela. O módulo usa a chave do provedor escolhido em Padrões.' }),
+      h('p', { class: 'rt-hint', text: 'Cada provedor tem a sua chave, ou usa a mesma de outro módulo. Ficam cifradas no servidor e nunca voltam para a tela. O módulo usa a chave do provedor escolhido em Padrões.' }),
       cards);
   }
 
@@ -853,16 +856,30 @@
       placeholder: ch.propria ? 'Nova chave (em branco mantém a atual)' : (pid === 'anthropic' ? 'sk-ant-...' : 'sk-...'),
       oninput: function (e) { S.keyDraft[pid] = e.target.value; } });
     var t = S.keyTest[pid];
+    var fontes = ch.fontes || [];
+    var emprestada = ch.fonte && ch.fonte !== 'propria';
+    var outra = fontes.filter(function (f) { return f.id === ch.fonte; })[0] || {};
+    var origemSel = null;
+    if (fontes.length > 1) {
+      origemSel = h('select', { class: 'rt-select', 'aria-label': 'Origem da chave de ' + label,
+        onchange: function (e) { setFonte(pid, e.target.value); } },
+        fontes.map(function (f) { return h('option', { value: f.id, text: f.label + (f.id !== 'propria' && !f.disponivel ? ' (sem chave lá)' : '') }); }));
+      origemSel.value = ch.fonte || 'propria';
+    }
     return h('div', { class: 'rt-sub-card' },
       h('div', { class: 'rt-conv-head' }, h('div', { class: 'rt-label' }, label, atual ? h('span', { class: 'rt-badge rt-badge-run', text: 'em uso' }) : null),
         h('span', { class: 'rt-badge' + (ch.disponivel ? ' rt-badge-ok' : ' rt-badge-err'), text: ch.disponivel ? 'Com a ' + ORIGEM[ch.origem] : 'Sem chave' })),
-      ch.propria ? h('dl', { class: 'rt-kv' }, h('dt', { text: 'Chave salva' }), h('dd', { class: 'rt-mono', text: '•••• ' + (ch.last4 || '') }),
+      origemSel ? field('Origem da chave', origemSel, emprestada
+        ? (outra.disponivel ? 'Conectado: usa a chave •••• ' + (outra.last4 || '') + ' do outro módulo. Trocou lá, muda aqui também.'
+          : 'O outro módulo ainda não tem chave salva para este provedor. Enquanto isso, vale a chave própria ou a do servidor.')
+        : null) : null,
+      !emprestada && ch.propria ? h('dl', { class: 'rt-kv' }, h('dt', { text: 'Chave salva' }), h('dd', { class: 'rt-mono', text: '•••• ' + (ch.last4 || '') }),
         h('dt', { text: 'Salva em' }), h('dd', { text: fmtDate(ch.at) })) : null,
-      field(ch.propria ? 'Trocar a chave' : 'Colar a chave', campo),
+      emprestada ? null : field(ch.propria ? 'Trocar a chave' : 'Colar a chave', campo),
       h('div', { class: 'rt-actions' },
-        h('button', { class: 'rt-btn rt-btn-primary rt-btn-sm', type: 'button', onclick: function () { saveKey(pid); } }, 'Salvar chave'),
+        emprestada ? null : h('button', { class: 'rt-btn rt-btn-primary rt-btn-sm', type: 'button', onclick: function () { saveKey(pid); } }, 'Salvar chave'),
         h('button', { class: 'rt-btn rt-btn-sm', type: 'button', disabled: !ch.disponivel && !draft.trim(), onclick: function () { testKey(pid); } }, 'Testar conexão'),
-        ch.propria ? h('button', { class: 'rt-btn rt-btn-danger rt-btn-sm', type: 'button', onclick: function () { removeKey(pid); } }, 'Remover chave') : null),
+        ch.propria && !emprestada ? h('button', { class: 'rt-btn rt-btn-danger rt-btn-sm', type: 'button', onclick: function () { removeKey(pid); } }, 'Remover chave') : null),
       t ? h('div', { class: 'rt-banner ' + (t.ok ? 'rt-banner-ok' : 'rt-banner-err'),
         text: t.message + (t.ok && t.latency_ms ? ' (' + t.latency_ms + ' ms)' : '') }) : null);
   }
@@ -874,6 +891,15 @@
       S.cfg.chave = await api('PUT', '/admin/chave', { provider: pid, key: k });
       S.keyDraft[pid] = ''; S.keyTest[pid] = null; toast('Chave salva.', 'success'); await refreshList(); render();
     } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function setFonte(pid, fonte) {
+    try {
+      S.cfg.chave = await api('PUT', '/admin/chave/fonte', { provider: pid, fonte: fonte });
+      S.keyTest[pid] = null;
+      toast(fonte === 'propria' ? 'Usando a chave própria do módulo.' : 'Conectado à chave do outro módulo.', 'success');
+      await refreshList(); render();
+    } catch (e) { toast(e.message, 'error'); render(); }
   }
 
   async function testKey(pid) {
@@ -929,7 +955,7 @@
   }
 
   // ─────────────────────────────────────────────────────────────
-  var RT = { mount: mount, load: load };
+  var RT = { mount: mount, mountConfig: mountConfig, load: load };
   if (typeof window !== 'undefined') window.Roteiros = RT;
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { parseMd: parseMd, parseInline: parseInline, safeUrl: safeUrl, formErrors: formErrors,

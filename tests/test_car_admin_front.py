@@ -262,7 +262,8 @@ def test_diff_de_alteracoes_e_payload(puro):
     assert "key" not in p["transcribe"]           # ausente = mantém
     assert p["text"]["model"] == "m2" and p["budget"]["monthly_limit"] == 500
     assert set(p) == {"text", "image", "transcribe", "budget"}
-    assert set(p["text"]) == {"provider", "model", "price", "script_prompt", "caption_prompt", "key"}
+    assert set(p["text"]) == {"provider", "model", "price", "key_source", "script_prompt", "caption_prompt", "key"}
+    assert p["text"]["key_source"] == ""          # sem origem emprestada = chave própria
     assert set(p["transcribe"]) == {"provider", "model", "price", "url"}
     assert set(p["budget"]) == {"monthly_limit", "alert_at_pct", "alert_email"}
     assert puro["pend"] == ["Nada para salvar", "1 alteração não salva", "4 alterações não salvas"]

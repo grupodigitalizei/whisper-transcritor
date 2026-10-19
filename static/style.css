@@ -2790,3 +2790,26 @@ body[data-role="public"] .nav-group-label.group-empty-for-public { display: none
 .car-status-row.is-off .car-status-mark { background: var(--warn-bg); color: var(--warn-fg); }
 .car-settings-status .car-error { color: var(--danger-fg); font-size: 14px; line-height: 1.5; }
 .car-settings-status .car-hint { font-size: 12px; color: var(--slate-600); line-height: 1.5; margin-top: var(--sp-3); }
+
+/* ── Configurações e Integrações: abas no topo de cada tela de configuração ──
+   Cada aba é uma rota (links simples); a atual vem marcada com aria-current. */
+.cfg-tabs {
+  display: flex; flex-wrap: wrap; gap: 4px;
+  border-bottom: 1px solid var(--border);
+  margin: 0 0 18px; padding: 0 2px;
+}
+.cfg-tab {
+  display: inline-flex; align-items: center; min-height: 40px; padding: 0 14px;
+  font-size: 13.5px; font-weight: 600; color: var(--slate-600); text-decoration: none;
+  border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.cfg-tab:hover { color: var(--blue); }
+.cfg-tab:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; border-radius: 6px; }
+.cfg-tab[aria-current="page"] { color: var(--blue); border-bottom-color: var(--blue); }
+.cfg-body { display: flex; flex-direction: column; gap: 18px; }
+.cfg-actions { display: flex; gap: 10px; }
+#card-config { padding: 18px 22px 22px; }
+@media (max-width: 640px) {
+  /* no celular as abas quebram linha (todas à vista) em vez de rolar escondidas */
+  .cfg-tab { min-height: 36px; padding: 0 10px; font-size: 13px; }
+}

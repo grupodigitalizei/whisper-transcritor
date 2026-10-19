@@ -38,16 +38,12 @@
 {% for grp in nav %}
       <div class="nav-group-label{% if grp.empty_for_public %} group-empty-for-public{% endif %}" aria-hidden="true">{{ grp.label }}</div>
 {% for it in grp['items'] %}
-      <a href="{{ it.href }}" id="main-tab-{{ it.tab }}" class="app-nav-item{% if it.admin_only %} admin-only{% endif %}"{% if it.page == page %} aria-current="page"{% endif %}>
+      <a href="{{ it.href }}" id="main-tab-{{ it.tab }}" class="app-nav-item{% if it.admin_only %} admin-only{% endif %}"{% if page in it.pages %} aria-current="page"{% endif %}>
         {{ it.icon }}
         {{ it.label }}
       </a>
 {% endfor %}
 {% endfor %}
-      <button type="button" class="app-nav-item admin-only" onclick="openSettings()">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        Configurações
-      </button>
     </nav>
 
 
@@ -533,148 +529,6 @@
       </div>
     </div>
 
-
-<!-- ═══════════════════════════════ SETTINGS MODAL ═════════════════ -->
-<div class="overlay" id="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="settings-title" onclick="if (event.target === this) closeSettings()">
-  <div class="modal settings-modal">
-    <div class="modal-head">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-      <h2 class="modal-title" id="settings-title">Configurações</h2>
-      <button type="button" class="modal-close" onclick="closeSettings()" aria-label="Fechar">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-      </button>
-    </div>
-
-    <div class="modal-body settings-grid">
-      <div class="settings-col">
-      <p style="font-size:12.5px;color:var(--slate-600);line-height:1.55;margin-bottom:4px">
-        Controle quantos downloads e transcrições rodam ao mesmo tempo. Aumente para acelerar o lote; diminua se a máquina ficar lenta ou o site bloquear muitos downloads simultâneos.
-      </p>
-
-      <div>
-        <label class="field-label" for="set-download-concurrent">Downloads em paralelo</label>
-        <small style="display:block;font-size:11px;color:var(--slate-500);margin:-4px 0 6px">
-          Quantos vídeos/áudios o yt-dlp baixa ao mesmo tempo. Recomendado: 2–4.
-        </small>
-        <select id="set-download-concurrent" class="select" style="height:40px;padding:0 12px">
-          <option value="1">1</option><option value="2">2</option><option value="3" selected>3</option>
-          <option value="4">4</option><option value="5">5</option><option value="6">6</option>
-          <option value="8">8</option><option value="10">10</option><option value="12">12</option><option value="16">16</option>
-        </select>
-      </div>
-
-      <div>
-        <label class="field-label" for="set-transcribe-concurrent">Transcrições em paralelo</label>
-        <small style="display:block;font-size:11px;color:var(--slate-500);margin:-4px 0 6px">
-          Quantas transcrições Whisper rodam ao mesmo tempo. Cada uma usa CPU/GPU pesada — só aumente em máquinas potentes.
-        </small>
-        <select id="set-transcribe-concurrent" class="select" style="height:40px;padding:0 12px">
-          <option value="1" selected>1</option><option value="2">2</option><option value="3">3</option>
-          <option value="4">4</option><option value="5">5</option><option value="6">6</option>
-          <option value="8">8</option><option value="10">10</option><option value="12">12</option><option value="16">16</option>
-        </select>
-      </div>
-
-      <div>
-        <label class="field-label" for="set-compress-concurrent">Compressões em paralelo</label>
-        <small style="display:block;font-size:11px;color:var(--slate-500);margin:-4px 0 6px">
-          Quantos vídeos são comprimidos ao mesmo tempo. Neste Mac a compressão usa o chip de mídia,
-          que tem poucas sessões simultâneas — valores altos não aceleram e ainda tiram CPU da transcrição.
-        </small>
-        <select id="set-compress-concurrent" class="select" style="height:40px;padding:0 12px">
-          <option value="1">1</option><option value="2" selected>2</option><option value="3">3</option>
-          <option value="4">4</option><option value="6">6</option><option value="8">8</option>
-        </select>
-      </div>
-
-      <p id="settings-hint" style="font-size:11.5px;color:var(--slate-500);margin-top:4px;line-height:1.5">
-        ⚙️ Mudanças valem imediatamente — tarefas em andamento terminam normalmente; as novas respeitam o novo limite.
-      </p>
-
-      </div><!-- /settings-col -->
-
-      <div class="settings-col">
-      <!-- ── CARROSSÉIS (IA) ── só status; as chaves ficam no .env ── -->
-      <div class="pub-section admin-only" id="car-settings-section">
-        <div class="pub-section-title">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-          Carrosséis (IA)
-        </div>
-        <div id="car-settings-status" class="car-settings-status" role="status" aria-live="polite">Verificando…</div>
-      </div>
-
-      <!-- ── ÁREA PÚBLICA ── só o admin enxerga este bloco ── -->
-      <div class="pub-section admin-only">
-        <div class="pub-section-title">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-          Área Pública (funcionários)
-        </div>
-        <p class="pub-section-sub">
-          Quem entra com a senha de funcionário só vê o que você marcou como
-          <strong>Público</strong>. Todo o resto do seu acervo continua invisível para eles.
-        </p>
-
-        <div class="pub-stat" id="pub-stat">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/></svg>
-          <span id="pub-stat-text">—</span>
-        </div>
-
-        <div class="pub-row">
-          <div class="field">
-            <label for="pub-link">Link para os funcionários</label>
-            <input type="text" id="pub-link" class="pub-input" readonly
-                   onclick="this.select()" aria-describedby="pub-link-hint" />
-          </div>
-          <button type="button" class="btn btn-secondary" onclick="copyPublicLink()">Copiar</button>
-        </div>
-        <p id="pub-link-hint" style="font-size:11.5px;color:var(--slate-500);margin:-4px 0 14px;line-height:1.5">
-          É o endereço por onde você está acessando agora. Enquanto for
-          <code>localhost</code>, só funciona neste Mac — o link de internet aparece aqui
-          depois que o túnel estiver no ar.
-        </p>
-
-        <div class="pub-msg" id="pub-msg"></div>
-
-        <div class="pub-row">
-          <div class="field">
-            <label for="pub-pw-public">Senha dos funcionários</label>
-            <input type="text" id="pub-pw-public" class="pub-input" placeholder="nova senha (mín. 8 caracteres)"
-                   autocomplete="off" spellcheck="false" />
-            <input type="text" id="pub-pw-public-confirm" class="pub-input" placeholder="repita a nova senha"
-                   autocomplete="off" spellcheck="false" style="margin-top:6px" aria-label="Repita a senha dos funcionários" />
-          </div>
-          <button type="button" class="btn btn-secondary" onclick="changePassword('public')">Trocar</button>
-        </div>
-
-        <div class="pub-row">
-          <div class="field">
-            <label for="pub-pw-admin">Sua senha de admin</label>
-            <input type="text" id="pub-pw-admin" class="pub-input" placeholder="nova senha (mín. 8 caracteres)"
-                   autocomplete="off" spellcheck="false" />
-            <input type="text" id="pub-pw-admin-confirm" class="pub-input" placeholder="repita a nova senha"
-                   autocomplete="off" spellcheck="false" style="margin-top:6px" aria-label="Repita sua senha de admin" />
-          </div>
-          <button type="button" class="btn btn-secondary" onclick="changePassword('admin')">Trocar</button>
-        </div>
-
-        <button type="button" class="btn btn-secondary" style="width:100%" onclick="revokePublicSessions()">
-          Desconectar todos os funcionários agora
-        </button>
-        <p style="font-size:11.5px;color:var(--slate-500);margin-top:8px;line-height:1.5">
-          Trocar a senha também derruba todas as sessões abertas daquele acesso —
-          é assim que você revoga o acesso de quem saiu da empresa.
-        </p>
-      </div>
-    </div>
-
-    </div><!-- /settings-col -->
-
-    <div class="modal-foot">
-      <button type="button" class="btn btn-primary-lg" onclick="saveSettings()" id="settings-save-btn">Salvar</button>
-      <button type="button" class="btn btn-secondary-lg" onclick="closeSettings()">Cancelar</button>
-    </div>
-  </div>
-</div>
 
 <!-- Toast container -->
 <div class="toast-area" id="toast-area" aria-live="polite" role="region" aria-label="Notificações"></div>

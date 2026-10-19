@@ -690,3 +690,75 @@ console.log(JSON.stringify({n: a.length, titulos: a.map(x => x.title), aberta: m
     assert r["b"] == [{"title": None, "body": "Entendi assim:\n- item"}]
     assert r["ct"] == ["(A) FICHA DA PAUTA (resumida)", "(C) ROTEIRO PRONTO PARA GRAVAR", "(F) Auditoria"]
     assert r["ca"] == 1
+
+
+# ── chave compartilhada entre módulos ("usar a mesma do módulo X") ──────────
+CHAVE_IA = "sk-ant-" + "T" * 40
+
+
+def test_roteiros_pode_usar_a_chave_do_modulo_ia_de_texto():
+    from roteiros import chave
+    aiconfig.save({"text": {"provider": "anthropic", "key": CHAVE_IA}}, "admin")
+    chave.salvar("anthropic", CHAVE, "admin")
+    assert chave.efetiva("anthropic") == (CHAVE, "modulo")              # própria vence por padrão
+    st = chave.definir_fonte("anthropic", "ia_texto")
+    p = st["providers"]["anthropic"]
+    assert p["fonte"] == "ia_texto" and p["origem"] == "configuracoes_ia"
+    assert [f["id"] for f in p["fontes"]] == ["propria", "ia_texto"]
+    assert p["fontes"][1]["disponivel"] is True and p["fontes"][1]["last4"] == CHAVE_IA[-4:]
+    assert chave.efetiva("anthropic") == (CHAVE_IA, "configuracoes_ia")
+    # trocou a chave lá, muda aqui também
+    outra = "sk-ant-" + "U" * 40
+    aiconfig.save({"text": {"key": outra}}, "admin")
+    assert chave.efetiva("anthropic") == (outra, "configuracoes_ia")
+    # lá sem chave: cai na própria (nunca fica sem nada à toa)
+    aiconfig.save({"text": {"key": ""}}, "admin")
+    assert chave.efetiva("anthropic") == (CHAVE, "modulo")
+    # colar uma chave aqui volta para "própria"
+    chave.salvar("anthropic", CHAVE, "admin")
+    assert chave.fonte("anthropic") == "propria"
+    # Infinite Model não existe no módulo IA de texto
+    with pytest.raises(chave.ChaveInvalida):
+        chave.definir_fonte("infinitemodel", "ia_texto")
+    with pytest.raises(chave.ChaveInvalida):
+        chave.definir_fonte("anthropic", "qualquer")
+    assert [f["id"] for f in chave.status()["providers"]["infinitemodel"]["fontes"]] == ["propria"]
+    bruto = open(os.path.join(str(db.base_dir()), "chave.json"), encoding="utf-8").read()
+    assert CHAVE not in bruto and CHAVE_IA not in bruto
+
+
+def test_ia_de_texto_pode_usar_a_chave_do_modulo_roteiros_sem_ciclo():
+    from roteiros import chave
+    chave.salvar("anthropic", CHAVE, "admin")
+    view = aiconfig.public_view()["text"]
+    assert view["key_source"] == "" and {"id": "roteiros", "label": "Usar a mesma do módulo Roteiros",
+                                        "available": True} in view["key_sources"]
+    with pytest.raises(aiconfig.ConfigError):
+        aiconfig.save({"text": {"key_source": "nao-existe"}}, "admin")
+    aiconfig.save({"text": {"provider": "anthropic", "key_source": "roteiros"}}, "admin")
+    assert aiconfig.key_for("text") == CHAVE
+    assert aiconfig.public_view()["text"]["key_last4"] == CHAVE[-4:]
+    # os dois apontando um para o outro: cada um lê só a chave PRÓPRIA do outro (sem recursão)
+    chave.definir_fonte("anthropic", "ia_texto")
+    assert aiconfig.key_for("text") == CHAVE
+    assert chave.efetiva("anthropic") == (CHAVE, "modulo")             # IA de texto não tem própria
+    # outro provedor no bloco: a origem não tem chave dele, vale a do ambiente
+    aiconfig.save({"text": {"provider": "openai"}}, "admin")
+    assert aiconfig.key_for("text") is None
+    assert not [s for s in aiconfig.public_view()["text"]["key_sources"] if s["available"]]
+    # sem a origem, volta a valer a chave própria do bloco
+    aiconfig.save({"text": {"provider": "anthropic", "key": CHAVE_IA, "key_source": ""}}, "admin")
+    assert aiconfig.key_for("text") == CHAVE_IA
+
+
+def test_rota_da_origem_da_chave_so_admin():
+    aiconfig.save({"text": {"provider": "anthropic", "key": CHAVE_IA}}, "admin")
+    corpo = {"provider": "anthropic", "fonte": "ia_texto"}
+    assert req("public", "PUT", "/api/roteiros/admin/chave/fonte", corpo)[0] == 403
+    st, r, h = req("admin", "PUT", "/api/roteiros/admin/chave/fonte", corpo)
+    assert st == 200 and r["providers"]["anthropic"]["fonte"] == "ia_texto" and CHAVE_IA not in json.dumps(r)
+    assert h.get("cache-control") == "no-store"
+    assert req("admin", "PUT", "/api/roteiros/admin/chave/fonte", {"provider": "infinitemodel", "fonte": "ia_texto"})[0] == 400
+    assert req("admin", "PUT", "/api/roteiros/admin/chave/fonte", {**corpo, "extra": 1})[0] == 422
+    _, cfg, _ = req("admin", "GET", "/api/roteiros/admin/config")
+    assert cfg["chave"]["providers"]["anthropic"]["origem"] == "configuracoes_ia"

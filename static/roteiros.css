@@ -124,3 +124,8 @@ a.rt-btn { text-decoration: none; }
 .rt-composer-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .rt-composer-bar .rt-select { flex: 1 1 180px; width: auto; }
 .rt-composer-bar .rt-btn { flex: 0 0 auto; margin-left: auto; min-width: 110px; }
+
+/* Link para as configurações (admin) no topo da lista de roteiros. */
+.rt-config-link { font-size: 12.5px; color: var(--cv-blue); text-decoration: none; }
+.rt-config-link:hover { text-decoration: underline; }
+#card-config-roteiros { padding: 18px 22px 22px; }

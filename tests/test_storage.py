@@ -231,7 +231,6 @@ def test_modais_ficam_fora_do_app_shell():
     from _front import render
     # cada modal é conferido na página onde ele existe
     pagina_do_modal = {"storage-preview-overlay": "armazenamento",
-                       "settings-overlay": "transcricoes",
                        "viewer-overlay": "transcricoes",
                        "dialog-overlay": "transcricoes"}
     for mid, pagina in pagina_do_modal.items():

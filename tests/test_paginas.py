@@ -106,11 +106,13 @@ def _app():
 
 @pytest.mark.parametrize("pid,html,scripts", _paginas(), ids=lambda v: v if isinstance(v, str) and len(v) < 20 else "")
 def test_pagina_tem_o_basico_e_modais_fora_do_shell(pid, html, scripts):
-    for necessario in ('id="toast-area"', 'id="dialog-overlay"', 'id="settings-overlay"',
+    for necessario in ('id="toast-area"', 'id="dialog-overlay"',
                        'id="overlay"', 'js/common.js'):
         assert necessario in html, f"{pid}: falta {necessario}"
     fim_shell = html.rindex("</div><!-- /.app-shell -->")
-    for mid in ("overlay", "dialog-overlay", "settings-overlay", "folder-picker-overlay",
+    # o antigo modal Configurações virou a aba Geral de /configuracoes
+    assert 'id="settings-overlay"' not in html
+    for mid in ("overlay", "dialog-overlay", "folder-picker-overlay",
                 "extra-preview-overlay", "toast-area"):
         assert html.index(f'id="{mid}"') > fim_shell, f"{pid}: {mid} dentro do .app-shell"
 
@@ -157,8 +159,12 @@ _EXTRAIDAS = {
     "carrosseis": ("/carrosseis", "card-carousel", "js/pages/carrosseis.js", [], "carousel"),
     "videos-salvos": ("/videos-salvos", "card-saved", "js/pages/videos-salvos.js", [], "saved"),
     "roteiros": ("/roteiros", "card-scripts", "js/pages/roteiros.js", [], "scripts"),
+    "configuracoes": ("/configuracoes", "card-config", "js/pages/configuracoes.js", [], "config"),
 }
+# Item do menu que acende em cada página (as abas de Configurações acendem o mesmo item).
+_MENU = {"integracoes": "config", "configuracoes": "config"}
 _IDS_EXTRAIDAS = sorted(_EXTRAIDAS)
+_TAB_MENU_PAGE = {"integracoes": "configuracoes"}
 
 
 @pytest.mark.parametrize("pid", _IDS_EXTRAIDAS)
@@ -183,11 +189,12 @@ def test_pagina_menu_marca_aria_current(pid):
     rota, _c, _j, _m, aba = _EXTRAIDAS[pid]
     app = _app()
     html = app._render_page(pid, app.auth.ROLE_ADMIN).body.decode("utf-8")
-    tag = re.search(r'<a [^>]*id="main-tab-%s"[^>]*>' % aba, html).group(0)
+    tag = re.search(r'<a [^>]*id="main-tab-%s"[^>]*>' % _MENU.get(pid, aba), html).group(0)
+    rota = app._PAGES[_TAB_MENU_PAGE.get(pid, pid)][0]
     assert f'href="{rota}"' in tag and 'aria-current="page"' in tag
     assert "onclick" not in tag and 'role="tab"' not in tag
-    # só esse item é a página atual
-    assert html.count('aria-current="page"') == 1
+    # só esse item é a página atual (no menu; as abas de Configurações têm a sua marcação)
+    assert html.split("</nav>")[0].count('aria-current="page"') == 1
     assert 'role="tablist"' not in html.split("</nav>")[0]
 
 
@@ -280,7 +287,8 @@ def test_integracoes_tem_documentacao_e_nenhuma_chave_no_html():
     assert 'id="integ-docs"' in html and "/api/v1/docs" in html
     assert not re.search(r"wt_live_[0-9a-f]{8}_[A-Za-z0-9_-]{20,}", html)
     assert "whsec_" not in html or "whsec_…" in html or "whsec_SEU" in html
-    assert 'id="main-tab-api"' in html and "API e Integrações" in html
+    assert 'id="main-tab-config"' in html and "Configurações e Integrações" in html
+    assert 'class="cfg-tab" href="/integracoes" aria-current="page"' in html
     assert 'id="integ-secret-overlay"' in html
     fim_shell = html.rindex("</div><!-- /.app-shell -->")
     assert html.index('id="integ-secret-overlay"') > fim_shell
@@ -294,3 +302,55 @@ def test_faixa_de_estatisticas_so_em_transcricoes_e_publicas():
         tem = 'id="stat-count"' in html
         assert tem == (pid in ("transcricoes", "publicas")), pid
         assert ('class="stats-row"' in html) == tem, pid
+
+
+# ── Configurações e Integrações: uma página com abas ─────────────────────────
+_ABAS_CONFIG = {"configuracoes": "/configuracoes", "admin-ia": "/admin/ia",
+                "config-roteiros": "/configuracoes/roteiros", "integracoes": "/integracoes"}
+
+
+@pytest.mark.parametrize("pid", sorted(_ABAS_CONFIG))
+def test_abas_de_configuracoes(pid):
+    app = _app()
+    assert app._PAGES[pid][0] == _ABAS_CONFIG[pid] and app._PAGES[pid][2] is True
+    assert app._PAGES[pid][1] == "Configurações e Integrações"
+    html = app._render_page(pid, app.auth.ROLE_ADMIN).body.decode("utf-8")
+    abas = re.findall(r'<a class="cfg-tab" href="([^"]+)"', html)
+    assert abas == ["/configuracoes", "/admin/ia", "/configuracoes/roteiros", "/integracoes"]
+    assert re.search(r'<a class="cfg-tab" href="%s" aria-current="page"' % re.escape(_ABAS_CONFIG[pid]), html)
+    # o item do menu fica aceso em todas as abas, e só ele
+    menu = html.split("</nav>")[0]
+    tag = re.search(r'<a [^>]*id="main-tab-config"[^>]*>', menu).group(0)
+    assert 'href="/configuracoes"' in tag and 'aria-current="page"' in tag
+    assert menu.count('aria-current="page"') == 1
+    # equipe não entra
+    assert app._page_redirect_for(_ABAS_CONFIG[pid], app.auth.ROLE_PUBLIC) == "/transcricoes"
+
+
+def test_menu_tem_um_item_de_configuracoes_e_nenhum_modal():
+    app = _app()
+    html = app._render_page("transcricoes", app.auth.ROLE_ADMIN).body.decode("utf-8")
+    menu = html.split("</nav>")[0]
+    assert menu.count("Configurações e Integrações") == 1
+    assert 'id="main-tab-api"' not in menu and "openSettings()" not in menu
+    # o "Gerenciar acesso" das Transcrições Públicas continua funcionando (leva para a aba Geral)
+    assert "openSettings()" in html
+
+
+def test_aba_geral_tem_o_conteudo_do_antigo_modal():
+    app = _app()
+    html = app._render_page("configuracoes", app.auth.ROLE_ADMIN).body.decode("utf-8")
+    for necessario in ('id="set-download-concurrent"', 'id="set-transcribe-concurrent"',
+                       'id="set-compress-concurrent"', 'id="car-settings-status"', 'id="pub-pw-admin"',
+                       'id="pub-pw-public"', 'id="settings-save-btn"'):
+        assert html.count(necessario) == 1, necessario
+    assert "closeSettings" not in html
+
+
+def test_aba_roteiros_monta_so_a_configuracao():
+    app = _app()
+    html = app._render_page("config-roteiros", app.auth.ROLE_ADMIN).body.decode("utf-8")
+    assert 'id="rt-root"' in html and "roteiros.js" in html and "js/pages/config-roteiros.js" in html
+    js = open(os.path.join(ROOT, "static/js/pages/config-roteiros.js"), encoding="utf-8").read()
+    assert "mountConfig" in js
+    assert app._TAB_TO_PAGE["api"] == "integracoes"     # link antigo /?aba=api continua indo para lá

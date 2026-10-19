@@ -155,7 +155,8 @@ def test_historico_sem_chaves_e_public_view_completa():
     v = aiconfig.public_view()
     assert set(v) >= {"text", "image", "transcribe", "budget", "catalog", "defaults", "variables", "status",
                       "smtp_configured", "alert", "updated_at", "updated_by"}
-    assert set(v["text"]) == {"provider", "model", "price", "key_set", "key_last4", "script_prompt", "caption_prompt"}
+    assert set(v["text"]) == {"provider", "model", "price", "key_set", "key_last4", "key_source", "key_sources",
+                              "script_prompt", "caption_prompt"}
     assert set(v["image"]) == {"provider", "model", "price", "key_set", "key_last4", "prompt"}
     assert set(v["transcribe"]) == {"provider", "model", "price", "url", "key_set", "key_last4"}
     assert v["budget"] == {"monthly_limit": 100, "alert_at_pct": 90, "alert_email": "a@b.com"}

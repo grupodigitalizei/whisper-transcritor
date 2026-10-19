@@ -1,0 +1,18 @@
+{% extends "layout.html" %}
+{% block head %}
+  <link rel="stylesheet" href="{{ asset('car-tokens.css') }}" />
+  <link rel="stylesheet" href="{{ asset('roteiros.css') }}" />
+{% endblock %}
+{% block content %}
+    <!-- Configurações e Integrações → Roteiros: chaves (própria ou a mesma da IA de texto),
+         provedor, modelo, esforço, internet e o método. Montada por static/roteiros.js. -->
+    <div class="card cv rt" id="card-config-roteiros" role="region" aria-labelledby="page-title">
+{% include "partials/config_tabs.html" %}
+      <div id="rt-root" class="rt-config-only"><p class="rt-hint" role="status">Carregando configurações de Roteiros…</p></div>
+    </div><!-- /#card-config-roteiros -->
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('roteiros.js') }}" defer></script>
+<script src="{{ asset('js/pages/config-roteiros.js') }}" defer></script>
+{% endblock %}

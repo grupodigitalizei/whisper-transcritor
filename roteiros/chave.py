@@ -4,9 +4,13 @@ Cifradas com o mesmo cofre das Configurações de IA (carousel.secretbox, Fernet
 .whisper_data/roteiros/chave.json (0600). Nunca voltam para a tela: só "tem chave" e os 4
 últimos caracteres.
 
+Origem por provedor (o admin escolhe em Configurações e Integrações → Roteiros):
+  propria   a chave colada aqui
+  ia_texto  "usar a mesma do módulo IA de texto": a chave salva no bloco Texto das
+            Configurações de IA, quando ele usa o mesmo provedor (hoje, só a Anthropic)
+
 Ordem de uso:
-  anthropic      chave do módulo; senão a da Anthropic nas Configurações de IA (bloco Texto);
-                 senão ANTHROPIC_API_KEY
+  anthropic      a da origem escolhida; senão a outra (módulo / IA de texto); senão ANTHROPIC_API_KEY
   infinitemodel  chave do módulo; senão INFINITEMODEL_API_KEY
 """
 from __future__ import annotations
@@ -30,6 +34,9 @@ _FORMATOS = {
                       "Isso não parece uma chave do Infinite Model (começa com sk-)."),
 }
 _ENV = {"anthropic": "ANTHROPIC_API_KEY", "infinitemodel": "INFINITEMODEL_API_KEY"}
+FONTES = {"propria": "Chave própria deste módulo", "ia_texto": "Usar a mesma do módulo IA de texto"}
+# provedores do Roteiros que existem no bloco Texto das Configurações de IA
+_NO_IA_TEXTO = {"anthropic"}
 
 
 class ChaveInvalida(ValueError):
@@ -40,7 +47,7 @@ def _path() -> str:
     return os.path.join(db.base_dir(), _FILE)
 
 
-def _ler() -> dict:
+def _ler_tudo() -> dict:
     try:
         with open(_path(), encoding="utf-8") as fh:
             d = json.load(fh) or {}
@@ -48,13 +55,35 @@ def _ler() -> dict:
         return {}
     if "key_enc" in d and "keys" not in d:      # formato antigo: uma chave só, da Anthropic
         d = {"keys": {"anthropic": {"key_enc": d["key_enc"], "at": d.get("at")}}}
-    return d.get("keys") or {}
+    return d
 
 
-def _gravar(keys: dict) -> None:
+def _ler() -> dict:
+    return _ler_tudo().get("keys") or {}
+
+
+def _fontes() -> dict:
+    return _ler_tudo().get("sources") or {}
+
+
+def fonte(provider: str) -> str:
+    f = _fontes().get(provider) or "propria"
+    return f if f in FONTES and (f == "propria" or provider in _NO_IA_TEXTO) else "propria"
+
+
+def _gravar(keys: dict, sources: dict | None = None) -> None:
+    if sources is None:
+        sources = _fontes()
+    sources = {p: f for p, f in sources.items() if f != "propria"}
+    if not keys and not sources:
+        try:
+            os.remove(_path())
+        except FileNotFoundError:
+            pass
+        return
     tmp = _path() + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"keys": keys}, fh)
+        json.dump({"keys": keys, "sources": sources}, fh)
     os.replace(tmp, _path())
     try:
         os.chmod(_path(), 0o600)
@@ -72,19 +101,21 @@ def propria(provider: str = "anthropic") -> str | None:
     return secretbox.decrypt(enc) if enc else None
 
 
+def _da_ia_texto(provider: str) -> str | None:
+    return aiconfig.own_key("text", provider) if provider in _NO_IA_TEXTO else None
+
+
 def efetiva(provider: str | None = None) -> tuple[str | None, str]:
     """(chave, origem) do provedor (o atual, se não informado).
     Origem: 'modulo', 'configuracoes_ia', 'ambiente' ou ''."""
     provider = provider or settings.get()["provider"]
-    k = propria(provider)
-    if k:
-        return k, "modulo"
-    if provider == "anthropic":
-        b = aiconfig.get().get("text") or {}
-        if b.get("provider") == "anthropic" and b.get("key_enc"):
-            k = secretbox.decrypt(b["key_enc"])
-            if k:
-                return k, "configuracoes_ia"
+    ordem = [(_da_ia_texto, "configuracoes_ia"), (propria, "modulo")]
+    if fonte(provider) == "propria":
+        ordem.reverse()
+    for ler, origem in ordem:
+        k = ler(provider)
+        if k:
+            return k, origem
     k = (os.environ.get(_ENV.get(provider, "")) or "").strip()
     if k:
         return k, "ambiente"
@@ -100,7 +131,9 @@ def salvar(provider: str, chave: str, by: str) -> dict:
     with _lock:
         keys = _ler()
         keys[provider] = {"key_enc": secretbox.encrypt(chave), "by": by, "at": time.time()}
-        _gravar(keys)
+        sources = _fontes()
+        sources[provider] = "propria"         # colou uma chave aqui: passa a usar a própria
+        _gravar(keys, sources)
     return status()
 
 
@@ -109,22 +142,35 @@ def remover(provider: str) -> dict:
     with _lock:
         keys = _ler()
         keys.pop(provider, None)
-        if keys:
-            _gravar(keys)
-        else:
-            try:
-                os.remove(_path())
-            except FileNotFoundError:
-                pass
+        _gravar(keys)
+    return status()
+
+
+def definir_fonte(provider: str, nova: str) -> dict:
+    _check_provider(provider)
+    if nova not in FONTES:
+        raise ChaveInvalida("Origem de chave desconhecida.")
+    if nova == "ia_texto" and provider not in _NO_IA_TEXTO:
+        raise ChaveInvalida("O módulo IA de texto não usa este provedor.")
+    with _lock:
+        sources = _fontes()
+        sources[provider] = nova
+        _gravar(_ler(), sources)
     return status()
 
 
 def _status_de(provider: str, keys: dict) -> dict:
     k = propria(provider)
     _, origem = efetiva(provider)
+    ia = _da_ia_texto(provider)
+    fontes = [{"id": "propria", "label": FONTES["propria"], "disponivel": bool(k)}]
+    if provider in _NO_IA_TEXTO:
+        fontes.append({"id": "ia_texto", "label": FONTES["ia_texto"], "disponivel": bool(ia),
+                       "last4": secretbox.last4(ia) if ia else None})
     return {"propria": bool(k), "last4": secretbox.last4(k) if k else None,
             "at": (keys.get(provider) or {}).get("at") if k else None,
-            "origem": origem, "disponivel": bool(origem)}
+            "origem": origem, "disponivel": bool(origem),
+            "fonte": fonte(provider), "fontes": fontes}
 
 
 def status() -> dict:

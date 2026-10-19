@@ -275,16 +275,61 @@ def _saved_key(bloco_cfg: dict) -> str | None:
     return secretbox.decrypt(enc) if enc else None
 
 
+# ── Chave emprestada de outro módulo ("usar a mesma do módulo X") ──────────
+# O app registra as origens (ex.: Roteiros) com register_key_source; o pacote não importa
+# os outros módulos. Cada origem devolve a chave PRÓPRIA dela para um provedor (nunca a
+# emprestada), então dois módulos apontando um para o outro não entram em ciclo.
+_KEY_SOURCES: dict = {}
+
+
+def register_key_source(nome: str, label: str, get_key) -> None:
+    _KEY_SOURCES[nome] = {"label": label, "get": get_key}
+
+
+def key_sources(bloco: str, provider: str | None) -> list:
+    """Origens disponíveis para o bloco/provedor, com 'tem chave' (sem a chave)."""
+    out = []
+    for nome, src in _KEY_SOURCES.items():
+        try:
+            tem = bool(provider and src["get"](provider))
+        except Exception:  # noqa: BLE001 — origem com problema não derruba a tela
+            tem = False
+        out.append({"id": nome, "label": src["label"], "available": tem})
+    return out
+
+
+def _linked_key(cfg: dict, prov: str | None) -> str | None:
+    src = _KEY_SOURCES.get(cfg.get("key_source") or "")
+    if not src or not prov:
+        return None
+    try:
+        return src["get"](prov) or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def key_for(bloco: str, provider: str | None = None) -> str | None:
-    """Chave do bloco: a salva (se for do provedor configurado) ou a do ambiente."""
+    """Chave do bloco: a emprestada de outro módulo (se marcada), a salva (se for do provedor
+    configurado) ou a do ambiente."""
     cfg = get().get(bloco) or {}
     prov = provider or cfg.get("provider")
     if prov == cfg.get("provider"):
+        if cfg.get("key_source"):
+            k = _linked_key(cfg, prov)
+            if k:
+                return k
         k = _saved_key(cfg)
         if k:
             return k
     env = ENV_KEYS.get(bloco, {}).get(prov)
     return _env(env) or None if env else None
+
+
+def own_key(bloco: str, provider: str) -> str | None:
+    """Só a chave salva no próprio bloco, se for do provedor pedido (sem emprestar nem ambiente).
+    É o que os outros módulos usam quando marcam "usar a mesma do módulo IA de texto"."""
+    b = get().get(bloco) or {}
+    return _saved_key(b) if b.get("provider") == provider else None
 
 
 def env_key_name(bloco: str, provider: str) -> str | None:
@@ -326,6 +371,8 @@ def _public_block(bloco: str, b: dict) -> dict:
     out = {"provider": b.get("provider"), "model": b.get("model"), "price": float(b.get("price") or 0),
            "key_set": tem, "key_last4": l4}
     if bloco == "text":
+        # só o bloco Texto tem outro módulo que fala os mesmos provedores (Roteiros)
+        out.update(key_source=b.get("key_source") or "", key_sources=key_sources(bloco, b.get("provider")))
         out.update(script_prompt=b.get("script_prompt"), caption_prompt=b.get("caption_prompt"))
     elif bloco == "image":
         out["prompt"] = b.get("prompt")
@@ -419,6 +466,11 @@ def _apply_block(bloco: str, atual: dict, novo: dict) -> None:
     if novo.get("price") is not None:
         atual["price"] = _num(novo["price"], f"O preço de {nome}")
     _apply_key(atual, novo)
+    if bloco == "text" and novo.get("key_source") is not None:
+        ks = str(novo["key_source"]).strip()
+        if ks and ks not in _KEY_SOURCES:
+            raise ConfigError(f"Origem de chave desconhecida para {nome}.")
+        atual["key_source"] = ks
     if bloco == "text":
         for campo, rot in (("script_prompt", "roteiro"), ("caption_prompt", "legenda")):
             if novo.get(campo) is not None:

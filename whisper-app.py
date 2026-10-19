@@ -1679,12 +1679,22 @@ _PAGES = {
     "redes-sociais": ("/redes-sociais", "Redes Sociais", True, "redes-sociais"),
     "download": ("/download", "Download Avançado", False, "download"),
     "biblioteca": ("/biblioteca", "Repositório de Mídia", False, "biblioteca"),
-    "integracoes": ("/integracoes", "API e Integrações", True, "integracoes"),
+    "integracoes": ("/integracoes", "Configurações e Integrações", True, "integracoes"),
     "carrosseis": ("/carrosseis", "Carrosséis", False, "carrosseis"),
     "videos-salvos": ("/videos-salvos", "Biblioteca de conhecimento", False, "videos-salvos"),
     "roteiros": ("/roteiros", "Roteiros", False, "roteiros"),
-    "admin-ia": ("/admin/ia", "Configurações de IA", True, "admin-ia"),
+    "admin-ia": ("/admin/ia", "Configurações e Integrações", True, "admin-ia"),
+    "configuracoes": ("/configuracoes", "Configurações e Integrações", True, "configuracoes"),
+    "config-roteiros": ("/configuracoes/roteiros", "Configurações e Integrações", True, "config-roteiros"),
 }
+# Configurações e Integrações: uma página com abas. Cada aba tem a sua rota (links antigos
+# como /admin/ia e /integracoes continuam valendo) e todas acendem o mesmo item do menu.
+_CONFIG_TABS = [
+    ("configuracoes", "Geral", "/configuracoes"),
+    ("admin-ia", "IA: texto, imagens e transcrição", "/admin/ia"),
+    ("config-roteiros", "Roteiros", "/configuracoes/roteiros"),
+    ("integracoes", "API e webhooks", "/integracoes"),
+]
 # Aba do antigo SPA -> página que a substituiu. O nav usa a rota limpa e o
 # "/?aba=<tab>" antigo (links e favoritos) redireciona para ela.
 _TAB_TO_PAGE = {"send": "enviar", "transcriptions": "transcricoes", "public": "publicas",
@@ -1692,7 +1702,7 @@ _TAB_TO_PAGE = {"send": "enviar", "transcriptions": "transcricoes", "public": "p
                 "subs": "assinaturas", "social": "redes-sociais",
                 "advanced": "download", "media": "biblioteca", "api": "integracoes",
                 "carousel": "carrosseis", "saved": "videos-salvos",
-                "scripts": "roteiros"}
+                "scripts": "roteiros", "config": "configuracoes"}
 # Quem não é admin e abre uma página admin-only é levado para cá (as APIs
 # continuam respondendo 403; o redirect só evita um beco sem saída na tela).
 _PAGE_FALLBACK = "/transcricoes"
@@ -1725,14 +1735,17 @@ _NAV_ICONS = {
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>'),
     'storage': (
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>'),
+    'config': (
+        '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>'),
     'compress': (
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>'),
 }
 
-def _nav_item(tab, label, card, admin_only=False):
+def _nav_item(tab, label, card, admin_only=False, also=()):
     return {"tab": tab, "label": label, "card": card, "admin_only": admin_only,
             "icon": _NAV_ICONS[tab],
             "page": _TAB_TO_PAGE[tab],
+            "pages": (_TAB_TO_PAGE[tab], *also),     # páginas em que o item fica aceso
             "href": _PAGES[_TAB_TO_PAGE[tab]][0]}
 
 _NAV = [
@@ -1755,7 +1768,8 @@ _NAV = [
     ]},
     {"label": "Ferramentas", "empty_for_public": True, "items": [
         _nav_item("storage", "Armazenamento", "card-storage", True),
-        _nav_item("api", "API e Integrações", "card-api", True),
+        _nav_item("config", "Configurações e Integrações", "card-config", True,
+                  also=[pid for pid, _l, _r in _CONFIG_TABS if pid != "configuracoes"]),
     ]},
 ]
 
@@ -1783,7 +1797,7 @@ def _render_page(page_id: str, role: str) -> HTMLResponse:
     template = "transcricoes" if page_id == "publicas" else page_id
     html = _jinja.get_template(f"pages/{template}.html").render(
         page=page_id, title=titulo, role="admin" if role == auth.ROLE_ADMIN else "public",
-        nav=_NAV, show_search=page_id in _PAGES_WITH_SEARCH)
+        nav=_NAV, show_search=page_id in _PAGES_WITH_SEARCH, config_tabs=_CONFIG_TABS)
     # O próprio HTML ficava cacheável: o navegador servia uma cópia antiga da
     # página com o JS novo. Como a página é a fonte dos IDs que o JS procura, um
     # elemento adicionado depois (um modal, um painel) simplesmente não existia
@@ -8480,6 +8494,11 @@ def _configure_roteiros() -> None:
     roteiros.configure(transcripts=_rt_transcripts, transcript_text=_rt_transcript_text)
 
 
+# IA de texto pode marcar "usar a mesma chave do módulo Roteiros" (só a chave própria dele,
+# nunca a emprestada: os dois lados apontando um para o outro não entram em ciclo)
+carousel_aiconfig.register_key_source("roteiros", "Usar a mesma do módulo Roteiros", roteiros_chave.propria)
+
+
 def _rt_conv_or_404(cid: int, request: Request) -> dict:
     role = _role_of(request)
     c = roteiros_repo.get_conversa(cid)
@@ -8785,6 +8804,21 @@ async def api_rt_admin_config():
 async def api_rt_admin_chave_put(body: RTChave):
     try:
         return JSONResponse(await run_in_threadpool(roteiros_chave.salvar, body.provider, body.key, "admin"),
+                            headers=_NO_STORE)
+    except roteiros_chave.ChaveInvalida as e:
+        raise HTTPException(400, str(e)) from None
+
+
+class RTFonte(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider: str = Field(max_length=40)
+    fonte: str = Field(max_length=40)
+
+
+@_rt_admin_router.put("/chave/fonte")
+async def api_rt_admin_chave_fonte(body: RTFonte):
+    try:
+        return JSONResponse(await run_in_threadpool(roteiros_chave.definir_fonte, body.provider, body.fonte),
                             headers=_NO_STORE)
     except roteiros_chave.ChaveInvalida as e:
         raise HTTPException(400, str(e)) from None

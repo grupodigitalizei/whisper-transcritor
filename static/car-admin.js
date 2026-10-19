@@ -240,6 +240,7 @@ const CarAdmin = (function () {
     const t = (d && d.text) || {}, i = (d && d.image) || {}, r = (d && d.transcribe) || {}, b = (d && d.budget) || {};
     return {
       text: { provider: g(t, 'provider', ''), model: g(t, 'model', ''), price: Number(g(t, 'price', 0)) || 0,
+        key_source: g(t, 'key_source', ''),
         script_prompt: g(t, 'script_prompt', ''), caption_prompt: g(t, 'caption_prompt', '') },
       image: { provider: g(i, 'provider', ''), model: g(i, 'model', ''), price: Number(g(i, 'price', 0)) || 0,
         prompt: g(i, 'prompt', '') },
@@ -715,12 +716,28 @@ const CarAdmin = (function () {
     ui.test = el('button', { type: 'button', class: 'cva-btn', on: { click: () => testConn(b) } });
     ui.keyInfo = el('div', { class: 'cva-key-info', id: keyId + '-info' });
     ui.connMsg = el('span', { class: 'cva-conn', role: 'status', 'aria-live': 'polite' });
-    const keyBox = el('div', { class: 'cva-fieldset' }, [
-      el('label', { class: 'cva-label', for: keyId, text: 'Chave da API' }),
-      el('div', { class: 'cva-key-row' }, [
+    // Origem da chave: própria ou "a mesma do módulo X" (ex.: Roteiros). Só aparece quando o
+    // servidor oferece outra origem para este bloco.
+    let sourceField = null;
+    const sources = Array.isArray(data.key_sources) ? data.key_sources : [];
+    if (sources.length && 'key_source' in d) {
+      ui.source = el('select', { class: 'cva-input', id: 'cva-' + b + '-key-source',
+        on: { change: e => { setDraft(b, { key_source: e.target.value }); refreshKey(b); } } },
+      [el('option', { value: '', text: 'Chave própria deste módulo' })].concat(sources.map(src =>
+        el('option', { value: src.id, text: src.label + (src.available ? '' : ' (sem chave lá para este provedor)') }))));
+      ui.source.value = d.key_source || '';
+      ui.sourceHint = el('span', { class: 'cva-hint' });
+      sourceField = field('Origem da chave', ui.source, ui.sourceHint);
+    }
+    ui.keyLabel = el('label', { class: 'cva-label', for: keyId, text: 'Chave da API' });
+    ui.keyRow = el('div', { class: 'cva-key-row' }, [
         el('div', { class: 'cva-key-wrap' }, [ui.key, ui.keyShow]),
         ui.test,
-      ]),
+      ]);
+    const keyBox = el('div', { class: 'cva-fieldset' }, [
+      sourceField,
+      ui.keyLabel,
+      ui.keyRow,
       ui.keyInfo,
       ui.connMsg,
     ]);
@@ -776,6 +793,18 @@ const CarAdmin = (function () {
       ? '•••• ' + last4 + ' — deixe em branco para manter'
       : free ? 'Opcional para o Whisper interno' : 'Cole a chave da API';
     clear(ui.keyInfo);
+    const linked = ui.source && S.cfg.draft[b].key_source;
+    if (ui.source) {
+      const src = (data.key_sources || []).filter(x => x.id === S.cfg.draft[b].key_source)[0];
+      ui.sourceHint.textContent = !linked ? 'Só este módulo usa esta chave.'
+        : src && src.available ? 'Conectado: usa a chave salva no outro módulo. Trocou lá, muda aqui também.'
+          : 'O outro módulo ainda não tem chave deste provedor. Enquanto isso vale a chave própria ou a do servidor.';
+      // emprestando a chave: o campo de colar some, o "Testar conexão" fica
+      // style.display: o CSS de .cva-key-wrap (display:flex) venceria o atributo hidden
+      ui.keyLabel.style.display = linked ? 'none' : '';
+      ui.key.parentNode.style.display = linked ? 'none' : '';
+      if (linked) return;
+    }
     if (data.key_set && k.clear) {
       ui.keyInfo.appendChild(el('span', { class: 'cva-key-note is-warn', text: 'A chave salva será apagada quando você salvar.' }));
       ui.keyInfo.appendChild(el('button', { type: 'button', class: 'cva-link', text: 'Manter chave',

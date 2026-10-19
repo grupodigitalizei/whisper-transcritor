@@ -1,0 +1,7 @@
+{# Abas de Configurações e Integrações. Cada aba é uma rota própria (links antigos continuam
+   valendo); aqui é só navegação, por isso links com aria-current e não role="tab". #}
+    <nav class="cfg-tabs" aria-label="Configurações e Integrações">
+{% for pid, rotulo, rota in config_tabs %}
+      <a class="cfg-tab" href="{{ rota }}"{% if pid == page %} aria-current="page"{% endif %}>{{ rotulo }}</a>
+{% endfor %}
+    </nav>
