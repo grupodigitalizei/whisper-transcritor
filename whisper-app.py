@@ -4368,7 +4368,7 @@ async def api_download_selected_zip(request: Request, files: str = Form(...),
     filenames = list(dict.fromkeys(filenames))
     if len(filenames) > _ZIP_MAX_TRANSCRICOES:
         raise HTTPException(400, f"Seleção grande demais (máximo de {_ZIP_MAX_TRANSCRICOES} itens por ZIP).")
-    visivel = None if _is_admin(request) else _visibilidade_da_equipe()
+    eh_admin = _is_admin(request)
 
     # Parse format whitelist
     valid_formats = {"txt", "srt", "json", "timestamps", "md"}
@@ -4396,6 +4396,7 @@ async def api_download_selected_zip(request: Request, files: str = Form(...),
         # o .md buscavam no history/media item a item, dentro do laço de eventos
         saida = []
         with _catalogos_congelados():
+            visivel = None if eh_admin else _visibilidade_da_equipe()   # aqui, em thread
             history_cache = _load_history() if "md" in chosen else None
             for fn in filenames:
                 fn = _safe_filename(fn)
@@ -6005,8 +6006,8 @@ async def api_yt_download_only(
     quality = _validate_quality(quality)
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado.")
-    url = _validate_media_url(url)   # SSRF + scheme guard (finding #10)
     _assert_task_capacity(1)
+    url = await _em_thread_de_rede(request, _validate_media_url, url)   # SSRF + scheme guard (#10); DNS
     res = _kickoff_download_only(url, media_type, quality,
                                  visibility=_visibility_for_new(request))
     return {"message": "Download_start", "task_id": res["task_id"]}
@@ -6146,9 +6147,11 @@ async def api_download_advanced(
     # do ponto de vista de quem pediu, e listá-los soltos na Biblioteca é a
     # mesma bagunça do carrossel. Vínculo = (url, grupo do post a que pertence).
     final_urls: list[tuple[str, dict]] = []
+    cortou = False
     if playlist == "true":
-        for seed in validated_seeds:
+        for n_seed, seed in enumerate(validated_seeds):
             if len(final_urls) >= _ADVANCED_MAX_TOTAL_ITEMS:
+                cortou = n_seed < len(validated_seeds)   # links que nem foram expandidos
                 break                  # já bateu o teto: não expande as que sobram
             try:
                 # yt-dlp síncrono (até minutos num alvo lento): em thread, como /api/resolve-playlist
@@ -6168,7 +6171,7 @@ async def api_download_advanced(
     else:
         final_urls = [(u, {}) for u in validated_seeds]
 
-    truncated = len(final_urls) > _ADVANCED_MAX_TOTAL_ITEMS
+    truncated = cortou or len(final_urls) > _ADVANCED_MAX_TOTAL_ITEMS
     final_urls = final_urls[:_ADVANCED_MAX_TOTAL_ITEMS]
     _assert_task_capacity(len(final_urls))      # o mesmo teto agregado das outras rotas
 

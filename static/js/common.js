@@ -242,11 +242,12 @@ window.PAGE_INIT = null;
 // Página -> módulo que a abre (contas.modulos). As outras são do admin ou de todos.
 const _PAGINA_MODULO = {
   'transcricoes': 'transcricoes', 'biblioteca': 'biblioteca', 'download': 'download',
-  'carrosseis': 'carrosseis', 'videos-salvos': 'videos-salvos',
+  'carrosseis': 'carrosseis', 'videos-salvos': 'videos-salvos', 'roteiros': 'roteiros',
 };
+// Os mesmos nomes do menu e da tela Usuários (contas.modulos.CATALOGO; um teste confere).
 const _ROTULO_MODULO = {
-  'transcricoes': 'Transcrições', 'biblioteca': 'Biblioteca de Mídia', 'download': 'Download Avançado',
-  'carrosseis': 'Carrosséis', 'videos-salvos': 'Vídeos salvos',
+  'transcricoes': 'Transcrições', 'biblioteca': 'Repositório de Mídia', 'download': 'Download Avançado',
+  'carrosseis': 'Carrosséis', 'videos-salvos': 'Biblioteca de conhecimento', 'roteiros': 'Roteiros',
 };
 
 // A conta tem o módulo? O servidor é quem decide (e recusa); isto só evita a

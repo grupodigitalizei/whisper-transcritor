@@ -525,7 +525,7 @@ console.log(JSON.stringify({ semBib, comBib, idas, flashes, n: toasts.length,
     assert r["semBib"] is False and r["comBib"] is True
     assert r["idas"] == ["/biblioteca", "/transcricoes?pasta=x"]
     assert r["flashes"] == ["Download iniciado."] and r["n"] == 2
-    assert "Biblioteca de Mídia" in r["aviso"] and "não está liberada" in r["aviso"]
+    assert "Repositório de Mídia" in r["aviso"] and "não está liberada" in r["aviso"]
     for rel in ("static/js/pages/download.js", "static/js/pages/biblioteca.js"):
         assert "irParaPaginaComAviso(" in _ler(rel), rel
     assert "location.href = '/biblioteca?item=" not in _ler("static/js/pages/transcricoes.js")
@@ -1005,3 +1005,40 @@ def test_usuarios_convite_modulos_e_remover_releem_a_lista_quando_a_conta_mudou(
     # módulos só relê em 404 (400 ali é erro de formulário, a conta continua igual)
     assert r == {"convite400": 1, "modulos400": 0, "remover400": 1,
                  "convite404": 1, "modulos404": 1, "remover404": 1}, r
+
+
+def test_modal_de_senha_rele_a_lista_quando_a_conta_mudou_ou_sumiu():
+    # Revisão volta 8: o modal "confirme com a SUA senha" repetia o mesmo erro para sempre.
+    r = _rodar_usr(r"""
+      const gets = () => chamadas.filter(c => c[0] === 'GET' && c[1].startsWith('/api/contas/admin/usuarios')).length;
+      const fechados = [];
+      ctx.fecharModalUsuarios = (id) => fechados.push(id);
+      const out = {};
+      for (const s of [400, 403, 404]) {
+        ctx._usrPedirSenha({ titulo: 't', texto: 'x', botao: 'b', alvoId: 7,
+          executar: async () => ({ ok: false, status: s, data: { detail: 'Mudou.' } }) });
+        ctx.document.getElementById('usr-senha-campo').value = 'minha-senha-123';
+        const antes = gets(); fechados.length = 0;
+        await ctx.confirmarSenhaUsuarios({ preventDefault() {} });
+        out[s] = { releu: gets() - antes, fechou: fechados.includes('usr-senha-overlay') };
+      }
+      console.log(JSON.stringify(out));
+    """)
+    assert r == {"400": {"releu": 1, "fechou": False}, "403": {"releu": 0, "fechou": False},
+                 "404": {"releu": 1, "fechou": True}}, r
+
+
+def test_rotulos_dos_avisos_de_modulo_sao_os_do_catalogo():
+    # Revisão volta 8: o aviso dizia "Biblioteca de Mídia"/"Vídeos salvos", nomes que não
+    # existem no menu nem na tela Usuários; e Roteiros faltava no mapa de páginas.
+    from contas import modulos
+    js = _ler("static/js/common.js")
+    bloco = js[js.index("const _ROTULO_MODULO"):]
+    bloco = bloco[:bloco.index("};")]
+    rotulos = dict(re.findall(r"'([a-z-]+)':\s*'([^']+)'", bloco))
+    catalogo = {m.chave: m.rotulo for m in modulos.CATALOGO}
+    assert rotulos and all(catalogo[k] == v for k, v in rotulos.items()), rotulos
+    paginas = js[js.index("const _PAGINA_MODULO"):]
+    paginas = paginas[:paginas.index("};")]
+    concedidos = {m.chave for m in modulos.CATALOGO if not m.so_admin}
+    assert concedidos <= set(re.findall(r"'([a-z-]+)':", paginas)), concedidos

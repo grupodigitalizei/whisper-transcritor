@@ -2829,6 +2829,14 @@ def test_admin_nao_desliga_2fa_de_outro_admin_pela_tela():
     assert usuarios.obter(outro.id).totp_ativo is True
 
 
+
+def test_comando_de_desligar_2fa_na_mensagem_vem_com_o_email_entre_aspas():
+    _adm, ck = _admin_pronto(senha=SENHA)
+    outro = criar_usuario("admin", email="x;id@teste.local", totp=True)
+    s, _, b = post(f"/api/contas/admin/usuarios/{outro.id}/2fa/desligar", {"senha": SENHA}, cookies=ck)
+    assert s == 400 and "desligar-2fa 'x;id@teste.local'" in json_de(b)["detail"], b
+
+
 def test_biblioteca_esconde_da_equipe_o_excluir_em_lote_que_o_servidor_recusa():
     # /api/media/cleanup é só do admin; o botão "Excluir" do lote e o "Excluir o
     # post inteiro" do menu do grupo apareciam para a equipe e voltavam 403.
@@ -3724,3 +3732,73 @@ def test_rede_tem_teto_por_pessoa_e_global(monkeypatch):
     with pytest.raises(wa.HTTPException) as e:
         asyncio.run(wa._em_thread_de_rede(pedido, lambda: 1))
     assert e.value.status_code == 429
+
+
+def _lotar_tarefas(monkeypatch):
+    monkeypatch.setattr(wa, "_tasks", {f"t{i}": {"status": "queued"} for i in range(wa._MAX_OPEN_TASKS)})
+
+
+def test_teto_de_tarefas_no_upload_no_download_only_e_no_avancado(monkeypatch):
+    """Revisão volta 8: os tetos da volta 7 não tinham teste."""
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_validate_media_url", lambda u: u)
+    disparos = []
+    monkeypatch.setattr(wa, "_kickoff_download_only", lambda *a, **k: disparos.append(a) or {"task_id": "t"})
+    _lotar_tarefas(monkeypatch)
+    ck = sessao("admin")
+    s, _h, b = _form_lote("/api/yt-download-only", {"url": "https://a.exemplo/1"}, ck)
+    assert s == 429, (s, b)
+    s, _h, b = _form_lote("/api/download-advanced", {"url": "https://a.exemplo/1"}, ck)
+    assert s == 429, (s, b)
+    fronteira = "----wtteste"
+    corpo = (f"--{fronteira}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\n"
+             f"Content-Type: audio/mpeg\r\n\r\nxx\r\n--{fronteira}--\r\n").encode()
+    s, _h, b = chamar(wa.app, "POST", "/api/transcribe", body=corpo, cookies=ck,
+                      headers={"content-type": f"multipart/form-data; boundary={fronteira}",
+                               "origin": "http://testserver"})
+    assert s == 429, (s, b)
+    assert disparos == []
+
+
+def test_download_avancado_limita_links_e_avisa_quando_o_teto_corta_um_link(monkeypatch):
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_validate_media_url", lambda u: u)
+    monkeypatch.setattr(wa, "_kickoff_download_only", lambda *a, **k: {"task_id": "t"})
+    ck = sessao("admin")
+    muitos = "\n".join(f"https://a.exemplo/{i}" for i in range(wa._BATCH_MAX_ITEMS + 1))
+    s, _h, b = _form_lote("/api/download-advanced", {"urls": muitos}, ck)
+    assert s == 400 and "links por vez" in json_de(b)["detail"], (s, b)
+    tamanhos = {"https://p.exemplo/1": 100, "https://p.exemplo/2": 50, "https://p.exemplo/3": 5}
+    monkeypatch.setattr(wa, "_resolve_playlist_urls",
+                        lambda u: ([f"{u}/v{i}" for i in range(tamanhos[u])], "Lista"))
+    s, _h, b = _form_lote("/api/download-advanced",
+                          {"urls": "\n".join(tamanhos), "playlist": "true"}, ck)
+    corpo = json_de(b)
+    assert s == 200 and corpo["total"] == wa._ADVANCED_MAX_TOTAL_ITEMS and corpo["truncated"] is True, corpo
+
+
+def test_zip_de_transcricoes_aceita_5000_e_le_os_catalogos_uma_vez(monkeypatch, tmp_path):
+    res = tmp_path / "results"
+    res.mkdir()
+    monkeypatch.setattr(wa, "RESULTS_DIR", str(res))
+    nomes = [f"f{i}.mp4" for i in range(5)]
+    for n in nomes:
+        (res / wa._result_base(n)).mkdir()
+        (res / wa._result_base(n) / (wa._result_base(n) + ".txt")).write_text("oi")
+    leituras = {"h": 0, "m": 0}
+    monkeypatch.setattr(wa, "_ler_history", lambda: leituras.__setitem__("h", leituras["h"] + 1) or [])
+    monkeypatch.setattr(wa, "_ler_media", lambda: leituras.__setitem__("m", leituras["m"] + 1) or [])
+
+    async def zip_falso(montar, zip_path):
+        raise wa.HTTPException(418, "parou aqui")
+    monkeypatch.setattr(wa, "_zip_em_thread", zip_falso)
+    ck = sessao("admin")
+    s, _h, b = _form_lote("/api/download-selected-zip", {"files": json.dumps(nomes), "formats": "txt"}, ck)
+    assert s == 418, (s, b)
+    assert leituras["h"] <= 1 and leituras["m"] <= 1, leituras          # não item a item
+    grande = json.dumps([f"g{i}.mp4" for i in range(2001)])
+    s, _h, b = _form_lote("/api/download-selected-zip", {"files": grande, "formats": "txt"}, ck)
+    assert s != 400, (s, b)                                             # passou do teto de mídia
+    grande = json.dumps([f"g{i}.mp4" for i in range(wa._ZIP_MAX_TRANSCRICOES + 1)])
+    s, _h, b = _form_lote("/api/download-selected-zip", {"files": grande, "formats": "txt"}, ck)
+    assert s == 400 and "grande demais" in json_de(b)["detail"]

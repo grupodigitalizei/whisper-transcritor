@@ -22,6 +22,27 @@ _RAIZ = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 if _RAIZ not in sys.path:
     sys.path.insert(0, _RAIZ)
 
+# Configuração de quem roda a suíte não entra nela (revisão, volta 8): alguns WHISPER_* são
+# lidos UMA vez, na importação (apikeys.RATE_PER_MIN, MAX_UPLOAD_BYTES, KB_DIR…), então a
+# limpeza por teste lá embaixo chegava tarde. Tira os do ambiente antes de qualquer import e
+# faz o leitor do .env (que o whisper-app chama ao ser importado) pular os WHISPER_*.
+for _v in [k for k in os.environ if k.startswith("WHISPER_")]:
+    del os.environ[_v]
+try:
+    from carousel import config as _carousel_config
+except ImportError:
+    _carousel_config = None
+if _carousel_config is not None:
+    _ler_env_original = _carousel_config.load_env_file
+
+    def _ler_env_sem_whisper(path):
+        antes = set(os.environ)
+        _ler_env_original(path)
+        for k in set(os.environ) - antes:
+            if k.startswith("WHISPER_"):
+                del os.environ[k]
+    _carousel_config.load_env_file = _ler_env_sem_whisper
+
 _DADOS = os.path.join(_RAIZ, ".whisper_data")
 _REAL = os.path.join(_DADOS, "carousels")
 _REAL_VIDEOS = os.path.join(_DADOS, "videos")
@@ -31,10 +52,12 @@ _REAL_ROTEIROS = os.path.join(_DADOS, "roteiros")
 # mudança durante a suíte é teste gravando no dado real (ex.: um teste mandando
 # {"folder": "Outra"} sem isolar FOLDERS_FILE punha "Outra" na barra de Pastas).
 _REAIS_PASTAS = (os.path.join(_DADOS, "folders.json"), os.path.join(_DADOS, "public_folders.json"),
-                 # revisão volta 6: o boot do app mexia nestes (jobs da API v1, fila de webhooks)
-                 os.path.join(_DADOS, "api_jobs.json"), os.path.join(_DADOS, "webhooks.json"),
-                 os.path.join(_DADOS, "webhook_deliveries.json"), os.path.join(_DADOS, "history.json"),
-                 os.path.join(_DADOS, "media.json"), os.path.join(_DADOS, "api_keys.json"))
+                 os.path.join(_DADOS, "webhooks.json"))
+# revisão volta 6: o boot do app mexia nestes (jobs da API v1, fila de webhooks). São também
+# os que o app NO AR grava sozinho (progresso, poller, uso de chave) — ver _servidor_no_ar.
+_REAIS_DO_SERVIDOR = (os.path.join(_DADOS, "api_jobs.json"), os.path.join(_DADOS, "webhook_deliveries.json"),
+                      os.path.join(_DADOS, "history.json"), os.path.join(_DADOS, "media.json"),
+                      os.path.join(_DADOS, "api_keys.json"))
 
 
 def _listar(pasta=_REAL):
@@ -68,9 +91,9 @@ def _assinatura_videos():
     return _assinatura(_REAL_VIDEOS)
 
 
-def _assinatura_pastas():
+def _assinatura_pastas(arquivos=_REAIS_PASTAS):
     out = set()
-    for p in _REAIS_PASTAS:
+    for p in arquivos:
         try:
             st = os.stat(p)
             out.add((os.path.basename(p), st.st_size, st.st_mtime))
@@ -141,18 +164,23 @@ def _jobs_terminam_antes_do_teardown():
 
 
 def _servidor_no_ar_nesta_copia() -> list[int]:
-    """PIDs de outros processos com o diretório de trabalho nesta cópia (o app no ar).
-
-    Revisão volta 7: o servidor de verdade grava history/media/api_jobs/contas.db sozinho
-    (progresso, poller, sessões), e a guarda abaixo não distingue essa gravação da de um
-    teste. Com o servidor no ar a guarda vira aviso; sem `lsof`, assume que não há servidor."""
+    """PIDs do app no ar a partir desta cópia: processo com o diretório de trabalho aqui E
+    linha de comando do app (whisper-app.py ou uvicorn). Outro pytest, um REPL ou um shell na
+    mesma pasta não contam (revisão, volta 8). Sem `lsof`/`ps`, assume que não há servidor."""
     import subprocess
     try:
-        saida = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpcn"], capture_output=True,
+        saida = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn"], capture_output=True,
                                text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return []
-    # a própria suíte e quem a chamou (shell, IDE) também estão nesta pasta: ficam de fora
+    candidatos, pid = [], None
+    for linha in saida.splitlines():
+        if linha.startswith("p"):
+            pid = int(linha[1:])
+        elif linha.startswith("n") and pid not in (None, os.getpid()):
+            if os.path.realpath(linha[1:]) == os.path.realpath(_RAIZ):
+                candidatos.append(pid)
+    # quem chamou a suíte (shell, IDE) também está nesta pasta e pode citar o app no comando
     meus, atual = set(), os.getpid()
     while atual > 1 and atual not in meus:
         meus.add(atual)
@@ -161,15 +189,16 @@ def _servidor_no_ar_nesta_copia() -> list[int]:
                                        text=True, timeout=5).stdout.strip() or 0)
         except (OSError, subprocess.SubprocessError, ValueError):
             break
-    pids, pid, comando = [], None, ""
-    for linha in saida.splitlines():
-        if linha.startswith("p"):
-            pid, comando = int(linha[1:]), ""
-        elif linha.startswith("c"):
-            comando = linha[1:]
-        elif linha.startswith("n") and pid not in meus and comando.lower().startswith("python"):
-            if os.path.realpath(linha[1:]) == os.path.realpath(_RAIZ):
-                pids.append(pid)
+    pids = []
+    for pid in (c for c in candidatos if c not in meus):
+        try:
+            cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
+                                 text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        partes = [os.path.basename(x) for x in cmd.split()]
+        if "whisper-app.py" in partes or any(x.startswith("uvicorn") for x in partes):
+            pids.append(pid)
     return pids
 
 
@@ -178,16 +207,16 @@ def _dados_reais_intocados():
     servidor = _servidor_no_ar_nesta_copia()
     if servidor:
         import warnings
-        warnings.warn(f"o app está no ar nesta cópia (PID {servidor}): a conferência dos dados reais "
-                      "fica desligada nesta rodada, porque o servidor grava neles sozinho. "
-                      "Pare o servidor para a suíte conferir.", stacklevel=1)
-        yield
-        _esperar_jobs()
-        return
+        # contas.db (sessões) e os JSON do acervo o servidor grava sozinho: esses ficam sem
+        # conferência nesta rodada; o resto (carrosséis, Vídeos salvos, pastas, Roteiros) não
+        warnings.warn(f"o app está no ar nesta cópia (PID {servidor}): contas e history/media/"
+                      "api_jobs/api_keys ficam sem conferência nesta rodada. Pare o servidor "
+                      "para a suíte conferir tudo.", stacklevel=1)
     antes = _listar()
     antes_videos = _assinatura_videos()
     antes_contas = _assinatura(_REAL_CONTAS, com_pasta=True)
     antes_pastas = _assinatura_pastas()
+    antes_do_servidor = _assinatura_pastas(_REAIS_DO_SERVIDOR)
     antes_roteiros = _assinatura(_REAL_ROTEIROS)
     yield
     _esperar_jobs()
@@ -195,8 +224,11 @@ def _dados_reais_intocados():
     assert not novos, f"a suíte gravou na pasta real de carrosséis: {sorted(novos)}"
     mudou = _assinatura_videos() ^ antes_videos
     assert not mudou, f"a suíte mexeu na pasta real de Vídeos salvos: {sorted(mudou, key=str)[:5]}"
-    mudou = _assinatura(_REAL_CONTAS, com_pasta=True) ^ antes_contas
-    assert not mudou, f"a suíte mexeu na pasta real de contas (login): {sorted(mudou, key=str)[:5]}"
+    if not servidor:
+        mudou = _assinatura(_REAL_CONTAS, com_pasta=True) ^ antes_contas
+        assert not mudou, f"a suíte mexeu na pasta real de contas (login): {sorted(mudou, key=str)[:5]}"
+        mudou = _assinatura_pastas(_REAIS_DO_SERVIDOR) ^ antes_do_servidor
+        assert not mudou, f"a suíte mexeu nos catálogos reais do acervo: {sorted(mudou, key=str)}"
     mudou = _assinatura_pastas() ^ antes_pastas
     assert not mudou, f"a suíte mexeu nas pastas reais do acervo (folders.json): {sorted(mudou, key=str)}"
     mudou = _assinatura(_REAL_ROTEIROS) ^ antes_roteiros

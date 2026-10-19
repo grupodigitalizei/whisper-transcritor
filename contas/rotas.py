@@ -31,6 +31,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import threading
 from collections import deque
 
@@ -1332,7 +1333,8 @@ def api_admin_2fa_desligar(request: Request, usuario_id: int,
         # sessão de admin comprometida (com a senha) tiraria o segundo fator
         # dos OUTROS admins num clique. O próprio desliga em Minha conta; o
         # resgate de um admin que perdeu o telefone é pelo terminal.
-        raise ContaErro(_MSG_2FA_DE_ADMIN.format(email=alvo.email), 400)
+        # entre aspas: a frase é para colar no terminal, e o e-mail aceita `;` e `$`
+        raise ContaErro(_MSG_2FA_DE_ADMIN.format(email=shlex.quote(alvo.email)), 400)
     # A senha é a DO ADMIN: desligar o segundo fator de alguém tira a proteção
     # inteira daquela conta, e uma sessão de admin esquecida aberta não pode
     # bastar para isso. Erro aqui conta na trava do próprio admin.

@@ -444,7 +444,7 @@ async function _usrAlternarAdmin(u) {
     texto: tornar ? `${_usrRotulo(u)} passa a administrar tudo.` : `${_usrRotulo(u)} deixa de ser administrador.`,
     botao: tornar ? 'Tornar administrador' : 'Remover administrador',
     perigo: !tornar,
-    erroPadrao: 'Não foi possível mudar o papel.',
+    erroPadrao: 'Não foi possível mudar o papel.', alvoId: u.id,
     executar: (senha) => _usrPatch(u, { is_admin: tornar, senha }),
     aoConcluir: () => _usrDepois({ ok: true },
       tornar ? `${_usrRotulo(u)} agora é administrador.` : `${_usrRotulo(u)} agora é da equipe.`, u.id),
@@ -472,7 +472,7 @@ async function _usrAlternarAtivo(u) {
       titulo: 'Reativar administrador',
       texto: `${_usrRotulo(u)} volta a entrar como administrador.`,
       botao: 'Reativar', perigo: false,
-      erroPadrao: 'Não foi possível reativar.',
+      erroPadrao: 'Não foi possível reativar.', alvoId: u.id,
       executar: (senha) => _usrPatch(u, { ativo: true, senha }),
       aoConcluir: () => _usrDepois({ ok: true }, u.tem_senha ? 'Conta reativada.'
         : 'Conta reativada. Reenvie o convite pelo menu Ações.', u.id),
@@ -484,7 +484,7 @@ async function _usrAlternarAtivo(u) {
       titulo: 'Desativar administrador',
       texto: `${_usrRotulo(u)} não entra mais e as sessões caem agora.`,
       botao: 'Desativar',
-      erroPadrao: 'Não foi possível desativar.',
+      erroPadrao: 'Não foi possível desativar.', alvoId: u.id,
       executar: (senha) => _usrPatch(u, { ativo: false, senha }),
       aoConcluir: () => _usrDepois({ ok: true }, 'Conta desativada. As sessões dela foram encerradas.', u.id),
     });
@@ -638,8 +638,8 @@ async function salvarModulosUsuario(ev) {
 // pedem a senha de quem faz: uma sessão de administrador esquecida aberta não pode bastar.
 let _usrSenhaPedido = null;   // {executar(senha) -> resposta da API, aoConcluir(), erroPadrao}
 
-function _usrPedirSenha({ titulo, texto, botao, perigo = true, executar, aoConcluir, erroPadrao }) {
-  _usrSenhaPedido = { executar, aoConcluir, erroPadrao };
+function _usrPedirSenha({ titulo, texto, botao, perigo = true, executar, aoConcluir, erroPadrao, alvoId }) {
+  _usrSenhaPedido = { executar, aoConcluir, erroPadrao, alvoId };
   _usrEl('usr-senha-titulo').textContent = titulo;
   _usrEl('usr-senha-texto').textContent = texto
     + ' Confirme com a SUA senha: uma sessão de administrador aberta e esquecida não pode bastar para isso.';
@@ -667,8 +667,19 @@ async function confirmarSenhaUsuarios(ev) {
   if (!r.ok) {
     // 403 aqui é senha errada (não "sem acesso"): fica no modal.
     if (r.status === 409 && _usrTratarBloqueio(r)) return;
-    _usrMsg('usr-senha-msg', _usrErro(r, pedido.erroPadrao || 'Não foi possível concluir.'), 'error');
+    const erro = _usrErro(r, pedido.erroPadrao || 'Não foi possível concluir.');
+    // 404: a conta sumiu — fecha e relê. 400: a conta mudou (virou admin, por exemplo): a
+    // mensagem fica no modal e a lista por trás é relida, para o menu acompanhar.
+    if (r.status === 404) {
+      _usrSenhaPedido = null;
+      fecharModalUsuarios('usr-senha-overlay');
+      showToast(erro, 'error');
+      await carregarUsuarios(pedido.alvoId);
+      return;
+    }
+    _usrMsg('usr-senha-msg', erro, 'error');
     campo.focus();
+    if (r.status === 400) await carregarUsuarios(pedido.alvoId);
     return;
   }
   _usrSenhaPedido = null;
@@ -687,7 +698,7 @@ function _usrAbrirDesligar2fa(u) {
     texto: `${_usrRotulo(u)} volta a entrar só com a senha, e os códigos de recuperação dela deixam de `
       + 'valer. Use quando a pessoa perdeu o telefone e os códigos.',
     botao: 'Desligar',
-    erroPadrao: 'Não foi possível desligar a verificação.',
+    erroPadrao: 'Não foi possível desligar a verificação.', alvoId: u.id,
     executar: (senha) => _usrApi('POST', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/2fa/desligar`, { senha }),
     aoConcluir: async () => {
       showToast(`Verificação em duas etapas de ${_usrRotulo(u)} desligada.`, 'success');

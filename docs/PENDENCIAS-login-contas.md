@@ -68,13 +68,13 @@ Doze revisores, um por aspecto. Cada achado foi checado por 3 agentes e só vale
 
 - Comando: `cd ~/Projects/pessoal/whisper-transcritor-login && ~/Projects/pessoal/whisper-transcritor/venv/bin/python -m pytest -q`.
 - Antes da mudança: 1613 testes passando.
-- Última suíte, rodada em 2026-10-19 sem `test_carousel_render.py`: 2236 passaram, 1 pulado, 0 falhas.
+- Antes do merge (2026-10-19, sem `test_carousel_render.py`): 2236 passaram, 1 pulado. Números atuais no topo.
 - `tests/test_carousel_render.py` falha **também no main** (4 falhas e 42 erros). Ele depende do Ego Browser exportar slides; não é problema do login. Ignore esse arquivo ou conserte à parte.
 - Credenciais do admin de teste estão em `.env.test-login`, fora do git, com permissão 0600. Nunca imprima a senha.
 
 ---
 
-## 2. BLOQUEADOR — integrar com `origin/main` (fazer primeiro)
+## 2. ~~BLOQUEADOR~~ — integrar com `origin/main` — **FEITO** (ver o topo)
 
 A branch está **7 commits atrás de `origin/main`**, e o merge tem conflito em pelo menos 5 arquivos. Commits que entraram na main depois:
 
@@ -99,9 +99,9 @@ O que a integração precisa fazer:
 
 ---
 
-## 3. Decisões pendentes do usuário
+## 3. Decisões do usuário — **TODAS DECIDIDAS** (o que ficou valendo está no topo)
 
-Pergunte, apresente as opções e aplique a escolhida. As recomendações estão marcadas.
+Registro original das opções; a coluna "Recomendado" era a sugestão, não a escolha (D3 ficou "manter").
 
 | # | Assunto | Opções | Recomendado |
 |---|---|---|---|
@@ -117,15 +117,15 @@ Já aplicados, conferidos no código: admin não pode ser removido direto (`cont
 
 ---
 
-## 4. Itens corrigidos só em parte (conferir e terminar)
+## 4. Itens corrigidos só em parte — CSP (D6) e `-shm` feitos; login sob enxurrada segue dependente de D2 (proxy desligado)
 
 - **Login sob enxurrada:** a fila do login (`acesso._FILA_MAX = 9`, 429 com `Retry-After: 5`) evita travar o servidor, mas sem separar por IP um login legítimo também recebe 429 durante o ataque. Depende de D2.
 - **CSP:** já existe CSP global básica (`connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'`). `/conta` e `/admin/usuarios` têm `no-store`. Falta o que está em D6.
-- **Guarda do conftest:** ela compara o horário de `contas.db-shm`. Abrir o banco só para leitura durante a suíte muda esse arquivo e gera alarme falso. Ajuste para não olhar o `-shm`.
+- **(FEITO)** **Guarda do conftest:** ela comparava o horário de `contas.db-shm`. Abrir o banco só para leitura durante a suíte muda esse arquivo e gera alarme falso. Ajuste para não olhar o `-shm`.
 
 ---
 
-## 5. O que nunca foi verificado (fazer)
+## 5. O que nunca foi verificado — situação: 1 em andamento (voltas de revisão), 2/3/5/6 feitos (ver o topo), 4 depende das chaves do usuário, 7 documentado no README
 
 1. **Rodar de novo a revisão completa** depois do merge (seção 2), porque as voltas 5 e 6 não rodaram. Aspectos a cobrir:
    - sessões e cookies;
@@ -151,7 +151,7 @@ Já aplicados, conferidos no código: admin não pode ser removido direto (`cont
    - logout.
 
    Nenhuma credencial é digitada pelo agente: a regra global proíbe. Use a sessão criada por cookie ou peça ao usuário para autenticar com `task.handOff()`.
-3. **QR do 2FA com `segno`:** não está instalado no venv. Rode `pip install -r requirements.txt` e confirme o QR na tela.
+3. **QR do 2FA com `segno`:** conferido na tela com o pacote fora do venv. O venv de produção ainda NÃO tem o `segno`: `pip install -r requirements.txt` antes de subir.
 4. **Envio real pelo Resend:** precisa de `RESEND_API_KEY`, `EMAIL_FROM` e `PUBLIC_URL` do usuário.
 5. **Trava 429 contra o servidor rodando:** até agora só foi testada na suíte.
 6. **Compatibilidade do hash com o werkzeug:** só foi conferida contra `hashlib.scrypt` à mão. O teste que compara com o werkzeug é pulado porque ele não está no venv.
