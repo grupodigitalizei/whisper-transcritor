@@ -302,9 +302,9 @@
     clear(root);
     refs.title = h('h1', { class: 'vs-h1', text: 'Biblioteca' });
     var head = h('div', { class: 'vs-head' },
-      h('div', { class: 'vs-head-txt' }, h('div', { class: 'vs-crumb', text: 'Meu acervo · Vídeos salvos' }), refs.title),
+      h('div', { class: 'vs-head-txt' }, h('div', { class: 'vs-crumb', text: 'Meu acervo · Biblioteca de conhecimento' }), refs.title),
       h('button', { type: 'button', class: 'vs-btn vs-btn-primary vs-btn-lg', onclick: openAdd }, '+ Adicionar vídeo'));
-    refs.tabs = h('div', { class: 'vs-tabs', role: 'tablist', 'aria-label': 'Seções de Vídeos salvos' });
+    refs.tabs = h('div', { class: 'vs-tabs', role: 'tablist', 'aria-label': 'Seções da Biblioteca de conhecimento' });
     refs.banner = h('div');
     // topo da biblioteca fica montado: a busca não perde o foco a cada render
     refs.pageTitle = h('h2', { class: 'vs-h2', hidden: true });
@@ -352,7 +352,7 @@
     refs.libTop.hidden = !lib || !S.loaded;
     clear(refs.body);
     if (!S.loaded) {
-      refs.title.textContent = 'Vídeos salvos';
+      refs.title.textContent = 'Biblioteca de conhecimento';
       add(refs.body, S.loadError
         ? h('div', { class: 'vs-alert vs-alert-err', role: 'alert' }, S.loadError,
             h('button', { type: 'button', class: 'vs-btn', onclick: load }, 'Tentar de novo'))

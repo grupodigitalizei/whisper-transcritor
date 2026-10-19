@@ -1678,10 +1678,10 @@ _PAGES = {
     "assinaturas": ("/assinaturas", "Assinaturas", True, "assinaturas"),
     "redes-sociais": ("/redes-sociais", "Redes Sociais", True, "redes-sociais"),
     "download": ("/download", "Download Avançado", False, "download"),
-    "biblioteca": ("/biblioteca", "Biblioteca de Mídia", False, "biblioteca"),
+    "biblioteca": ("/biblioteca", "Repositório de Mídia", False, "biblioteca"),
     "integracoes": ("/integracoes", "API e Integrações", True, "integracoes"),
     "carrosseis": ("/carrosseis", "Carrosséis", False, "carrosseis"),
-    "videos-salvos": ("/videos-salvos", "Vídeos salvos", False, "videos-salvos"),
+    "videos-salvos": ("/videos-salvos", "Biblioteca de conhecimento", False, "videos-salvos"),
     "roteiros": ("/roteiros", "Roteiros", False, "roteiros"),
     "admin-ia": ("/admin/ia", "Configurações de IA", True, "admin-ia"),
 }
@@ -1740,8 +1740,9 @@ _NAV = [
         _nav_item("send", "Enviar", "card-send", True),
         _nav_item("transcriptions", "Transcrições", "card-transcriptions"),
         _nav_item("public", "Transcrições Públicas", "card-transcriptions", True),
-        _nav_item("saved", "Vídeos salvos", "card-saved"),
-        _nav_item("media", "Biblioteca de Mídia", "card-media"),
+        _nav_item("saved", "Biblioteca de conhecimento", "card-saved"),
+        _nav_item("media", "Repositório de Mídia", "card-media"),
+        _nav_item("compress", "Comprimir Vídeo", "card-compress", True),
     ]},
     {"label": "Trazer conteúdo", "empty_for_public": False, "items": [
         _nav_item("advanced", "Download Avançado", "card-advanced"),
@@ -1754,7 +1755,6 @@ _NAV = [
     ]},
     {"label": "Ferramentas", "empty_for_public": True, "items": [
         _nav_item("storage", "Armazenamento", "card-storage", True),
-        _nav_item("compress", "Comprimir Vídeo", "card-compress", True),
         _nav_item("api", "API e Integrações", "card-api", True),
     ]},
 ]
