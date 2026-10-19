@@ -22,7 +22,8 @@ EFFORTS = {"low": "Baixo", "medium": "Médio", "high": "Alto", "xhigh": "Muito a
 # web: versão das ferramentas de internet (None = sem internet); max_tokens: teto de saída.
 PROVIDERS = {
     "anthropic": {
-        "label": "Anthropic (oficial)", "base_url": None, "key_prefix": "sk-ant-",
+        # fixo de propósito: um ANTHROPIC_BASE_URL no ambiente não desvia o provedor oficial
+        "label": "Anthropic (oficial)", "base_url": "https://api.anthropic.com", "key_prefix": "sk-ant-",
         "efforts": list(EFFORTS),
         "models": {
             "claude-opus-5-5": {"label": "Claude Opus 5.5", "effort": True, "fallback": True,

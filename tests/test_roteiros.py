@@ -553,7 +553,7 @@ def test_testar_chave_nao_vaza_a_chave_e_usa_o_endereco_do_provedor(monkeypatch)
     r = chave.testar("infinitemodel", "sk-" + "a" * 43, "claude-fable-5-1[1m]")
     assert r["ok"] is False and "não está liberado" in r["message"]
     chave.testar("anthropic", CHAVE, "claude-opus-5-5")
-    assert vistos["base_url"] is None
+    assert vistos["base_url"] == "https://api.anthropic.com"
 
 
 # ── provedor extra: Infinite Model ──────────────────────────────────────────
