@@ -413,6 +413,14 @@ function _usrAtualizarCaixaSessao(usuario) {
   if (role) role.textContent = usuario.nome || usuario.email || '';
 }
 
+// D1: quem deixa de ser admin perde as chaves de API que criou (o servidor revoga).
+function _usrAvisoChaves(u) {
+  const n = Number(u.chaves_api_ativas || 0);
+  if (!u.is_admin || !n) return '';
+  return n === 1 ? ' A chave de API criada por esta conta será revogada (os programas que a usam param).'
+    : ` As ${n} chaves de API criadas por esta conta serão revogadas (os programas que as usam param).`;
+}
+
 async function _usrAlternarAdmin(u) {
   const tornar = !u.is_admin;
   const ok = await showConfirm({
@@ -423,7 +431,7 @@ async function _usrAlternarAdmin(u) {
           : 'Para gerenciar usuários, vai precisar ativar a verificação em duas etapas.')
       : `${_usrRotulo(u)} volta a ser da equipe: vê só os módulos liberados e, no acervo, só o que é Público. `
         + 'Se a conta não tiver módulos guardados de antes, recebe o padrão de uma conta nova da equipe; '
-        + 'ajuste depois em Editar módulos.',
+        + 'ajuste depois em Editar módulos.' + _usrAvisoChaves(u),
     confirmText: tornar ? 'Tornar administrador' : 'Remover administrador',
     danger: !tornar,
   });
@@ -440,7 +448,7 @@ async function _usrAlternarAtivo(u) {
     // o link do convite, e o admin precisa mandar outro.
     message: desativar
       ? `${_usrRotulo(u)} não consegue mais entrar, e as sessões abertas caem agora. A conta e o histórico ficam guardados; dá para reativar depois.`
-        + (u.tem_senha ? '' : ' O link do convite deixa de valer.')
+        + (u.tem_senha ? '' : ' O link do convite deixa de valer.') + _usrAvisoChaves(u)
       : (u.tem_senha
         ? `${_usrRotulo(u)} volta a poder entrar com a senha que já tinha.`
         : `${_usrRotulo(u)} ainda não criou a senha, e o convite anterior deixou de valer quando a conta foi desativada. Depois de reativar, reenvie o convite pelo menu Ações.`),

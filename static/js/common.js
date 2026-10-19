@@ -229,6 +229,10 @@ const PAGE_URLS = {
   'videos-salvos': '/videos-salvos',
   'conta':         '/conta',
   'usuarios':      '/admin/usuarios',
+  'roteiros': '/roteiros',
+  'configuracoes': '/configuracoes',
+  'config-roteiros': '/configuracoes/roteiros',
+  'admin-ia':      '/admin/ia',
 };
 // Cada página define window.PAGE_INIT = async () => {...} no seu próprio .js;
 // o bootCommon chama depois de sessão, histórico, pastas e polls.
@@ -1348,7 +1352,12 @@ function _setConcurrencyValue(id, val) {
   sel.value = v;
 }
 
-async function openSettings() {
+// As Configurações deixaram de ser um modal: viraram a aba Geral de Configurações e
+// Integrações (/configuracoes). openSettings() continua existindo para os botões antigos
+// ("Gerenciar acesso") e só leva até lá.
+function openSettings() { goToPage('configuracoes'); }
+
+async function loadSettingsPanel() {
   // Pull current values from backend so the user always sees the live state.
   // The selects already carry sane defaults (3 / 1) via `selected`, so even if
   // this fetch fails the dropdowns are never blank.
@@ -1364,16 +1373,6 @@ async function openSettings() {
   } catch { /* defaults already selected in DOM */ }
   if (_me.is_admin) _refreshPublicPanel();
   if (_me.is_admin) carouselSettingsStatus();
-  document.getElementById('settings-overlay').classList.add('open');
-  document.body.style.overflow = 'hidden';
-  attachFocusTrap('settings-overlay');
-  setTimeout(() => document.getElementById('set-download-concurrent')?.focus(), 50);
-}
-
-function closeSettings() {
-  document.getElementById('settings-overlay').classList.remove('open');
-  document.body.style.overflow = '';
-  detachFocusTrap('settings-overlay');
 }
 
 async function saveSettings() {
@@ -1395,14 +1394,13 @@ async function saveSettings() {
     if (!r.ok) { showToast('Não foi possível salvar.', 'error'); return; }
     _settingsCache = { download_concurrent: dl, transcribe_concurrent: tr, compress_concurrent: cp };
     showToast('Configurações salvas.', 'success');
-    closeSettings();
     // ETA total agora reflete o novo paralelismo
     if (typeof _renderQueueSummary === 'function') _renderQueueSummary();
     else _renderQueueStat();
   } catch {
     showToast('Erro de rede ao salvar.', 'error');
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Salvar'; }
+    if (btn) { btn.disabled = false; btn.textContent = 'Salvar paralelismo'; }
   }
 }
 
@@ -1974,7 +1972,6 @@ document.addEventListener('keydown', e => {
   if (isOpen('dialog-overlay'))        { _dialogCancel();      return; }
   if (isOpen('folder-picker-overlay')) { closeFolderPicker();  return; }
   // 3. Modais.
-  if (isOpen('settings-overlay'))      { closeSettings();      return; }
   if (isOpen('viewer-overlay'))        { closeViewer();        return; }
   if (isOpen('overlay'))               { closeModal();         return; }
   // 4. Drawer da sidebar no mobile.
@@ -3568,8 +3565,8 @@ async function carouselSettingsStatus() {
   dica.className = 'car-hint';
   const link = document.createElement('a');
   link.href = '/admin/ia';
-  link.textContent = 'Configurações de IA';
-  dica.append('Chaves, modelos, prompts, preços e limite de gastos ficam em ', link, '.');
+  link.textContent = 'aba IA: texto, imagens e transcrição';
+  dica.append('Chaves, modelos, prompts, preços e limite de gastos ficam na ', link, '.');
   rows.push(dica);
   box.replaceChildren(...rows);
 }

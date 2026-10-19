@@ -904,7 +904,7 @@ def test_sem_biblioteca_nao_apaga_nem_baixa_em_lote_pela_api():
                          ("GET", "/api/download-media-full/qualquer.mp4")):
         s, _, b = enviar(metodo, path, cookies=ck) if metodo != "GET" else get(path, cookies=ck)
         assert s == 403, (metodo, path, s)
-        assert json_de(b)["detail"] == "Você não tem acesso ao módulo Biblioteca de Mídia."
+        assert json_de(b)["detail"] == "Você não tem acesso ao módulo Repositório de Mídia."
 
 
 def test_sem_transcricoes_a_pagina_inicial_e_a_primeira_permitida():
@@ -1720,7 +1720,7 @@ def test_apagar_item_so_da_biblioteca_exige_o_modulo_biblioteca(acervo2):
     so_transcricoes = sessao("public", modulos=["transcricoes"])
     for scope in ("media", "both"):
         s, _, b = enviar("DELETE", f"/api/delete/so_biblioteca.mp4?scope={scope}", cookies=so_transcricoes)
-        assert s == 403 and json_de(b)["detail"] == "Você não tem acesso ao módulo Biblioteca de Mídia.", b
+        assert s == 403 and json_de(b)["detail"] == "Você não tem acesso ao módulo Repositório de Mídia.", b
     body, h = _form({"new_name": "Outro nome"})
     s, _, _b = chamar(wa.app, "POST", "/api/rename/so_biblioteca.mp4", headers=h, body=body,
                       cookies=so_transcricoes)
@@ -2274,7 +2274,7 @@ def test_mover_item_so_da_biblioteca_exige_a_biblioteca_e_vice_versa(acervo2, tm
     so_bib = sessao("public", modulos=["biblioteca"])
     s, _, b = enviar_form("POST", "/api/move-to-folder", {"filename": "so_biblioteca.mp4", "folder": "Lixo"},
                           cookies=so_transc)
-    assert s == 403 and "Biblioteca" in json_de(b)["detail"], b
+    assert s == 403 and "Repositório de Mídia" in json_de(b)["detail"], b
     s, _, b = enviar_form("POST", "/api/move-to-folder", {"filename": "so_hist.mp4", "folder": "Lixo"},
                           cookies=so_bib)
     assert s == 403 and "Transcrições" in json_de(b)["detail"], b
@@ -2994,3 +2994,69 @@ def test_telas_sabem_se_o_2fa_de_admin_e_exigido(monkeypatch, valor, esperado):
     assert s == 200 and json_de(b)["seguranca"]["admin_exige"] is esperado
     s, _, b = get("/api/contas/admin/usuarios", cookies=ck)
     assert s == 200 and json_de(b)["admin_exige_2fa"] is esperado
+
+
+# ── D1: chave de API de quem deixa de ser admin é revogada ────────────────
+def _admin_com_2fa():
+    return criar_usuario("admin", totp=True)
+
+
+def test_rebaixar_admin_revoga_as_chaves_que_ele_criou_e_avisa_antes():
+    dono = _admin_com_2fa()
+    outro = _admin_com_2fa()
+    _r1, ch1 = apikeys.create_key("do dono", created_by=dono.id, created_by_label=dono.email)
+    _r2, ch2 = apikeys.create_key("do outro", created_by=outro.id)
+    _r3, ch3 = apikeys.create_key("antiga, sem criador")
+    ck = sessao_de(outro)
+    s, _h, b = get("/api/contas/admin/usuarios", cookies=ck)
+    assert s == 200
+    por_id = {u["id"]: u for u in json_de(b)["usuarios"]}
+    assert por_id[dono.id]["chaves_api_ativas"] == 1 and por_id[outro.id]["chaves_api_ativas"] == 1
+    s, _h, _b = enviar("PATCH", f"/api/contas/admin/usuarios/{dono.id}", {"is_admin": False}, cookies=ck)
+    assert s == 200
+    bear = lambda c: get("/api/me", headers={"Authorization": f"Bearer {c}"})[0]
+    assert bear(ch1) == 401                       # a do rebaixado parou
+    assert bear(ch2) == 200 and bear(ch3) == 200  # as outras seguem
+    textos = [a["texto"] for a in auditoria.listar(50)]
+    assert any(t.startswith(f"Revogou 1 chave(s) de API criada(s) por {dono.email}") for t in textos), textos
+
+
+def test_desativar_admin_tambem_revoga_e_criar_pela_tela_grava_o_criador():
+    a = _admin_com_2fa()
+    b = _admin_com_2fa()
+    ck_a = sessao_de(a)
+    s, _h, corpo = chamar(wa.app, "POST", "/api/integracoes/chaves", body=b"name=n8n",
+                          headers={"content-type": "application/x-www-form-urlencoded",
+                                   "origin": "http://testserver"}, cookies=ck_a)
+    assert s == 200, corpo
+    rec = json_de(corpo)["record"]
+    assert rec["created_by"] == a.id and rec["created_by_label"] == (a.nome or a.email)
+    chave = json_de(corpo)["key"]
+    s, _h, _b = enviar("PATCH", f"/api/contas/admin/usuarios/{a.id}", {"ativo": False}, cookies=sessao_de(b))
+    assert s == 200
+    assert get("/api/me", headers={"Authorization": f"Bearer {chave}"})[0] == 401
+
+
+# ── D2: X-Forwarded-For só com WHISPER_TRUST_PROXY ────────────────────────
+def test_ip_do_proxy_so_e_lido_com_a_chave_ligada(monkeypatch):
+    monkeypatch.delenv("WHISPER_TRUST_PROXY", raising=False)
+    assert wa._uvicorn_proxy_kwargs() == {"proxy_headers": False}
+    for v in ("0", "", "nao"):
+        monkeypatch.setenv("WHISPER_TRUST_PROXY", v)
+        assert wa._uvicorn_proxy_kwargs() == {"proxy_headers": False}
+    monkeypatch.setenv("WHISPER_TRUST_PROXY", "1")
+    assert wa._uvicorn_proxy_kwargs() == {"proxy_headers": True, "forwarded_allow_ips": "127.0.0.1"}
+
+
+# ── D5: rotas divididas entre telas — basta ter UM dos módulos ────────────
+@pytest.mark.parametrize("metodo, path", [("GET", "/api/download-media/nada.mp4"),
+                                          ("GET", "/api/media-extra/nada.mp4/"),
+                                          ("POST", "/api/yt-download-only")])
+def test_rota_dividida_exige_algum_dos_modulos(metodo, path):
+    sem = sessao("public", modulos=["carrosseis"])
+    s, _h, b = enviar(metodo, path, {}, cookies=sem) if metodo == "POST" else get(path, cookies=sem)
+    assert s == 403 and "módulo" in json_de(b)["detail"], b
+    for mods in (["transcricoes"], ["biblioteca"]):
+        com = sessao("public", modulos=mods)
+        s, _h, _b = enviar(metodo, path, {}, cookies=com) if metodo == "POST" else get(path, cookies=com)
+        assert s != 403 or "módulo" not in str(_b), (mods, s, _b)

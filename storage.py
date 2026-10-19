@@ -425,7 +425,8 @@ def sobras() -> list:
                  "webhook_deliveries.json", "app.log", "server.out", "kb_folders.json",
                  # contas/: banco das contas de login (usuários, sessões, 2FA,
                  # auditoria). Apagar isso tranca todo mundo para fora do app.
-                 "contas"}
+                 "contas",
+                 "roteiros"}
     out = []
     for nome in _listar(DATA_DIR):
         if nome in esperados or nome.startswith("."):

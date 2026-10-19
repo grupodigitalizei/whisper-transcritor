@@ -90,7 +90,7 @@ async function loadIntegKeys() {
         <div class="integ-row-title">${esc(k.name)}
           <span class="integ-pill ${revog ? 'is-off' : 'is-on'}">${revog ? 'Revogada' : 'Ativa'}</span></div>
         <div class="integ-row-meta"><code>${esc(k.prefix)}…</code>
-          · criada ${esc(_integWhen(k.created_at))}
+          · criada ${esc(_integWhen(k.created_at))}${k.created_by_label ? ` por ${esc(k.created_by_label)}` : ''}
           · último uso ${esc(_integWhen(k.last_used_at))}
           · ${esc(String(k.use_count || 0))} usos</div>
         ${k.description ? `<div class="integ-row-desc">${esc(k.description)}</div>` : ''}

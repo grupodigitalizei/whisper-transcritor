@@ -1,0 +1,15 @@
+{% extends "layout.html" %}
+{% block content %}
+    <!-- Configurações e Integrações → Geral: paralelismo, status das IAs e Área Pública
+         (o que antes ficava no modal Configurações). -->
+    <div class="card" id="card-config" role="region" aria-labelledby="page-title">
+{% include "partials/config_tabs.html" %}
+      <div class="cfg-body">
+{% include "partials/config_geral_body.html" %}
+      </div>
+    </div><!-- /#card-config -->
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('js/pages/configuracoes.js') }}" defer></script>
+{% endblock %}

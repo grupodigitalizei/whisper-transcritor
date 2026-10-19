@@ -116,9 +116,11 @@ def _publico(rec: dict) -> dict:
 
 
 # ── CRUD ───────────────────────────────────────────────────────
-def create_key(name: str, description: str = "") -> tuple:
+def create_key(name: str, description: str = "", created_by: int | None = None,
+               created_by_label: str = "") -> tuple:
     """Cria uma chave. Devolve (registro_publico, chave_em_texto).
-    A chave em texto só existe neste retorno."""
+    A chave em texto só existe neste retorno. `created_by` é o id da conta (admin) que criou:
+    quando ela deixa de ser admin (ou é desativada), as chaves dela são revogadas."""
     name = (name or "").strip()
     description = (description or "").strip()
     if not (1 <= len(name) <= NAME_MAX):
@@ -140,6 +142,8 @@ def create_key(name: str, description: str = "") -> tuple:
             "prefix": f"{KEY_PREFIX}{kid}", "hash": _hash(chave),
             "created_at": time.time(), "last_used_at": None,
             "last_used_path": None, "use_count": 0, "revoked_at": None,
+            "created_by": int(created_by) if created_by is not None else None,
+            "created_by_label": (created_by_label or "")[:120],
         }
         _keys[kid] = rec
         _persist_locked()
@@ -168,6 +172,32 @@ def revoke(kid: str) -> bool:
             rec["revoked_at"] = time.time()
             _persist_locked()
         return True
+
+
+def active_count_by_creator(user_id: int) -> int:
+    """Chaves ATIVAS criadas pela conta `user_id` (chaves antigas, sem criador, não contam)."""
+    with _lock:
+        _ensure_loaded_locked()
+        _merge_from_disk_locked()
+        return sum(1 for r in _keys.values()
+                   if not r.get("revoked_at") and r.get("created_by") == int(user_id))
+
+
+def revoke_by_creator(user_id: int) -> list:
+    """Revoga todas as chaves ativas criadas pela conta. Devolve os prefixos revogados."""
+    feitos = []
+    with _lock:
+        _ensure_loaded_locked()
+        _merge_from_disk_locked()
+        agora = time.time()
+        for r in _keys.values():
+            if not r.get("revoked_at") and r.get("created_by") == int(user_id):
+                r["revoked_at"] = agora
+                r["revoked_reason"] = "a conta que criou deixou de ser administradora"
+                feitos.append(r.get("prefix") or r.get("id"))
+        if feitos:
+            _persist_locked()
+    return feitos
 
 
 def verify(token: str):

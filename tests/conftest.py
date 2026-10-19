@@ -26,6 +26,7 @@ _DADOS = os.path.join(_RAIZ, ".whisper_data")
 _REAL = os.path.join(_DADOS, "carousels")
 _REAL_VIDEOS = os.path.join(_DADOS, "videos")
 _REAL_CONTAS = os.path.join(_DADOS, "contas")
+_REAL_ROTEIROS = os.path.join(_DADOS, "roteiros")
 # Arquivos de pastas do acervo: só mudam por ação de quem usa o app, então uma
 # mudança durante a suíte é teste gravando no dado real (ex.: um teste mandando
 # {"folder": "Outra"} sem isolar FOLDERS_FILE punha "Outra" na barra de Pastas).
@@ -47,6 +48,9 @@ def _assinatura(pasta, com_pasta=False):
     out = {("<pasta existe>", os.path.isdir(pasta), 0)} if com_pasta else set()
     for raiz, _dirs, arquivos in os.walk(pasta):
         for f in arquivos:
+            # o -shm do SQLite muda só por ABRIR o banco (até para leitura): alarme falso
+            if f.endswith("-shm"):
+                continue
             p = os.path.join(raiz, f)
             try:
                 st = os.stat(p)
@@ -138,6 +142,7 @@ def _dados_reais_intocados():
     antes_videos = _assinatura_videos()
     antes_contas = _assinatura(_REAL_CONTAS, com_pasta=True)
     antes_pastas = _assinatura_pastas()
+    antes_roteiros = _assinatura(_REAL_ROTEIROS)
     yield
     _esperar_jobs()
     novos = _listar() - antes
@@ -148,3 +153,5 @@ def _dados_reais_intocados():
     assert not mudou, f"a suíte mexeu na pasta real de contas (login): {sorted(mudou)[:5]}"
     mudou = _assinatura_pastas() ^ antes_pastas
     assert not mudou, f"a suíte mexeu nas pastas reais do acervo (folders.json): {sorted(mudou)}"
+    mudou = _assinatura(_REAL_ROTEIROS) ^ antes_roteiros
+    assert not mudou, f"a suíte mexeu na pasta real de Roteiros: {sorted(mudou)[:5]}"

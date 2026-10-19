@@ -151,3 +151,13 @@ def test_valida_conta_espacos_como_caracteres():
     senhas.valida(" " * 10)
     with pytest.raises(ContaErro):
         senhas.valida("  curta  ")
+
+
+def test_hash_confere_no_werkzeug_e_o_do_werkzeug_confere_aqui():
+    """Compatibilidade real (não só o formato): o werkzeug não está no requirements; o teste
+    roda quando ele estiver instalado (ex.: PYTHONPATH com o pacote) e é pulado sem ele."""
+    ws = pytest.importorskip("werkzeug.security")
+    h = senhas.gerar_hash(SENHA)
+    assert ws.check_password_hash(h, SENHA) and not ws.check_password_hash(h, SENHA + "x")
+    hw = ws.generate_password_hash(SENHA, method="scrypt")
+    assert senhas.confere(hw, SENHA) and not senhas.confere(hw, SENHA + "x")

@@ -69,7 +69,7 @@ def test_defaults_do_handoff(monkeypatch):
     monkeypatch.setenv("CARROSSEL_MODEL", "claude-sonnet-5-5")
     assert aiconfig.get()["text"]["model"] == "claude-sonnet-5-5"
     precos = {b: {p["id"]: p["default_price"] for p in ps} for b, ps in aiconfig.CATALOG.items()}
-    assert precos == {"text": {"anthropic": 55, "openai": 45, "gemini": 20},
+    assert precos == {"text": {"anthropic": 55, "infinitemodel": 0.0, "openai": 45, "gemini": 20},
                       "image": {"gamma": 0.20, "openai": 0.22, "replicate": 0.03, "ideogram": 0.40},
                       "transcribe": {"internal": 0, "openai": 0.035, "deepgram": 0.025, "assemblyai": 0.02}}
 
@@ -155,7 +155,8 @@ def test_historico_sem_chaves_e_public_view_completa():
     v = aiconfig.public_view()
     assert set(v) >= {"text", "image", "transcribe", "budget", "catalog", "defaults", "variables", "status",
                       "smtp_configured", "alert", "updated_at", "updated_by"}
-    assert set(v["text"]) == {"provider", "model", "price", "key_set", "key_last4", "script_prompt", "caption_prompt"}
+    assert set(v["text"]) == {"provider", "model", "price", "key_set", "key_last4", "key_source", "key_sources",
+                              "script_prompt", "caption_prompt"}
     assert set(v["image"]) == {"provider", "model", "price", "key_set", "key_last4", "prompt"}
     assert set(v["transcribe"]) == {"provider", "model", "price", "url", "key_set", "key_last4"}
     assert v["budget"] == {"monthly_limit": 100, "alert_at_pct": 90, "alert_email": "a@b.com"}

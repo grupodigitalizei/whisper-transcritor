@@ -32,7 +32,8 @@ DAYS = (7, 30, 90)
 USER_LABELS = {"admin": "Administrador", "public": "Equipe"}
 FEATURES = {
     "text": ["Gerar carrossel", "Ações da aba IA", "Reescrever carrossel", "Legenda",
-             "Capas alternativas", "Teste de prompt", "Vídeos salvos — análise"],
+             "Capas alternativas", "Teste de prompt", "Vídeos salvos — análise",
+             "Roteiros: criar", "Roteiros: ajustar"],
     "image": ["Fotos na criação", "Gerar imagem no editor"],
     "transcribe": ["Transcrição de vídeo/áudio", "Vídeos salvos — transcrição"],
 }

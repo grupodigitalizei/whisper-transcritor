@@ -57,12 +57,13 @@ def test_pagina_registrada_no_roteamento():
     rota, titulo, admin_only, script = app._PAGES["carrosseis"]
     # v2: a equipe também cria carrosséis (cada papel vê os próprios)
     assert (rota, titulo, admin_only, script) == ("/carrosseis", "Carrosséis", False, "carrosseis")
-    assert app._PAGES["admin-ia"] == ("/admin/ia", "Configurações de IA", True, "admin-ia")
+    assert app._PAGES["admin-ia"] == ("/admin/ia", "Configurações e Integrações", True, "admin-ia")
     assert app._TAB_TO_PAGE["carousel"] == "carrosseis"
     assert re.search(r"'carrosseis':\s*'/carrosseis'", _ler("static/js/common.js"))
     grupo = [g for g in app._NAV if g["label"] == "Criar"][0]
     assert grupo["empty_for_public"] is False
-    assert [i["tab"] for i in grupo["items"]] == ["carousel"] and not grupo["items"][0]["admin_only"]
+    assert [i["tab"] for i in grupo["items"]] == ["carousel", "scripts"]
+    assert not any(i["admin_only"] for i in grupo["items"])
 
 
 def test_pagina_js_decide_share_ou_lista():
@@ -73,10 +74,10 @@ def test_pagina_js_decide_share_ou_lista():
 
 
 def test_configuracoes_mostra_status_e_vem_do_common():
-    assert "carouselSettingsStatus" in _corpo_funcao("openSettings", "static/js/common.js")
+    assert "carouselSettingsStatus" in _corpo_funcao("loadSettingsPanel", "static/js/common.js")
     assert "async function carouselSettingsStatus" in _ler("static/js/common.js")
     assert "carouselSettingsStatus" not in _ler("static/carousel.js")
-    html = _ler("templates/layout.html")
+    html = _ler("templates/partials/config_geral_body.html")      # aba Geral de /configuracoes
     assert 'id="car-settings-status"' in html and 'id="car-settings-section"' in html
 
 

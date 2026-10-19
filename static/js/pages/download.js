@@ -200,7 +200,7 @@ async function submitAdvancedDownload() {
         message: `${info.playlist_title ? `Playlist "${info.playlist_title}" — ` : ''}` +
           `${info.count} vídeo${info.count === 1 ? '' : 's'} encontrado${info.count === 1 ? '' : 's'}` +
           (info.truncated ? ' (limite de 100 por vez — o restante fica de fora).' : '.') +
-          ' Cada um vira um item separado na Biblioteca de Mídia.',
+          ' Cada um vira um item separado no Repositório de Mídia.',
         confirmText: 'Baixar todos',
       });
       if (!ok) return;
@@ -210,7 +210,7 @@ async function submitAdvancedDownload() {
       title: `Baixar ${batchUrls.length} link${batchUrls.length === 1 ? '' : 's'}?`,
       message: `${batchUrls.length} URL${batchUrls.length === 1 ? '' : 's'} detectada${batchUrls.length === 1 ? '' : 's'}` +
         (isPlaylist ? ' — cada uma que for playlist/canal expande em vários vídeos.' : '.') +
-        ' Cada resultado vira um item separado na Biblioteca de Mídia.',
+        ' Cada resultado vira um item separado no Repositório de Mídia.',
       confirmText: 'Baixar todos',
     });
     if (!ok) return;

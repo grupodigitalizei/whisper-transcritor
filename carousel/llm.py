@@ -35,11 +35,11 @@ RETRY_MAX_TOKENS = 32000
 MSG_SEM_CHAVE = ("A chave da Anthropic não está configurada. Adicione ANTHROPIC_API_KEY ao "
                  "arquivo .env na pasta do app e reinicie.")
 
-_KEY_RE = re.compile(r"sk-ant-[\w-]+")
+_KEY_RE = re.compile(r"sk-ant-[\w-]+|sk-[\w-]{16,}")
 
 
 def sanitize(texto) -> str:
-    """Remove chaves da Anthropic de qualquer texto que possa ir para log/resposta."""
+    """Remove chaves (Anthropic sk-ant-…, Infinite Model sk-…) de texto que possa ir para log/resposta."""
     return _KEY_RE.sub("***", str(texto))
 
 
@@ -89,6 +89,9 @@ def _add_usage(total: dict, usage) -> None:
 
 class LLM:
     fallback_supported = True  # beta.messages.parse aceita fallbacks/betas (verificado)
+    # endereço fixo: um ANTHROPIC_BASE_URL no ambiente não desvia o provedor oficial
+    base_url = "https://api.anthropic.com"
+    nome = "Anthropic"
 
     def __init__(self, client=None, key: str | None = None, model: str | None = None):
         """key/model vêm da configuração de IA (admin); sem eles, valem as variáveis de ambiente."""
@@ -107,7 +110,8 @@ class LLM:
                 raise NaoConfigurado(MSG_SEM_CHAVE)
             import anthropic  # lazy: o pacote importa sem o SDK
             # 1 nova tentativa (429/5xx/rede) — regra comum a todos os provedores
-            self._client = anthropic.Anthropic(api_key=key, timeout=120, max_retries=1)
+            self._client = anthropic.Anthropic(api_key=key, base_url=self.base_url, timeout=120,
+                                               max_retries=1)
         return self._client
 
     def complete(self, system: str, user_blocks: list, max_tokens: int = 8000):
@@ -136,7 +140,11 @@ class LLM:
             client.models.retrieve(self.model)
         except Exception as e:
             raise self._map_error(e) from None
-        return {"ok": True, "message": "Conexão com a Anthropic funcionando.", "model": self.model}
+        return {"ok": True, "message": f"Conexão com {self._artigo()} {self.nome} funcionando.",
+                "model": self.model}
+
+    def _artigo(self) -> str:
+        return "a" if self.nome == "Anthropic" else "o"
 
     def _call(self, client, system, blocks, model_cls, effort, max_tokens):
         kw = dict(model=self.model, max_tokens=max_tokens, system=system,

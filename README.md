@@ -549,6 +549,44 @@ metadados no topo.
 
 ---
 
+## ✍️ Roteiros (método Mestre Viral com o Claude)
+
+Na página **Roteiros** (grupo Criar) você responde às perguntas do método Mestre Viral e o Claude escreve o roteiro na conversa.
+
+1. **Formulário:**
+   - a história, o desfecho e a dor;
+   - a fonte: só o que você escreveu, texto colado, link, uma transcrição do próprio sistema ou "pesquisar na internet";
+   - se o roteiro tem **palavra-semente** e qual é o **CTA final** (nenhum, comentar uma palavra ou seguir). Essas duas escolhas são sempre suas;
+   - a duração e o tipo de entrega.
+2. **Conversa:** o Claude confirma o que entendeu, você ajusta ou responde "pode fazer", e ele entrega o roteiro. O texto aparece enquanto é escrito.
+3. **Ajustes:** no mesmo chat ("refaz o fecho", "versão 60 s"). Cada resposta pode ser copiada ou baixada em `.md`, com as fontes consultadas.
+
+**O que o admin precisa fazer:**
+
+- **Chave:** coloca a chave da Anthropic em **Configurações de IA** (bloco Texto, provedor Anthropic).
+- **Método:** em **Roteiros → Configurações**, carrega os arquivos do método (V7 e INICIAR_AQUI). Pode importar da pasta `~/Projects/adin/mestre-viral-roteiros/metodo`, ou de outra definida em `ROTEIROS_METODO_DIR`, ou colar o conteúdo. O método não vem com o código.
+- **Padrões:** escolhe o provedor, o modelo, o esforço e se a internet fica ligada. A equipe sempre usa esses padrões; só o admin troca modelo e esforço numa mensagem.
+- **Provedores:** cada um tem a sua chave, cifrada, em Roteiros → Configurações.
+
+  | Provedor | Modelos | Esforço | Internet |
+  |---|---|---|---|
+  | Anthropic oficial | Opus 5.5, Sonnet 5.5, Haiku 4.5 | baixo a máximo | sim |
+  | Infinite Model (`api.infinitemodel.app`, compatível com a API da Anthropic) | Opus 5, Sonnet 5, Fable 5.1 (o Fable só no plano Max) | baixo, alto e máximo | não |
+
+  Cuidados com o Infinite Model:
+  - a chave dele fica presa a um IP (o deste computador), e outra rede exige "Editar IP" no painel dele;
+  - o conteúdo dos roteiros passa por esse serviço;
+  - a chave também pode vir da variável `INFINITEMODEL_API_KEY`.
+
+**Como funciona por dentro:**
+
+- O método vai em cache por 1 hora, então os ajustes custam pouco.
+- O link colado e a pesquisa são abertos pela própria API da Anthropic (`web_fetch` e `web_search`); este servidor não busca nada.
+- O custo de cada chamada aparece no relatório de uso das Configurações de IA ("Roteiros: criar" e "Roteiros: ajustar").
+- A busca na web custa US$ 10 a cada mil buscas, além dos tokens.
+- Dados em `.whisper_data/roteiros/`.
+- `CARROSSEL_LLM=fake` liga o modo simulado, para testar sem chave.
+
 ## 📂 Estrutura do projeto
 
 ```

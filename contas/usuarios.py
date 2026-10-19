@@ -79,6 +79,24 @@ class Usuario:
         }
 
 
+# Chaves de API (D1): o app registra como contar e revogar as chaves criadas por uma conta.
+# Quem deixa de ser admin (rebaixado ou desativado) perde as chaves que criou — uma chave vale
+# como admin e continuaria vendo o acervo privado. Sem registro (CLI, testes), nada acontece.
+_CHAVES_API: dict = {"contar": None, "revogar": None}
+
+
+def registrar_chaves_api(contar, revogar) -> None:
+    _CHAVES_API["contar"], _CHAVES_API["revogar"] = contar, revogar
+
+
+def chaves_api_ativas(usuario_id: int) -> int:
+    f = _CHAVES_API["contar"]
+    try:
+        return int(f(usuario_id)) if f else 0
+    except Exception:  # noqa: BLE001 — a tela não pode cair por causa do contador
+        return 0
+
+
 _UNICO_ADMIN = "Não é possível remover o único administrador ativo."
 _NAO_ENCONTRADA = "Conta não encontrada."
 _REMOVER_ADMIN = ("Não é possível remover uma conta de administrador. Remova o acesso de "
@@ -335,6 +353,12 @@ def atualizar(usuario_id: int, *, nome: str | None = None, is_admin: bool | None
                       " WHERE usuario_id = ? AND usado_em IS NULL", (agora, usuario_id))
         linha = c.execute("SELECT * FROM usuarios WHERE id = ?", (usuario_id,)).fetchone()
     usuario = de_linha(linha)
+    # Depois do commit: a mudança de papel já vale, então nenhuma chave nova sai em nome dela.
+    if era_admin and (perde_admin or desativa) and _CHAVES_API["revogar"]:
+        revogadas = _CHAVES_API["revogar"](usuario_id) or []
+        if revogadas:
+            textos.append(f"Revogou {len(revogadas)} chave(s) de API criada(s) por {usuario.email}: "
+                          + ", ".join(str(p) for p in revogadas)[:200])
     if textos:
         ator = obter(por) if por else None
         for t in textos:

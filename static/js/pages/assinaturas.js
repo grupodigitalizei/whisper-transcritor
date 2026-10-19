@@ -202,7 +202,7 @@ async function downloadLatestFromSub(id) {
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { _subsMsg(d.detail || 'Não foi possível iniciar.', 'error'); return; }
     _subsMsg(`Buscando os ${quantidade} mais recentes… acompanhe em `
-           + `${sub?.auto_transcribe ? 'Transcrições' : 'Biblioteca de Mídia'}.`, 'ok');
+           + `${sub?.auto_transcribe ? 'Transcrições' : 'Repositório de Mídia'}.`, 'ok');
     showToast('Busca iniciada — os vídeos vão aparecer na lista conforme chegam.', 'success');
     setTimeout(loadSubscriptions, 5000);
     setTimeout(loadSubscriptions, 15000);

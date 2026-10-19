@@ -185,14 +185,11 @@ def apagar_cookies(resp: Response) -> None:
 def ip_de(request: Request) -> "str | None":
     """O IP do outro lado, só para REGISTRO (auditoria, lista de sessões).
 
-    Não serve de controle, e nem como registro é prova. O uvicorn roda com os
-    padrões (proxy_headers=True, forwarded_allow_ips=127.0.0.1): o
-    `request.client.host` vira o X-Forwarded-For de QUALQUER conexão que vem
-    do loopback. Atrás do Tailscale Funnel/Serve o tailscaled grava ali o IP de
-    origem (lido no código do Tailscale, não medido pelo Funnel), mas um
-    processo local ou um túnel SSH que fale direto com 127.0.0.1:7860 escolhe
-    o IP que aparece aqui. O GC só lê o cabeçalho com TRUST_PROXY ligado; esta
-    montagem ainda não tem a chave (decisão pendente, ver o plano, seção 2).
+    Não serve de controle. Como no GC (TRUST_PROXY), o X-Forwarded-For só é lido com
+    WHISPER_TRUST_PROXY=1 (whisper-app._uvicorn_proxy_kwargs): desligado, que é o padrão,
+    o `request.client.host` é o endereço real da conexão (atrás do túnel, 127.0.0.1) e
+    ninguém forja o IP da auditoria mandando o cabeçalho. Ligado, vale o IP que o proxy
+    gravou — e aí volta a ser forjável por quem falar direto com 127.0.0.1:7860.
     """
     cliente = getattr(request, "client", None)
     return getattr(cliente, "host", None) or None
@@ -1074,6 +1071,8 @@ def api_admin_listar(request: Request):
         item["modulos"] = _modulos_ordenados(modulos.do_usuario(u.id, u.is_admin))
         item["convite"] = estados.get(u.id) or convites.estado(u.id)
         item["sessoes_ativas"] = sessoes.contar_ativas(u.id)
+        # D1: o aviso antes de rebaixar/desativar diz quantas chaves vão ser revogadas
+        item["chaves_api_ativas"] = usuarios.chaves_api_ativas(u.id) if u.is_admin else 0
         saida.append(item)
     return JSONResponse({"usuarios": saida,
                          "modulos": modulos.catalogo_publico(),

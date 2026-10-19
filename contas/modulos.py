@@ -7,7 +7,7 @@ que proteger.
 
 Dois tipos de módulo:
 
-* **concedíveis** — as cinco abas que a equipe já usa hoje. O admin marca e
+* **concedíveis** — as abas que a equipe usa. O admin marca e
   desmarca por pessoa.
 * **só administrador** — continuam decididos por `is_admin`, como sempre
   foram (as APIs deles já têm `_require_admin` em dezenas de lugares).
@@ -51,20 +51,23 @@ class Modulo:
 CATALOGO: tuple[Modulo, ...] = (
     # concedíveis (a equipe já acessa hoje)
     Modulo("transcricoes", "Transcrições", ("transcricoes",), ("/transcricoes",), (), False),
-    Modulo("videos-salvos", "Vídeos salvos", ("videos-salvos",), ("/videos-salvos",),
+    Modulo("videos-salvos", "Biblioteca de conhecimento", ("videos-salvos",), ("/videos-salvos",),
            ("/api/videos-salvos",), False),
     # Biblioteca: as rotas que SÓ a tela da Biblioteca usa (listar, apagar,
     # baixar o original com extras, baixar em ZIP). O /api/download-media/ e o
     # /api/media-extra/ ficam de fora de propósito: a aba Transcrições também
     # baixa o original e abre os extras por eles (transcricoes.js, common.js),
     # e quem tem só Transcrições perderia esses botões. Ver o README.
-    Modulo("biblioteca", "Biblioteca de Mídia", ("biblioteca",), ("/biblioteca",),
+    Modulo("biblioteca", "Repositório de Mídia", ("biblioteca",), ("/biblioteca",),
            ("/api/media-history", "/api/delete-media/", "/api/download-media-full/",
             "/api/download-media-zip"), False),
     Modulo("download", "Download Avançado", ("download",), ("/download",),
            ("/api/download-advanced", "/api/resolve-playlist"), False),
     Modulo("carrosseis", "Carrosséis", ("carrosseis",), ("/carrosseis", "/c/"),
            ("/api/carousel",), False),
+    # Roteiros: cada pessoa vê só os próprios (dono "u:<id>"); a área /api/roteiros/admin
+    # (chaves, modelo, método) continua só do administrador (_require_admin no router).
+    Modulo("roteiros", "Roteiros", ("roteiros",), ("/roteiros",), ("/api/roteiros",), False),
     # só administrador (aparecem na tela de Usuários como informativo, não marcáveis)
     Modulo("enviar", "Enviar", ("enviar",), ("/enviar",), (), True),
     Modulo("publicas", "Transcrições Públicas", ("publicas",), ("/publicas",), (), True),
@@ -75,8 +78,11 @@ CATALOGO: tuple[Modulo, ...] = (
            ("/api/social/",), True),
     Modulo("armazenamento", "Armazenamento", ("armazenamento",), ("/armazenamento",), (), True),
     Modulo("comprimir", "Comprimir Vídeo", ("comprimir",), ("/comprimir",), (), True),
-    Modulo("integracoes", "API e Integrações", ("integracoes",), ("/integracoes",), (), True),
-    Modulo("admin-ia", "Configurações de IA", ("admin-ia",), ("/admin/ia",), (), True),
+    # Configurações e Integrações: uma página com abas, todas só do administrador
+    Modulo("configuracoes", "Configurações e Integrações", ("configuracoes", "config-roteiros"),
+           ("/configuracoes", "/configuracoes/roteiros"), (), True),
+    Modulo("integracoes", "API e webhooks", ("integracoes",), ("/integracoes",), (), True),
+    Modulo("admin-ia", "IA: texto, imagens e transcrição", ("admin-ia",), ("/admin/ia",), (), True),
     Modulo("usuarios", "Usuários", ("usuarios",), ("/admin/usuarios",), ("/api/contas/admin",), True),
 )
 
@@ -84,7 +90,7 @@ _POR_CHAVE: dict[str, Modulo] = {m.chave: m for m in CATALOGO}
 
 CONCEDIVEIS: tuple[str, ...] = tuple(m.chave for m in CATALOGO if not m.so_admin)
 # Conta nova de não-admin nasce com o que a equipe tem hoje (todos usavam a
-# mesma senha "public" e viam as cinco abas). Tirar acesso é decisão do admin
+# mesma senha "public" e viam todas as abas da equipe). Tirar acesso é decisão do admin
 # na tela, não efeito colateral da migração (GC sql/008: "quem já existe não
 # pode perder acesso na migração").
 PADRAO_NOVO_USUARIO: tuple[str, ...] = CONCEDIVEIS
@@ -234,6 +240,7 @@ def bloqueio(path: str, modulos: frozenset[str], is_admin: bool) -> str | None:
 # /api/delete-media/ que o módulo Biblioteca barra.
 #
 # Cada item: (métodos, regex do caminho, módulos — basta ter UM deles).
+_LEITURA_E_ESCRITA = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
 _ACOES_DO_ACERVO: tuple[tuple[frozenset, "re.Pattern[str]", tuple[str, ...]], ...] = (
     # Só a tela de Transcrições apaga por aqui (inclusive o original, pelo
     # "Excluir o quê?" dela) e renomeia.
@@ -255,6 +262,14 @@ _ACOES_DO_ACERVO: tuple[tuple[frozenset, "re.Pattern[str]", tuple[str, ...]], ..
     # "Transcrever" da Biblioteca: num arquivo que já tem transcrição, refaz com
     # o modelo/idioma/tarefa que quem chama escolher — é o retry por outro nome.
     (frozenset({"POST"}), re.compile(r"^/api/transcribe-existing$"), ("transcricoes", "biblioteca")),
+    # Rotas que várias telas dividem (D5, regra "qualquer um"): liberadas para quem tem PELO
+    # MENOS UM dos módulos que as usam; quem não tem nenhum recebe 403. Baixar o original e
+    # abrir os extras: Transcrições e Repositório de Mídia. Download simples do botão do topo:
+    # o que ele baixa vai para o Repositório de Mídia, e Transcrições e Download Avançado
+    # também baixam por ele.
+    (_LEITURA_E_ESCRITA, re.compile(r"^/api/download-media/"), ("transcricoes", "biblioteca")),
+    (_LEITURA_E_ESCRITA, re.compile(r"^/api/media-extra/"), ("transcricoes", "biblioteca")),
+    (frozenset({"POST"}), re.compile(r"^/api/yt-download-only$"), ("biblioteca", "transcricoes", "download")),
 )
 
 

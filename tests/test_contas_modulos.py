@@ -22,7 +22,7 @@ _spec.loader.exec_module(wa)
 
 from contas import ContaErro, auditoria, db, modulos, usuarios  # noqa: E402
 
-CONCEDIVEIS = ("transcricoes", "videos-salvos", "biblioteca", "download", "carrosseis")
+CONCEDIVEIS = ("transcricoes", "videos-salvos", "biblioteca", "download", "carrosseis", "roteiros")
 TODOS = frozenset(CONCEDIVEIS)
 
 

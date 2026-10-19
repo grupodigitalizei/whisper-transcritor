@@ -456,7 +456,7 @@ function _buildRowInner(f) {
             ? `<span class="ftag ftag-public" title="Visível para os funcionários na Área Pública"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>Pública</span>`
             : ''}
           ${f.has_original
-            ? `<button type="button" class="ftag ftag-orig-ok ftag-clicavel" title="O arquivo de áudio/vídeo original está na Biblioteca de Mídia — clique para abri-lo lá" onclick="irParaBiblioteca('${jsAttr(f.file)}')"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>Original na Biblioteca</button>`
+            ? `<button type="button" class="ftag ftag-orig-ok ftag-clicavel" title="O arquivo de áudio/vídeo original está no Repositório de Mídia — clique para abri-lo lá" onclick="irParaBiblioteca('${jsAttr(f.file)}')"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>Original na Biblioteca</button>`
             : `<span class="ftag ftag-orig-gone" title="Arquivo original foi apagado — a transcrição continua disponível"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>Original apagado</span>`}
           ${_chipsDeExtras(f)}
         </div>
@@ -525,7 +525,7 @@ function _buildRowInner(f) {
             <div class="dd-sep"></div>
             <div class="dd-item" role="menuitem" tabindex="-1" onclick="irParaBiblioteca('${jsAttr(f.file)}')">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="14" height="14" rx="2"/><path d="M3 7v12a2 2 0 0 0 2 2h12"/></svg>
-              Ver na Biblioteca de Mídia
+              Ver no Repositório de Mídia
             </div>` : ''}
             ${(f.extras || []).length ? `<div class="dd-sep"></div>` + f.extras.map(x => `
             <div class="dd-item" role="menuitem" tabindex="-1" onclick="verExtra('${jsAttr(f.file)}', '${jsAttr(x.kind)}', '${jsAttr(x.label)}', event)">
@@ -992,7 +992,7 @@ async function _promptDeleteScope(message) {
     cancelText: 'Cancelar',
     choices: [
       { value: 'transcription', label: 'Só a transcrição', icon: _DELETE_SCOPE_ICONS.transcription,
-        description: 'Remove TXT/SRT/JSON/MD do histórico — o arquivo original continua na Biblioteca de Mídia' },
+        description: 'Remove TXT/SRT/JSON/MD do histórico — o arquivo original continua no Repositório de Mídia' },
       { value: 'media', label: 'Só o arquivo original', icon: _DELETE_SCOPE_ICONS.media,
         description: 'Libera espaço em disco — a transcrição continua disponível pra consultar e baixar' },
       { value: 'both', label: 'Os dois', icon: _DELETE_SCOPE_ICONS.both, danger: true,
