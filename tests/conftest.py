@@ -188,3 +188,24 @@ def _auditoria_da_trava_sincrona(monkeypatch):
         return
     monkeypatch.setattr(tentativas, "disparar", lambda fn, *a: fn(*a))
     yield
+
+
+@pytest.fixture(autouse=True)
+def _sem_email_real_e_memoria_limpa(monkeypatch):
+    """Revisão volta 4: (1) o whisper-app copia o .env para o ambiente ao ser importado — com o
+    Resend configurado, um teste que erra o código do 2FA mandava um e-mail DE VERDADE. Cada
+    teste começa sem as três variáveis (quem precisa de e-mail usa o fixture `correio`, que
+    as põe de volta e troca o envio). (2) Os tetos em memória (alerta de código errado, linha
+    de auditoria da trava) vazavam entre testes: ids e e-mails se repetem em bancos novos."""
+    for v in ("RESEND_API_KEY", "EMAIL_FROM", "PUBLIC_URL"):
+        monkeypatch.delenv(v, raising=False)
+    try:
+        from contas import convites, tentativas
+    except ImportError:
+        yield
+        return
+    convites._avisos_codigo.clear()
+    tentativas._barradas_auditadas.clear()
+    yield
+    convites._avisos_codigo.clear()
+    tentativas._barradas_auditadas.clear()

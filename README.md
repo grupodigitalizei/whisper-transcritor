@@ -258,6 +258,9 @@ No dia da troca, ninguém consegue entrar até você criar a sua conta:
 7. **Roteiros da época da senha compartilhada:** os que a equipe fez continuam visíveis
    (e editáveis) para toda conta com o módulo Roteiros, marcados "Equipe (antes das
    contas)"; os do admin antigo só o administrador vê. Os roteiros novos são por pessoa.
+8. **Não recrie o banco de contas do zero mantendo o resto:** o dono de cada roteiro é o número
+   da conta (`u:<id>`); um `contas.db` novo reaproveitaria os números e entregaria roteiros
+   antigos a contas novas. Para recomeçar as contas, apague também `.whisper_data/roteiros`.
 
 > **Voltar para a versão antiga (rollback).** A versão antiga não conhece a pasta
 > `.whisper_data/contas` e a mostra em *Armazenamento → Sobras* como apagável — **não

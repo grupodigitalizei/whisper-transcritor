@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <!-- O endereço desta página carrega um passe para a conta (?token=).
-       no-referrer impede que ele vaze para qualquer recurso que a página
-       peça; o servidor também manda o cabeçalho Referrer-Policy. -->
+  <!-- O link do e-mail chega com o passe (?token=); o servidor o troca por um cookie
+       e redireciona para cá sem ele. no-referrer fica de cinto de segurança (links
+       antigos); o servidor também manda o cabeçalho Referrer-Policy. -->
   <meta name="referrer" content="no-referrer" />
   <title>Criar senha — Transcritor</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />

@@ -3507,3 +3507,26 @@ def test_revogacao_gravada_entre_a_leitura_e_o_stat_nao_fica_invisivel(monkeypat
     monkeypatch.setattr(apikeys.auth, "_read_json", le_velho_e_revoga)
     apikeys.list_keys()
     assert apikeys.verify(chave) is None
+
+
+@pytest.mark.parametrize("pagina", ["/login", "/recuperar-senha", "/redefinir-senha"])
+def test_telas_de_entrada_carregam_js_e_css_com_versao(pagina):
+    """Navegador real (volta 4): sem ?v= o auth.js velho do cache quebrava o link de senha."""
+    s, _h, b = get(pagina)
+    html = b.decode()
+    assert s == 200
+    refs = re.findall(r'(?:src|href)="(/static/[^"]+)"', html)
+    assert refs and all("?v=" in r for r in refs), refs
+
+
+def test_reivindicar_de_novo_com_o_mesmo_segredo_e_aceito():
+    """Revisão volta 4: a 1ª resposta do /abrir pode se perder; o "Tentar de novo" manda o
+    mesmo segredo e não vira "aberto em outra aba". Outro segredo continua recusado."""
+    org = {"Origin": "http://testserver"}
+    meu = "a" * 36
+    s, h, b = _bruto("POST", "/api/auth/redefinir/abrir", {"aba": meu}, headers=org, cookies={"wt_link": "tok|"})
+    assert s == 200 and json_de(b)["aba"] == meu
+    reiv = next(v for k, v in h if k.lower() == "set-cookie" and v.startswith("wt_link=")).split(";")[0].split("=", 1)[1].strip('"')
+    assert _bruto("POST", "/api/auth/redefinir/abrir", {"aba": meu}, headers=org, cookies={"wt_link": reiv})[0] == 200
+    s, _h, b = _bruto("POST", "/api/auth/redefinir/abrir", {"aba": "b" * 36}, headers=org, cookies={"wt_link": reiv})
+    assert s == 400 and "outra aba" in json_de(b)["detail"]

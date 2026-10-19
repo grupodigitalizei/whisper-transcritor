@@ -14,7 +14,13 @@
 >   senha certa; teto global do "esqueci" por contas diferentes + auditoria; token do link sai
 >   da URL (cookie HttpOnly só da rota de troca de senha). Migração 2 (`admin_removido_em`).
 > - **Seção 4:** guarda do conftest ignora o `-shm` (feito). **5.3** `segno` e **5.6** werkzeug
->   conferidos (teste real com o werkzeug, pulado sem o pacote).
+>   conferidos com os pacotes instalados FORA do venv (pasta à parte no PYTHONPATH do servidor de
+>   teste): o QR saiu na tela e o hash confere nos dois sentidos. O venv de produção ainda NÃO tem
+>   o `segno` — rodar `pip install -r requirements.txt` antes de subir; o werkzeug não é
+>   dependência (o teste de compatibilidade é pulado sem ele).
+> - **Voltas 2 a 4** da revisão: ver os commits `322daf4`, `3604e0a` e o seguinte. Teste de ponta
+>   a ponta contra o servidor rodando (HTTP: 2FA, convite, recuperação, módulos, trava, logout) e
+>   no navegador (menus por módulo, telas novas, link nas duas abas) feito.
 > - Ver o `git log` da branch para o detalhe; o que segue abaixo é o briefing original.
 
 

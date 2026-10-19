@@ -4,7 +4,7 @@
    Um arquivo só para as três páginas; quem decide o que roda é o
    `data-tela` do <body>. Não usa common.js de propósito: ele supõe sessão
    (menu, /api/me, embrulho de CSRF) e aqui ainda não existe nenhuma — as
-   quatro rotas chamadas daqui são isentas de CSRF (a checagem de Origin
+   cinco rotas chamadas daqui são isentas de CSRF (a checagem de Origin
    do servidor continua valendo para elas).
 
    ================== O QUE ESTAS TELAS NÃO PODEM ESTRAGAR ==================
@@ -486,6 +486,11 @@
 
   // marcador "o token está no cookie" (nunca vai para o servidor como token)
   const POR_COOKIE = '__cookie__:';
+  function segredoDaPagina() {
+    const b = new Uint8Array(18);
+    (window.crypto || globalThis.crypto).getRandomValues(b);
+    return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  }
   const PRECISA_ABRIR = '__abrir__';
 
   function telaRedefinir() {
@@ -570,12 +575,16 @@
       const textoAbrindo = $('texto-abrindo');
       const tentar = $('tentar-abrir');
       if (etapaAbrindo) etapaAbrindo.hidden = false;
+      if (textoAbrindo) focar(textoAbrindo);
       const sairDoAbrindo = () => { if (etapaAbrindo) etapaAbrindo.hidden = true; };
+      // O segredo é gerado AQUI e fica só na memória desta página; repetir com o mesmo
+      // segredo é aceito (a 1ª resposta pode ter se perdido no caminho).
+      const meuSegredo = segredoDaPagina();
       const reivindicar = () => {
         if (textoAbrindo) textoAbrindo.textContent = 'Abrindo o link…';
         if (tentar) tentar.hidden = true;
-        postar('/api/auth/redefinir/abrir', {}).then(({ res, dados }) => {
-          if (res.ok && dados && dados.aba) {
+        postar('/api/auth/redefinir/abrir', { aba: meuSegredo }).then(({ res, dados }) => {
+          if (res.ok && dados && dados.aba === meuSegredo) {
             sairDoAbrindo();
             // o segredo da aba fica SÓ na memória desta página (revisão, volta 3): no
             // sessionStorage ele voltava com "reabrir aba fechada", Voltar ou duplicar a aba,

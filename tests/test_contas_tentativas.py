@@ -337,13 +337,16 @@ def test_auditoria_da_barrada_roda_em_thread_separada(monkeypatch):
     solta = threading.Event()
     vistos = []
 
+    rodou = threading.Event()
+
     def lento(chave):
         vistos.append((threading.current_thread().name, threading.current_thread().daemon))
+        rodou.set()
         solta.wait(5)
     monkeypatch.setattr(tentativas, "_auditar_barrada", lento)
     t0 = _t.time()
     tentativas.registrar_barrada("thread-separada@teste.local")
     assert _t.time() - t0 < 1
-    _t.sleep(0.2)
+    assert rodou.wait(5)
     solta.set()
     assert vistos == [("contas-barrada", True)]

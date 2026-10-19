@@ -4187,8 +4187,11 @@ async def api_download_all(request: Request):
     # ATENÇÃO: não dá para varrer results/ direto — a pasta contém o acervo
     # inteiro. Montamos a lista de diretórios permitidos a partir do histórico
     # já filtrado pelo papel de quem pediu.
+    papel = _role_of(request)
+    # equipe: além do recorte da lista, a regra inteira do acesso direto (nome exato + stem)
     allowed_dirs = {_result_base(h.get("file") or "")
-                    for h in _scope_entries(_load_history(), _role_of(request))}
+                    for h in _scope_entries(_load_history(), papel)
+                    if papel == auth.ROLE_ADMIN or _arquivo_visivel_para_equipe(h.get("file") or "")}
     allowed_dirs.discard("")
 
     def _montar():

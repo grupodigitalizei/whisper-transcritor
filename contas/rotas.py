@@ -49,6 +49,21 @@ log = logging.getLogger("contas.rotas")
 
 _RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATES_DIR = os.path.join(_RAIZ, "templates", "contas")
+STATIC_DIR = os.path.join(_RAIZ, "static")
+_ASSET_RE = re.compile(r'(\b(?:src|href)=")(/static/[^"?#]+)(")')
+
+
+def _com_versao(html: str) -> str:
+    """`/static/x.js` → `/static/x.js?v=<mtime>`, como o `asset()` das outras páginas: sem
+    isto o navegador servia o auth.js velho do cache depois de uma atualização (a página do
+    link de senha, que mudou de fluxo, mostrava "Link incompleto")."""
+    def troca(m):
+        try:
+            v = int(os.path.getmtime(os.path.join(STATIC_DIR, m.group(2)[len("/static/"):])))
+        except OSError:
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2)}?v={v}{m.group(3)}"
+    return _ASSET_RE.sub(troca, html)
 
 # Caminhos que respondem sem sessão. O middleware de whisper-app soma a isto o
 # /favicon.ico e o /static/*; todo o resto exige login.
@@ -419,7 +434,7 @@ def _pagina(nome: str, **headers) -> HTMLResponse:
     de /redefinir-senha, `no-referrer`, vem de quem chama e prevalece).
     """
     with open(os.path.join(TEMPLATES_DIR, nome), encoding="utf-8") as fh:
-        html = fh.read()
+        html = _com_versao(fh.read())
     cabecalhos = {"Content-Security-Policy": _csp(html), "X-Frame-Options": "DENY",
                   "Referrer-Policy": "same-origin"}
     cabecalhos.update(headers)
@@ -453,10 +468,9 @@ def pagina_recuperar(request: Request):
 # e redireciona para a página SEM o token. Antes, o `replaceState` do JS tirava o token da
 # barra, mas a visita original (com ?token=) ficava no histórico e no autocompletar.
 #
-# E o cookie é da ABA que chegou pelo link (revisão, volta 2): a página "reivindica" o cookie
-# uma vez (`/api/auth/redefinir/abrir`) e recebe um segredo de aba, que fica no sessionStorage
-# dela; o cookie passa a guardar o hash desse segredo, e a troca de senha só aceita o cookie
-# com o segredo. Quem reabre o endereço pelo histórico em outra aba (computador compartilhado,
+# E o cookie é da PÁGINA que chegou pelo link (revisões, voltas 2 a 4): ela "reivindica" o
+# cookie (`/api/auth/redefinir/abrir`) com um segredo que ela mesma gera e guarda só na memória;
+# o cookie passa a guardar o hash dele, e a troca só aceita o cookie com o segredo. Quem reabre o endereço pelo histórico em outra aba (computador compartilhado,
 # aba fechada sem salvar) ou um segundo link aberto depois não trocam a senha da conta errada.
 COOKIE_LINK = "wt_link"
 _COOKIE_LINK_PATH = "/api/auth/redefinir"
@@ -499,17 +513,27 @@ def pagina_redefinir(request: Request):
     return _pagina("redefinir.html", **{"Referrer-Policy": "no-referrer"})
 
 
+class _Abrir(_Corpo):
+    # segredo gerado PELA PÁGINA (fica só na memória dela); repetir com o mesmo segredo é
+    # aceito — se a 1ª resposta se perdeu, o "Tentar de novo" não vira "aberto em outra aba"
+    aba: str = ""
+
+
 @router.post("/api/auth/redefinir/abrir")
-def api_redefinir_abrir(request: Request):
-    """A aba que chegou pelo link reivindica o cookie e recebe o segredo dela (uma vez só)."""
+def api_redefinir_abrir(request: Request, corpo: "_Abrir | None" = None):
+    """A página que chegou pelo link reivindica o cookie com o segredo dela (uma dona só)."""
+    corpo = corpo or _Abrir()
     token, aba_hash = _ler_cookie_link(request)
     if not token:
         raise ContaErro(_SEM_LINK, 400, sem_link=True)
-    if aba_hash:
+    aba = corpo.aba if isinstance(corpo.aba, str) and 16 <= len(corpo.aba) <= 128 else ""
+    if not aba:
+        aba = secrets.token_urlsafe(18)          # cliente antigo, sem segredo próprio
+    meu = sessoes.sha(aba)[:32]
+    if aba_hash and not hmac.compare_digest(aba_hash, meu):
         raise ContaErro(_LINK_EM_OUTRA_ABA, 400, sem_link=True)
-    aba = secrets.token_urlsafe(18)
     resp = JSONResponse({"ok": True, "aba": aba})
-    _cookie_link(resp, token + "|" + sessoes.sha(aba)[:32], request)
+    _cookie_link(resp, token + "|" + meu, request)
     return resp
 
 

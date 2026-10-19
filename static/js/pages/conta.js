@@ -419,11 +419,13 @@ async function confirmarSenha2faConta(ev) {
     : acao === 'novos' ? '/api/conta/2fa/recuperacao' : '/api/conta/2fa/desligar';
   const r = await _contaApi(url, pedeCodigo ? { senha, codigo } : { senha });
   _contaOcupado = false; btn.disabled = false; btn.textContent = rotulo;
-  campo.value = '';
+  const erroDeCodigo = !r.ok && r.status === 403 && /^Código/.test(_contaErro(r, ''));
+  // erro no CÓDIGO: a senha (certa) fica, e o foco vai para o código
+  if (!erroDeCodigo) campo.value = '';
   campoCodigo.value = '';
   if (!r.ok) {
     _contaMsg('ct-2fa-senha-msg', _contaErro(r, 'Não foi possível concluir a ação.'), 'error');
-    campo.focus();
+    (erroDeCodigo ? campoCodigo : campo).focus();
     return;
   }
 

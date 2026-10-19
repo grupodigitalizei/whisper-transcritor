@@ -180,7 +180,8 @@ function montarAuth({ tela, search = '', storage = {}, respostas, ids = [] }) {
   class FakeDate extends RealDate { static now() { return relogio; } }
   const sess = Object.assign({}, storage);
   const ctx = {
-    URLSearchParams, JSON, console, Promise, Date: FakeDate,
+    URLSearchParams, JSON, console, Promise, Date: FakeDate, Uint8Array,
+    crypto: globalThis.crypto,
     document: doc,
     sessionStorage: { getItem: (k) => (k in sess ? sess[k] : null), setItem: (k, v) => { sess[k] = String(v); },
                       removeItem: (k) => { delete sess[k]; } },
@@ -195,7 +196,7 @@ function montarAuth({ tela, search = '', storage = {}, respostas, ids = [] }) {
     },
   };
   ctx.window = { location: { search, pathname: '/' + tela, hash: '', replace: (u) => trocas.push(['replace', u]),
-                             reload() {} },
+                             reload() {} }, crypto: globalThis.crypto,
                  addEventListener(t, fn) { (winH[t] = winH[t] || []).push(fn); },
                  performance: { now: () => relogio } };
   ctx.performance = ctx.window.performance;
@@ -847,3 +848,36 @@ def test_textos_do_2fa_de_admin_respeitam_a_configuracao_e_zero_codigos():
     css = _ler("static/style.css")
     regra = css[css.index(".overlay { position:fixed"):css.index(".overlay.open {")]
     assert "visibility:hidden" in regra
+
+
+
+def test_link_pelo_cookie_reivindica_tenta_de_novo_e_nao_guarda_o_segredo():
+    """Revisão volta 4: o fluxo ?link=1 (servidor guardou o token num cookie)."""
+    r = _rodar_auth(r"""
+      let abrir = 0;
+      const t = montarAuth({ tela: 'redefinir', search: '?link=1&convite=1', respostas: (url, corpo) => {
+        if (url === '/api/auth/redefinir/abrir') {
+          abrir += 1;
+          return abrir === 1 ? { status: 502, json: {} } : { status: 200, json: { ok: true, aba: corpo.aba } };
+        }
+        return { status: 200, json: { ok: true } };
+      } });
+      await espera(); await espera();
+      const depoisDaFalha = { tentar: t.els('tentar-abrir').hidden === false, foco: t.doc.activeElement && t.doc.activeElement.id,
+                              form: t.els('etapa-senha-nova').hidden === false };
+      await t.els('tentar-abrir').disparar('click'); await espera(); await espera();
+      const depois = { form: t.els('etapa-senha-nova').hidden === false, abrindo: t.els('etapa-abrindo').hidden === false,
+                       titulo: t.els('titulo-senha-nova').textContent, sess: JSON.stringify(t.sess) };
+      t.els('senha-nova').value = 'senha-nova-123456';
+      t.els('senha-repetir').value = 'senha-nova-123456';
+      await t.els('form-redefinir').disparar('submit'); await espera();
+      console.log(JSON.stringify({ depoisDaFalha, depois, chamadas: t.chamadas }));
+    """)
+    assert r["depoisDaFalha"] == {"tentar": True, "foco": "tentar-abrir", "form": False}
+    assert r["depois"]["form"] is True and r["depois"]["abrindo"] is False
+    assert r["depois"]["titulo"] == "Crie sua senha"
+    assert r["depois"]["sess"] == "{}"                       # o segredo NÃO vai para o sessionStorage
+    abrir1, abrir2, troca = r["chamadas"]
+    assert abrir1[0] == abrir2[0] == "/api/auth/redefinir/abrir"
+    assert abrir1[1]["aba"] == abrir2[1]["aba"] and len(abrir1[1]["aba"]) == 36   # o mesmo segredo
+    assert troca == ["/api/auth/redefinir", {"token": "", "aba": abrir1[1]["aba"], "senha": "senha-nova-123456"}]
