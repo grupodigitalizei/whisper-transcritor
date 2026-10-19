@@ -106,7 +106,7 @@ def test_bearer_em_rotas_de_sessao_da_403(env):
     s, _, _ = chamar(wa.app, "GET", "/api/integracoes/chaves", bearer(env.key))
     assert s == 403
     # /api/auth/password saiu com a senha compartilhada; o prefixo /api/auth/ continua
-    # fechado para chave de API, e /api/conta* (Minha conta e Admin > Usuários) também.
+    # fechado para chave de API, e /api/conta* (Minha conta e Conta > Usuários) também.
     for metodo, rota in (("POST", "/api/auth/logout"), ("GET", "/api/conta"),
                          ("POST", "/api/conta/senha"), ("GET", "/api/contas/admin/usuarios"),
                          ("POST", "/api/contas/admin/usuarios")):

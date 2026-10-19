@@ -49,20 +49,22 @@ const _CONTA_PEDIDOS = {
     descricao: 'Você vai cadastrar a conta em outro aplicativo; o código do aparelho atual continua valendo '
       + 'até o novo ser confirmado. Ao confirmar, sai uma lista nova de códigos de recuperação e a atual '
       + 'deixa de valer — inclusive a que você imprimiu ou guardou. A senha é pedida de novo de propósito: '
-      + 'uma sessão aberta e esquecida não pode bastar para apontar a conta para outro telefone.',
+      + 'uma sessão aberta e esquecida não pode bastar para apontar a conta para outro telefone. '
+      + 'Confirme com a sua senha e um código do aplicativo atual (ou um de recuperação).',
     botao: 'Continuar',
   },
   novos: {
     titulo: 'Gerar novos códigos de recuperação',
     descricao: 'A lista atual deixa de valer no instante em que a nova for criada — inclusive a que você '
-      + 'imprimiu ou guardou. Confirme com a sua senha.',
+      + 'imprimiu ou guardou. Confirme com a sua senha e um código do aplicativo (código de '
+      + 'recuperação não vale aqui).',
     botao: 'Gerar lista nova',
   },
   desligar: {
     titulo: 'Desativar a verificação em duas etapas',
     descricao: 'A conta volta a entrar só com a senha, e os códigos de recuperação atuais deixam de valer. '
-      + 'Confirme com a sua senha.',
-    descricaoAdmin: ' Como administrador, sem a verificação você perde o acesso a Admin > Usuários até ativar de novo.',
+      + 'Confirme com a sua senha e um código do aplicativo (ou um de recuperação).',
+    descricaoAdmin: ' Como administrador, sem a verificação você perde o acesso a Conta > Usuários até ativar de novo.',
     botao: 'Desativar',
   },
 };
@@ -370,6 +372,9 @@ function pedirSenha2faConta(acao) {
   // com o 2FA ativo, trocar de aparelho e desligar pedem também um código
   const pedeCodigo = acao === 'recadastrar' || acao === 'desligar' || acao === 'novos';
   _contaEl('ct-2fa-codigo-campo-wrap').hidden = !pedeCodigo;
+  // gerar códigos novos só aceita o do APLICATIVO (um de papel vazado não vira 8 novos)
+  _contaEl('ct-2fa-codigo-rotulo').textContent = acao === 'novos'
+    ? 'Código do aplicativo' : 'Código do aplicativo (ou de recuperação)';
   _contaEl('ct-2fa-codigo-campo').value = '';
   _contaMsg('ct-2fa-senha-msg', '', '');
   _contaMsg('ct-2fa-msg', '', '');
@@ -401,7 +406,8 @@ async function confirmarSenha2faConta(ev) {
   const pedeCodigo = acao === 'recadastrar' || acao === 'desligar' || acao === 'novos';
   const codigo = pedeCodigo ? campoCodigo.value.trim() : '';
   if (pedeCodigo && !codigo) {
-    _contaMsg('ct-2fa-senha-msg', 'Digite o código do aplicativo (ou um código de recuperação).', 'error');
+    _contaMsg('ct-2fa-senha-msg', acao === 'novos' ? 'Digite o código do aplicativo.'
+      : 'Digite o código do aplicativo (ou um código de recuperação).', 'error');
     campoCodigo.focus(); return;
   }
   const btn = _contaEl('ct-2fa-senha-btn');
@@ -723,7 +729,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 
 PAGE_INIT = async () => {
   await carregarConta();
-  // Veio de um link "ative o 2FA" (ex.: Admin > Usuários respondeu precisa_2fa):
+  // Veio de um link "ative o 2FA" (ex.: Conta > Usuários respondeu precisa_2fa):
   // já leva a pessoa até a seção certa.
   if (location.hash === '#2fa') {
     const sec = _contaEl('ct-2fa');

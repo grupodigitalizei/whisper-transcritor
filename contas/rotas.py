@@ -1,4 +1,4 @@
-"""Rotas HTTP das contas: login, Minha conta e Admin > Usuários.
+"""Rotas HTTP das contas: login, Minha conta e Conta > Usuários.
 
 Porta do modelo de `gc backend/api/auth.py` para FastAPI. O contrato (caminhos,
 corpos, respostas, códigos e mensagens) está em `docs/PLANO-login-contas.md`,
@@ -462,7 +462,8 @@ COOKIE_LINK = "wt_link"
 _COOKIE_LINK_PATH = "/api/auth/redefinir"
 _COOKIE_LINK_MAX_S = 30 * 60
 _SEM_LINK = ("Abra de novo o link que você recebeu: ele continua valendo até você salvar a "
-             "senha.")
+             "senha (se ele expirou, peça um novo). O navegador precisa aceitar cookies deste "
+             "site para o link funcionar.")
 _LINK_EM_OUTRA_ABA = ("Este link já foi aberto em outra aba ou janela. Abra de novo o link que "
                       "você recebeu (ele continua valendo até você salvar a senha).")
 

@@ -174,7 +174,7 @@ contas. O modelo é o do GC Digital Care, portado para FastAPI + SQLite
 
 | Conta | Quem usa | O que vê |
 |-------|----------|----------|
-| **Administrador** | você | **Tudo** — todo o acervo, privado e público, mais Configurações, Redes Sociais e *Admin → Usuários* |
+| **Administrador** | você | **Tudo** — todo o acervo, privado e público, mais Configurações, Redes Sociais e *Conta → Usuários* |
 | **Equipe** (não-admin) | funcionários | **Só o que você marcou como Público**, e só nas abas (módulos) liberadas na conta dela |
 
 Todas as contas da equipe compartilham o **mesmo acervo público** — como era com
@@ -192,10 +192,10 @@ desativada sozinha, e você escolhe quais abas ela vê.
 - **trava por e-mail**: 8 senhas erradas em 15 min trancam aquele e-mail por
   15 min — inclusive com a senha certa; o link de recuperação e os comandos de
   resgate `definir-senha` e `desligar-2fa` (e o "Desligar verificação em duas
-  etapas" de Admin > Usuários) soltam a trava na hora;
+  etapas" de Conta > Usuários) soltam a trava na hora;
 - **verificação em duas etapas (TOTP)** em *Minha conta*: QR para o aplicativo
   autenticador (Google Authenticator, 1Password…), 8 códigos de recuperação de
-  uso único; o administrador **precisa** dela para abrir *Admin → Usuários*
+  uso único; o administrador **precisa** dela para abrir *Conta → Usuários*
   (`WHISPER_2FA_ADMIN=0` desliga essa exigência). Com o 2FA ligado, **trocar de
   aparelho e desligar** pedem a senha **e** um código (do aplicativo ou de
   recuperação), e **gerar códigos novos** pede a senha e um código do aplicativo;
@@ -209,7 +209,7 @@ desativada sozinha, e você escolhe quais abas ela vê.
   `WHISPER_TRUST_PROXY=1` (desligado, todo acesso pelo túnel aparece como 127.0.0.1,
   mas ninguém forja o IP); ligue só atrás de um proxy que grava o cabeçalho;
 - auditoria (entradas, falhas, trocas de senha, 2FA, ações de admin) em
-  *Admin → Usuários → Auditoria* — somente inserção, nunca guarda senha, token
+  *Conta → Usuários → Auditoria* — somente inserção, nunca guarda senha, token
   nem link.
 
 ### Primeiro acesso (migração da senha compartilhada)
@@ -232,7 +232,7 @@ No dia da troca, ninguém consegue entrar até você criar a sua conta:
    ```
 3. Entre em `/login`, abra **Minha conta** e ative a **verificação em duas
    etapas** (guarde os códigos de recuperação).
-4. Em **Admin → Usuários**, crie a conta de cada pessoa da equipe e marque os
+4. Em **Conta → Usuários**, crie a conta de cada pessoa da equipe e marque os
    módulos dela. Com e-mail configurado (abaixo), ela recebe um convite para
    criar a senha; sem e-mail, gere o link no terminal e mande pelo canal de
    sempre:
@@ -278,7 +278,7 @@ Os e-mails saem pela API do [Resend](https://resend.com). Preencha no `.env`
 
 **Depois de mudar o `.env`, reinicie o app.** O servidor só lê o `.env` no
 boot; a CLI lê a cada comando. Então o `contas.cli email-teste` pode passar
-enquanto *Admin → Usuários* ainda diz "E-mail não configurado", até o restart.
+enquanto *Conta → Usuários* ainda diz "E-mail não configurado", até o restart.
 
 O `PUBLIC_URL` precisa ser um endereço **https** que chegue ao app: o servidor
 só escuta em `127.0.0.1:7860` e, fora de 127.0.0.1, o cookie de sessão sai
@@ -304,8 +304,9 @@ Usar qualquer link, ou trocar a senha por qualquer caminho, mata todos os penden
 
 Ao abrir o link, o endereço com o token **não fica no navegador**: o servidor guarda
 o token num cookie (HttpOnly, 30 min, só da rota que troca a senha) e mostra a página
-sem ele. O cookie vale só para a aba que abriu o link — reabrir o endereço pelo
-histórico em outra aba pede para abrir o link do e-mail de novo.
+sem ele. O cookie vale só para a página que abriu o link (o segredo dela fica só na
+memória): reabrir o endereço pelo histórico, reabrir uma aba fechada ou recarregar pede
+para abrir o link do e-mail de novo — ele continua valendo até a senha ser salva.
 
 Quem foi convidado e ainda tem o convite na validade recebe pelo "esqueci" o
 **próprio convite de novo** (e não um link de recuperação), até 3 vezes por
@@ -354,7 +355,7 @@ ele, a senha é pedida duas vezes sem aparecer na tela.
 
 ### Módulos (abas por pessoa)
 
-Em *Admin → Usuários* você escolhe, para cada conta da equipe, quais destes
+Em *Conta → Usuários* você escolhe, para cada conta da equipe, quais destes
 módulos ela vê: **Transcrições**, **Biblioteca de conhecimento**, **Repositório de
 Mídia**, **Download Avançado**, **Carrosséis** e **Roteiros** (conta nova já vem
 com os seis — é o acesso que a equipe tinha). Em Roteiros cada pessoa vê só os
@@ -436,7 +437,7 @@ formatos, renomear, mover, excluir, tentar novamente).
 
 ### Revogar acesso
 
-Para tirar alguém: *Admin → Usuários* → **Desativar** (derruba as sessões na
+Para tirar alguém: *Conta → Usuários* → **Desativar** (derruba as sessões na
 hora e bloqueia novos logins) ou **Remover**. Também dá para **encerrar as
 sessões** de uma pessoa sem desativar a conta. Cada um vê e encerra as
 próprias sessões em *Minha conta*. Trocar a senha (ou ativar o 2FA) derruba as
@@ -482,7 +483,7 @@ do admin console para habilitar. Rode de novo depois de cada um desses passos.
 O script confere que o app está no ar, sobe o túnel e imprime o endereço
 `https://<nome>.<tailnet>.ts.net`. Ponha esse endereço em `PUBLIC_URL` no `.env`
 (é o que vai nos links de convite e de senha), **reinicie o app** (ele só lê o
-`.env` no boot) e convide a equipe em *Admin → Usuários*.
+`.env` no boot) e convide a equipe em *Conta → Usuários*.
 
 Comandos auxiliares:
 
@@ -703,7 +704,7 @@ para `/transcricoes` mantendo os filtros da URL; links antigos `/?aba=<tab>` e
 | `GET` | `/api/auth/csrf` | Renova o token CSRF da sessão |
 | `GET` | `/api/me` | Papel, conta, módulos, página inicial, se precisa de 2FA |
 | `GET`/`POST` | `/api/conta`, `/api/conta/*` | Minha conta: nome, senha, sessões, 2FA |
-| `*` | `/api/contas/admin/*` | Admin → Usuários: contas, módulos, convites, auditoria (admin com 2FA) |
+| `*` | `/api/contas/admin/*` | Conta → Usuários: contas, módulos, convites, auditoria (admin com 2FA) |
 | `POST` | `/api/visibility` | Publica/despublica itens (admin) |
 
 ### Histórico e estatísticas

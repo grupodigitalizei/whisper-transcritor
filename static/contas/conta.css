@@ -1,6 +1,6 @@
 /* ═══════════════════════════════════════════════════════════════
    contas/conta.css — telas logadas de conta: Minha conta (/conta) e
-   Admin > Usuários (/admin/usuarios).
+   Conta > Usuários (/admin/usuarios).
    Reaproveita o que já existe em style.css (card, subs-panel, field, input,
    btn, pub-msg, integ-note, integ-pill, overlay/modal). Aqui só entra o que
    essas duas telas têm de próprio: as etapas do cadastro do 2FA, a lista de
@@ -96,7 +96,7 @@
 /* ── Sessões ─────────────────────────────────────────────────── */
 .ct-sessao.is-atual { border-color: var(--blue-200); background: var(--blue-50); }
 
-/* ── Admin > Usuários ─────────────────────────────────────────── */
+/* ── Conta > Usuários ─────────────────────────────────────────── */
 .usr-topo { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .usr-tabs { max-width: 320px; flex: 1 1 220px; }
 .usr-tabs .seg-tab { font-size: 13px; padding: 8px 10px; min-height: 36px; }

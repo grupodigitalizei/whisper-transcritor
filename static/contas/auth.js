@@ -508,9 +508,10 @@
       if (!token && params.get('link') === '1') token = PRECISA_ABRIR;
     } catch { token = ''; }
     if (token === PRECISA_ABRIR) {
-      // recarregamento desta mesma aba: o segredo dela já está no sessionStorage
-      const guardado = lerLinkGuardado();
-      if (guardado && guardado.token.startsWith(POR_COOKIE)) { token = guardado.token; convite = guardado.convite; }
+      // Chegada NOVA pelo link (um recarregamento não traz mais ?link=1: o replaceState
+      // abaixo tira a query): o cookie foi regravado sem dono, então sempre reivindica de
+      // novo — reaproveitar o segredo guardado dava "aberto em outra aba" na mesma aba.
+      esquecerLink();
     } else if (token) {
       guardarLink(token, convite);
     } else {
@@ -533,11 +534,18 @@
     const botao = $('enviar-redefinir');
     let enviando = false;
 
-    function linkRuim(titulo, texto) {
+    const botaoNovoLink = $('botao-novo-link');
+    function linkRuim(titulo, texto, { linkAindaVale = true } = {}) {
       token = '';
       esquecerLink();
       $('titulo-link-ruim').textContent = titulo;
       $('texto-link-ruim').textContent = texto;
+      // O link do e-mail ainda vale: a ação de destaque não pode ser trocar um link bom por
+      // outro (um link novo que sai mata os anteriores). Só para link morto o botão é o principal.
+      if (botaoNovoLink) {
+        botaoNovoLink.textContent = linkAindaVale ? 'O link expirou? Peça um novo' : 'Pedir um novo link';
+        botaoNovoLink.className = linkAindaVale ? 'auth-link' : 'login-submit auth-botao-link';
+      }
       etapaSenha.hidden = true;
       etapaPronto.hidden = true;
       etapaRuim.hidden = false;
@@ -557,16 +565,40 @@
       // Reivindica o link para ESTA aba: o servidor entrega um segredo que só ela guarda.
       // Outra aba (o mesmo endereço aberto pelo histórico) recebe "abra o link de novo".
       etapaSenha.hidden = true;
-      postar('/api/auth/redefinir/abrir', {}).then(({ res, dados }) => {
-        if (res.ok && dados && dados.aba) {
-          token = POR_COOKIE + dados.aba;
-          guardarLink(token, convite);
-          etapaSenha.hidden = false;
-          focar(nova);
-        } else {
-          linkRuim('Abra o link de novo', textoErro(dados, SEM_TOKEN));
-        }
-      }).catch(() => linkRuim('Abra o link de novo', SEM_TOKEN));
+      etapaRuim.hidden = true;
+      const etapaAbrindo = $('etapa-abrindo');
+      const textoAbrindo = $('texto-abrindo');
+      const tentar = $('tentar-abrir');
+      if (etapaAbrindo) etapaAbrindo.hidden = false;
+      const sairDoAbrindo = () => { if (etapaAbrindo) etapaAbrindo.hidden = true; };
+      const reivindicar = () => {
+        if (textoAbrindo) textoAbrindo.textContent = 'Abrindo o link…';
+        if (tentar) tentar.hidden = true;
+        postar('/api/auth/redefinir/abrir', {}).then(({ res, dados }) => {
+          if (res.ok && dados && dados.aba) {
+            sairDoAbrindo();
+            // o segredo da aba fica SÓ na memória desta página (revisão, volta 3): no
+            // sessionStorage ele voltava com "reabrir aba fechada", Voltar ou duplicar a aba,
+            // e outra pessoa no mesmo computador trocava a senha. Recarregou: abre o link de novo.
+            token = POR_COOKIE + dados.aba;
+            etapaSenha.hidden = false;
+            focar(nova);
+          } else if (res.status >= 500) {
+            falhou();
+          } else {
+            sairDoAbrindo();
+            linkRuim('Abra o link de novo', textoErro(dados, SEM_TOKEN));
+          }
+        }).catch(falhou);
+      };
+      // Rede ou servidor fora: o cookie continua valendo — tenta de novo daqui, sem mandar
+      // a pessoa de volta ao e-mail.
+      function falhou() {
+        if (textoAbrindo) textoAbrindo.textContent = FALHA_REDE + ' ';
+        if (tentar) { tentar.hidden = false; focar(tentar); }
+      }
+      if (tentar) tentar.addEventListener('click', reivindicar);
+      reivindicar();
     }
 
     const titulo = convite ? 'Crie sua senha' : 'Crie uma nova senha';
@@ -636,7 +668,7 @@
         // consumir) — fica no formulário. Link inválido/expirado/usado não
         // tem conserto aqui: troca para o aviso com o caminho de pedir outro.
         if (res.status === 400 && /link/i.test(texto)) {
-          linkRuim('Link inválido', texto);
+          linkRuim('Link inválido', texto, { linkAindaVale: false });
           return;
         }
         recusar(texto, nova);

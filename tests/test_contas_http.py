@@ -3438,3 +3438,72 @@ def test_codigo_errado_ao_desligar_ou_trocar_conta_na_trava():
     # e o "trocar de aparelho" também recusa código errado
     v = criar_usuario(email="chute-iniciar@teste.local", senha=SENHA, totp=True)
     assert post("/api/conta/2fa/iniciar", {"senha": SENHA, "codigo": errado}, cookies=sessao_de(v))[0] == 403
+
+
+def _apaga_wt_link(cabecalhos) -> bool:
+    for k, v in cabecalhos:
+        if k.lower() == "set-cookie" and v.startswith("wt_link="):
+            baixo = v.lower()
+            if "path=/api/auth/redefinir" in baixo and ("max-age=0" in baixo or "expires" in baixo):
+                return True
+    return False
+
+
+def test_login_logout_e_link_invalido_apagam_o_cookie_do_link_no_path_certo():
+    """Mutações M07/M07b/M14 (volta 3)."""
+    s, h, _b = _bruto("GET", "/login")
+    assert _apaga_wt_link(h)
+    ck = sessao("public")
+    s, h, _b = _bruto("POST", "/api/auth/logout", None,
+                      headers={"Origin": "http://testserver", "X-WT-CSRF": ck["wt_csrf"]}, cookies=ck)
+    assert s == 200 and _apaga_wt_link(h)
+    org = {"Origin": "http://testserver"}
+    s, h, b = _bruto("POST", "/api/auth/redefinir/abrir", {}, headers=org, cookies={"wt_link": "nao-existe|"})
+    aba = json_de(b)["aba"]
+    novo = next(v for k, v in h if k.lower() == "set-cookie" and v.startswith("wt_link=")).split(";")[0].split("=", 1)[1].strip('"')
+    s, h, b = _bruto("POST", "/api/auth/redefinir", {"senha": "senha-nova-qualquer-1", "aba": aba},
+                     headers=org, cookies={"wt_link": novo})
+    assert s == 400 and "Peça um novo" in json_de(b)["detail"] and _apaga_wt_link(h)
+
+
+def test_token_com_barra_vertical_na_url_nao_grava_cookie_ja_reivindicado():
+    """Mutação M08 (volta 3): `?token=X|<hash>` pularia o /abrir."""
+    s, h, _b = _bruto("GET", "/redefinir-senha?token=abc|" + "f" * 32)
+    assert s == 200 and not any(k.lower() == "set-cookie" and v.startswith("wt_link=") for k, v in h)
+
+
+def test_pasta_que_a_equipe_enxerga_continua_valendo_sem_modulo(monkeypatch):
+    """Mutação M09b (volta 3): o caso positivo da trava de pasta nova."""
+    monkeypatch.setattr(wa, "_kickoff_url_transcription", lambda *a, **k: {"task_id": "t"})
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_validate_media_url", lambda u: u)
+    wa._ensure_folder_tree("Equipe-Publica")
+    monkeypatch.setattr(wa, "_load_public_folders", lambda: ["Equipe-Publica"])
+    sem = sessao("public", modulos=["carrosseis"])
+    s, _h, b = _form_url("/api/transcribe-url", {"url": "https://example.com/v", "folder": "Equipe-Publica"}, sem)
+    assert s == 200, b
+
+
+def test_revogacao_gravada_entre_a_leitura_e_o_stat_nao_fica_invisivel(monkeypatch):
+    """Mutação M10 (volta 3): o mtime guardado é o de ANTES de ler."""
+    import json as _j
+    _r, chave = apikeys.create_key("corrida")
+    assert apikeys.verify(chave) is not None
+    st = os.stat(apikeys.KEYS_FILE)
+    os.utime(apikeys.KEYS_FILE, (st.st_atime, st.st_mtime + 10))
+    real = apikeys.auth._read_json
+
+    def le_velho_e_revoga(path, padrao):
+        velho = real(path, padrao)
+        d = real(path, padrao)
+        for rec in d.values():
+            rec["revoked_at"] = 123.0
+        with open(path, "w") as f:
+            _j.dump(d, f)
+        s2 = os.stat(path)
+        os.utime(path, (s2.st_atime, s2.st_mtime + 20))
+        monkeypatch.setattr(apikeys.auth, "_read_json", real)
+        return velho
+    monkeypatch.setattr(apikeys.auth, "_read_json", le_velho_e_revoga)
+    apikeys.list_keys()
+    assert apikeys.verify(chave) is None

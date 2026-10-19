@@ -97,7 +97,13 @@
         <div class="auth-painel is-aviso" role="status" aria-live="polite">
           <p id="texto-link-ruim">Abra de novo o link que você recebeu: ele continua valendo até você salvar a senha. Se ele expirou, peça um novo.</p>
         </div>
-        <a class="login-submit auth-botao-link" href="/recuperar-senha">Pedir um novo link</a>
+        <a class="login-submit auth-botao-link" id="botao-novo-link" href="/recuperar-senha">Pedir um novo link</a>
+      </section>
+
+      <!-- Reivindicando o link para esta página (auth.js) -->
+      <section id="etapa-abrindo" hidden>
+        <p class="auth-painel" role="status" aria-live="polite"><span id="texto-abrindo">Abrindo o link…</span>
+          <button type="button" class="auth-link" id="tentar-abrir" hidden>Tentar de novo</button></p>
       </section>
 
       <p class="login-foot" id="rodape-voltar"><a class="auth-link" href="/login">← Voltar para o login</a></p>

@@ -221,7 +221,8 @@ def conferir_segundo_fator(usuario: Usuario, codigo: str, *, acao: str = "",
             auditoria.registrar("Acesso", texto, ator=usuario, alvo_id=usuario.id,
                                 ip=ip, user_agent=user_agent)
         tentativas.purgar_se_preciso()
-        raise ContaErro("Código incorreto.", 403)
+        raise ContaErro("Código incorreto. Use o código do aplicativo (código de recuperação não "
+                        "vale aqui)." if so_aplicativo else "Código incorreto.", 403)
 
 
 def _falhou_confirmacao(usuario: Usuario, acao: str, ip, user_agent) -> None:

@@ -283,9 +283,17 @@ def _require_file_access(filename: str, request: Request) -> None:
     simplesmente não existe — não confirmamos nem a existência do arquivo."""
     if _is_admin(request):
         return
+    if not _arquivo_visivel_para_equipe(filename):
+        raise HTTPException(404, "Arquivo não encontrado")
+
+
+def _arquivo_visivel_para_equipe(filename: str) -> bool:
+    """A regra inteira de `_require_file_access` (nome exato + stem), para quem confere fora de
+    um pedido — o job do carrossel relê a transcrição depois (revisão, volta 3: só o nome
+    exato deixava o provisório público ler a transcrição que o admin despublicou)."""
     history, media = _load_history(), _load_media()
     if _visibility_for_file(filename, history, media) != VIS_PUBLIC:
-        raise HTTPException(404, "Arquivo não encontrado")
+        return False
     # Resultado (results/<stem>/), extras (<stem>.capa.jpg, .meta.json…) e a
     # remoção de transcrição são achados pelo STEM, não pelo nome exato. Um
     # download que trocou de extensão (formato "Original", Google Drive,
@@ -307,7 +315,8 @@ def _require_file_access(filename: str, request: Request) -> None:
         if (entry.get("status") == "processing"
                 and not os.path.exists(os.path.join(UPLOAD_DIR, outro))):
             continue
-        raise HTTPException(404, "Arquivo não encontrado")
+        return False
+    return True
 
 def _atomic_write_json(path: str, data) -> None:
     """Write JSON to `path` atomically: dump to a temp file in the same dir,
@@ -2003,7 +2012,7 @@ _BEARER_FORBIDDEN_PREFIXES = ("/api/auth/", "/api/integracoes/", "/api/admin/ia"
 _V1_COOKIE_ESCRITA = ("Pela sessão do navegador, a API v1 só lê. Para criar, alterar ou "
                       "apagar, use Authorize com uma chave de API (Integrações).")
 _COOKIE_ADMIN_ONLY_PREFIXES = ("/api/v1/", "/api/integracoes/",
-                               # Admin > Usuários. As rotas também conferem sozinhas
+                               # Conta > Usuários. As rotas também conferem sozinhas
                                # (e exigem 2FA); aqui é a segunda tranca, por prefixo,
                                # para uma rota nova já nascer fechada.
                                "/api/contas/admin")
@@ -2259,7 +2268,7 @@ async def _contexto_da_auditoria(request: Request, call_next):
 # teto: passou do limite, a leitura para ali.
 #
 # Vale para /api/auth/*, as telas abertas e as rotas de Minha conta e de
-# Admin > Usuários (todas de corpo minúsculo). Middleware ASGI puro, registrado
+# Conta > Usuários (todas de corpo minúsculo). Middleware ASGI puro, registrado
 # DEPOIS do porteiro — logo, por FORA dele: o corpo grande nem chega a custar a
 # consulta de sessão.
 _CORPO_MAX_CONTAS = 64 * 1024
@@ -2364,7 +2373,7 @@ def _cookie_is_secure(request: Request) -> bool:
     return contas_rotas.cookie_seguro(request)
 
 # ── Login / sessão ─────────────────────────────────────────────
-# Telas e API de login, Minha conta e Admin > Usuários moram em contas/rotas.py
+# Telas e API de login, Minha conta e Conta > Usuários moram em contas/rotas.py
 # (/login, /recuperar-senha, /redefinir-senha, /api/auth/*, /api/conta/*,
 # /api/contas/admin/*). Aqui fica só o /api/me, que o layout de toda página usa.
 app.include_router(contas_rotas.router)
@@ -2481,7 +2490,7 @@ def _conta_do_request(request: Request) -> dict:
             "modulos": getattr(request.state, "modulos", None)}
 
 # Minha conta mostra em claro o segredo TOTP, a URI otpauth:// e os códigos de
-# recuperação; Admin > Usuários administra as contas. As duas ganham a política
+# recuperação; Conta > Usuários administra as contas. As duas ganham a política
 # das telas de login (contas/rotas.py `_csp`), no que o layout permite: ele usa
 # atributos onclick/style em dezenas de lugares, então script/style continuam
 # com 'unsafe-inline'. O que a política fecha aqui é a SAÍDA — connect-src,
@@ -7225,7 +7234,7 @@ def _carousel_load_transcript(filename, user=None):
         _safe_filename(filename)
     except HTTPException as e:
         raise ValueError(str(e.detail)) from None
-    if user is not None and user != auth.ROLE_ADMIN and _visibility_for_file(filename) != VIS_PUBLIC:
+    if user is not None and user != auth.ROLE_ADMIN and not _arquivo_visivel_para_equipe(filename):
         raise ValueError("Transcrição não encontrada na biblioteca.")
     texto = ((_load_result_files(filename) or {}).get("text") or "").strip()
     if not texto:
@@ -8984,6 +8993,8 @@ def _rt_transcript_text(filename: str, role: str) -> dict | None:
         filename = _safe_filename(filename)
     except HTTPException:
         return None
+    if role != auth.ROLE_ADMIN and not _arquivo_visivel_para_equipe(filename):
+        return None                       # mesma regra do acesso direto (nome exato + stem)
     for e in _scope_entries(_load_history(), role):
         if e.get("file") == filename and e.get("status") == "done":
             res = _load_result_files(filename) or {}
@@ -10322,7 +10333,7 @@ def _exigir_2fa_integracao(request: Request) -> None:
     A chave de API vale como administrador e não cai com troca de senha nem
     com o 2FA ligado depois: quem entrasse com a senha do admin antes de o
     dono ativar o 2FA (o estado logo depois de `criar-admin`) deixava uma porta
-    permanente. Mesma exigência e mesmo 409 de Admin > Usuários (GC: toda rota
+    permanente. Mesma exigência e mesmo 409 de Conta > Usuários (GC: toda rota
     de administrador). Revogar chave e ler a tela continuam livres: tirar
     acesso nunca pode depender do 2FA."""
     from contas import dois_fatores as _df

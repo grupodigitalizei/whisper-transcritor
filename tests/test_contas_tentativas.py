@@ -14,6 +14,7 @@ import sys
 import time
 
 import pytest
+import threading
 
 _ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 if _ROOT not in sys.path:
@@ -322,3 +323,27 @@ def test_tentativa_barrada_deixa_uma_linha_por_janela_so_para_conta_que_existe()
     textos = [a["texto"] for a in auditoria.listar(50)]
     assert sum("seguem chegando" in t and u.email in t for t in textos) == 1
     assert not any("nao-existe@teste.local" in t for t in textos)
+
+
+
+from contas import tentativas as _tent_mod  # noqa: E402
+_DISPARAR_REAL = _tent_mod.disparar          # antes do fixture que deixa síncrono
+
+
+def test_auditoria_da_barrada_roda_em_thread_separada(monkeypatch):
+    """Mutação M13 (volta 3): a resposta do 429 não espera o COMMIT da auditoria."""
+    import time as _t
+    monkeypatch.setattr(tentativas, "disparar", _DISPARAR_REAL)
+    solta = threading.Event()
+    vistos = []
+
+    def lento(chave):
+        vistos.append((threading.current_thread().name, threading.current_thread().daemon))
+        solta.wait(5)
+    monkeypatch.setattr(tentativas, "_auditar_barrada", lento)
+    t0 = _t.time()
+    tentativas.registrar_barrada("thread-separada@teste.local")
+    assert _t.time() - t0 < 1
+    _t.sleep(0.2)
+    solta.set()
+    assert vistos == [("contas-barrada", True)]

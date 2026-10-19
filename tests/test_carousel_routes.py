@@ -862,3 +862,18 @@ def test_carrossel_da_equipe_nao_le_transcricao_que_virou_privada(monkeypatch):
     assert app._carousel_load_transcript("aula.mp4", user=app.auth.ROLE_ADMIN) == "texto da aula"
     monkeypatch.setattr(app, "_visibility_for_file", lambda f, *a, **k: app.VIS_PUBLIC)
     assert app._carousel_load_transcript("aula.mp4", user=app.auth.ROLE_PUBLIC) == "texto da aula"
+
+
+def test_carrossel_da_equipe_nao_le_pelo_provisorio_de_mesmo_stem(monkeypatch, tmp_path):
+    """Revisão volta 3: o provisório público (mesmo stem) não abre a transcrição privada."""
+    up = tmp_path / "up"
+    up.mkdir()
+    (up / "abcd1234_download.mp4").write_bytes(b"x")
+    monkeypatch.setattr(app, "UPLOAD_DIR", str(up))
+    monkeypatch.setattr(app, "_load_history", lambda: [
+        {"file": "abcd1234_download.webm", "status": "done", "visibility": app.VIS_PRIVATE}])
+    monkeypatch.setattr(app, "_load_media", lambda: [
+        {"file": "abcd1234_download.mp4", "status": "processing", "visibility": app.VIS_PUBLIC}])
+    monkeypatch.setattr(app, "_load_result_files", lambda f: {"text": "TEXTO PRIVADO DO ADMIN"})
+    with pytest.raises(ValueError):
+        app._carousel_load_transcript("abcd1234_download.mp4", user=app.auth.ROLE_PUBLIC)

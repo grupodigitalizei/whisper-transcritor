@@ -345,7 +345,7 @@ def test_aba_geral_tem_o_conteudo_do_antigo_modal():
                        'id="settings-save-btn"'):
         assert html.count(necessario) == 1, necessario
     corpo = html[html.index('id="card-config"'):]
-    assert 'href="/admin/usuarios"' in corpo           # acessos da equipe: em Admin > Usuários
+    assert 'href="/admin/usuarios"' in corpo           # acessos da equipe: em Conta > Usuários
     # login por pessoa: a senha compartilhada da equipe e a do admin saíram da tela
     assert "closeSettings" not in html and 'id="pub-pw-admin"' not in html and 'id="pub-pw-public"' not in html
 

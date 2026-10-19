@@ -1445,7 +1445,7 @@ function _pubMsg(text, kind) {
 function _refreshPublicPanel() {
   // Antes mostrava também "N funcionários conectados" (sessões da senha
   // compartilhada). Com contas individuais, quem está conectado é assunto da
-  // tela Admin > Usuários — aqui fica só o que foi publicado.
+  // tela Conta > Usuários — aqui fica só o que foi publicado.
   const publicCount = files.filter(f => f.visibility === 'public').length;
   const txt = document.getElementById('pub-stat-text');
   if (txt) {
@@ -1471,7 +1471,7 @@ async function copyPublicLink() {
 
 // A troca das senhas compartilhadas e o "Desconectar todos os funcionários"
 // saíram com o login por conta: cada pessoa troca a própria senha em Minha
-// conta, e o admin derruba as sessões de alguém em Admin > Usuários.
+// conta, e o admin derruba as sessões de alguém em Conta > Usuários.
 
 function _renderFolderPickerList() {
   const list = document.getElementById('folder-picker-list');

@@ -355,7 +355,7 @@ def estado(usuario) -> dict:
         "totp_confirmado_em": atual.totp_confirmado_em,
         "codigos_restantes": codigos_restantes(atual.id),
         "exigido": exige_2fa(atual),
-        # A regra "admin precisa de 2FA para Admin > Usuários" está ligada
+        # A regra "admin precisa de 2FA para Conta > Usuários" está ligada
         # (WHISPER_2FA_ADMIN)? As telas usam para não prometer uma perda de
         # acesso que, com a variável desligada, não acontece.
         "admin_exige": bool(config().dois_fatores_admin),
