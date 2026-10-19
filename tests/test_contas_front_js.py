@@ -976,3 +976,32 @@ def test_usuarios_400_relê_a_lista_e_criar_admin_mantem_a_senha_em_409():
       console.log(JSON.stringify({ releu, senha: ctx.document.getElementById('usr-novo-senha').value }));
     """)
     assert r["releu"] == 1 and r["senha"] == "senha-do-admin-1"
+
+
+def test_usuarios_convite_modulos_e_remover_releem_a_lista_quando_a_conta_mudou():
+    # Revisão volta 7: as releituras de tela desatualizada (volta 6) não tinham teste.
+    r = _rodar_usr(r"""
+      const gets = () => chamadas.filter(c => c[0] === 'GET' && c[1].startsWith('/api/contas/admin/usuarios')).length;
+      let status = 404;
+      ctx._usrApi = async (m, url) => { chamadas.push([m, url]);
+        if (m === 'GET') return { ok: true, status: 200, data: { usuarios: [], eu: 1, modulos: [], email_configurado: true } };
+        return { ok: false, status, data: { detail: 'Conta não encontrada.' } }; };
+      ctx._usrModulosMarcados = () => [];
+      ctx._usrFaltaDependencia = () => false;
+      const u = { id: 7, email: 'a@b.c' };
+      const out = {};
+      for (const s of [400, 404]) {
+        status = s;
+        vm.runInContext("_usrDados = { email_configurado: true }; _usrOcupado = false;", ctx);
+        let antes = gets(); await ctx._usrConvite(u); out['convite' + s] = gets() - antes;
+        vm.runInContext("_usrAlvo = { id: 7, email: 'a@b.c' }; _usrOcupado = false;", ctx);
+        antes = gets(); await ctx.salvarModulosUsuario({ preventDefault() {} }); out['modulos' + s] = gets() - antes;
+        vm.runInContext("_usrAlvo = { id: 7, email: 'a@b.c' }; _usrOcupado = false;", ctx);
+        ctx.document.getElementById('usr-remover-campo').value = 'a@b.c';
+        antes = gets(); await ctx.confirmarRemoverUsuario({ preventDefault() {} }); out['remover' + s] = gets() - antes;
+      }
+      console.log(JSON.stringify(out));
+    """)
+    # módulos só relê em 404 (400 ali é erro de formulário, a conta continua igual)
+    assert r == {"convite400": 1, "modulos400": 0, "remover400": 1,
+                 "convite404": 1, "modulos404": 1, "remover404": 1}, r

@@ -1556,7 +1556,8 @@ def _set_task(task_id: str, **kw):
 # Teto de URLs por envio em lote. O Download Avançado já tinha o seu
 # (_ADVANCED_MAX_TOTAL_ITEMS); este fluxo não herdou o cuidado.
 _BATCH_MAX_ITEMS = 150
-_ZIP_MAX_ITENS = 2000            # ZIPs de seleção (Repositório de Mídia, transcrições)
+_ZIP_MAX_ITENS = 2000            # ZIP de originais do Repositório de Mídia (vídeo pesa no disco)
+_ZIP_MAX_TRANSCRICOES = 5000     # ZIP de transcrições: texto, o teto é só para a conferência por item
 
 _ACTIVE_STATES = ("queued", "processing", "paused")
 
@@ -3979,7 +3980,7 @@ async def api_transcribe_existing(request: Request,
 
     iniciados, ignorados = [], []
     conferir = _acesso_em_lote(request)
-    eh_admin = request is not None and _is_admin(request)
+    eh_admin = _is_admin(request)
     await run_in_threadpool(_transcrever_existentes, pedidos, conferir, eh_admin, folder, model,
                             language, task, filter_fillers, iniciados, ignorados)
 
@@ -4321,8 +4322,8 @@ async def api_download_selected_zip(request: Request, files: str = Form(...),
         raise HTTPException(400, "Cada item de 'files' deve ser string")
     # nomes repetidos não pesam duas vezes, e a lista tem teto (cada item é conferido)
     filenames = list(dict.fromkeys(filenames))
-    if len(filenames) > _ZIP_MAX_ITENS:
-        raise HTTPException(400, f"Seleção grande demais (máximo de {_ZIP_MAX_ITENS} itens por ZIP).")
+    if len(filenames) > _ZIP_MAX_TRANSCRICOES:
+        raise HTTPException(400, f"Seleção grande demais (máximo de {_ZIP_MAX_TRANSCRICOES} itens por ZIP).")
     visivel = None if _is_admin(request) else _visibilidade_da_equipe()
 
     # Parse format whitelist

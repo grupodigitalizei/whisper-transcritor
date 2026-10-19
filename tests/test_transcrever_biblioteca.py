@@ -44,6 +44,7 @@ def cliente(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "_require_file_access", lambda f, r: None)
     # a rota confere a lista em lote (revisão volta 6): o mesmo "deixa passar" para ela
     monkeypatch.setattr(app, "_acesso_em_lote", lambda r: (lambda nome: None))
+    monkeypatch.setattr(app, "_is_admin", lambda r: False)
     monkeypatch.setattr(app, "_save_to_history", lambda *a, **k: None)
     monkeypatch.setattr(app, "_save_media", lambda *a, **k: None)
     monkeypatch.setattr(app, "_ensure_folder_tree", lambda f: None)
@@ -169,6 +170,13 @@ def test_sem_permissao_no_arquivo_nao_transcreve(cliente, monkeypatch):
         _post(files="privado.mp4")
     assert e.value.status_code == 403
     assert cliente.disparados == []
+
+
+def test_arquivo_repetido_no_pedido_transcreve_uma_vez(cliente):
+    """Revisão volta 7: o mesmo nome repetido disparava várias transcrições."""
+    _cria(cliente, "aula.mp4")
+    corpo = _post(files="aula.mp4\naula.mp4\naula.mp4")
+    assert corpo["count"] == 1 and len(cliente.disparados) == 1
 
 
 def test_parametros_chegam_na_thread(cliente):

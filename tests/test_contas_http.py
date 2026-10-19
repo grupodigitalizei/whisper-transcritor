@@ -3587,3 +3587,77 @@ def test_zip_da_biblioteca_sem_repetidos_com_teto_e_catalogo_lido_uma_vez(monkey
                       headers={"content-type": "application/x-www-form-urlencoded", "origin": "http://testserver"},
                       cookies=ck)
     assert s == 400 and "grande demais" in json_de(b)["detail"]
+
+
+# ── revisão volta 7: a regra de visibilidade das rotas em lote roda de verdade ──
+@pytest.fixture
+def acervo_com_privado(monkeypatch, tmp_path):
+    """Um item público e um privado (do admin) no Repositório de Mídia."""
+    up = tmp_path / "up"
+    up.mkdir()
+    for nome in ("pub.mp4", "priv.mp4"):
+        (up / nome).write_bytes(b"x" * 100)
+    monkeypatch.setattr(wa, "UPLOAD_DIR", str(up))
+    monkeypatch.setattr(wa, "_load_history", lambda: [])
+    monkeypatch.setattr(wa, "_load_media", lambda: [
+        {"file": "pub.mp4", "status": "done", "visibility": "public"},
+        {"file": "priv.mp4", "status": "done", "visibility": "private"}])
+    return up
+
+
+def _form_lote(path, campos, ck):
+    from urllib.parse import urlencode
+    return chamar(wa.app, "POST", path, body=urlencode(campos).encode(), cookies=ck,
+                  headers={"content-type": "application/x-www-form-urlencoded", "origin": "http://testserver"})
+
+
+def test_acesso_em_lote_barra_privado_e_deixa_o_admin(acervo_com_privado, monkeypatch):
+    monkeypatch.setattr(wa, "_is_admin", lambda r: False)
+    conferir = wa._acesso_em_lote(None)
+    conferir("pub.mp4")
+    with pytest.raises(wa.HTTPException) as e:
+        conferir("priv.mp4")
+    assert e.value.status_code == 404
+    with pytest.raises(wa.HTTPException):
+        conferir("pub.mp3")                      # mesmo stem? não: outro nome, sem catálogo
+    monkeypatch.setattr(wa, "_is_admin", lambda r: True)
+    wa._acesso_em_lote(None)("priv.mp4")
+
+
+def test_zip_da_biblioteca_nao_entrega_original_privado(acervo_com_privado, monkeypatch):
+    montados = []
+
+    async def zip_falso(montar, zip_path):
+        montados.append(zip_path)
+        raise wa.HTTPException(418, "não devia montar")
+    monkeypatch.setattr(wa, "_zip_em_thread", zip_falso)
+    ck = sessao("public", modulos=["biblioteca"])
+    s, _h, b = _form_lote("/api/download-media-zip", {"files": json.dumps(["pub.mp4", "priv.mp4"])}, ck)
+    assert s == 404 and montados == [], (s, b)
+
+
+def test_retry_batch_nao_reprocessa_item_privado(acervo_com_privado, monkeypatch):
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    feitos = []
+    monkeypatch.setattr(wa, "_retry_item", lambda fn: feitos.append(fn) or {"task_id": "t"})
+    ck = sessao("public", modulos=["biblioteca"])
+    s, _h, b = _form_lote("/api/retry-batch", {"files": json.dumps(["pub.mp4", "priv.mp4"])}, ck)
+    corpo = json_de(b)
+    assert s == 200 and feitos == ["pub.mp4"], (s, corpo)
+    ruim = [r for r in corpo["results"] if r["file"] == "priv.mp4"][0]
+    assert ruim["ok"] is False and "não encontrado" in ruim["error"]
+
+
+def test_transcrever_de_novo_nao_aceita_item_privado(acervo_com_privado, monkeypatch):
+    disparados = []
+
+    class ThreadFalsa:
+        def __init__(self, target=None, args=(), daemon=None, **_k):
+            self.args = args
+
+        def start(self):
+            disparados.append(self.args)
+    monkeypatch.setattr(wa.threading, "Thread", ThreadFalsa)
+    ck = sessao("public", modulos=["biblioteca"])
+    s, _h, b = _form_lote("/api/transcribe-existing", {"files": "priv.mp4"}, ck)
+    assert s == 404 and disparados == [], (s, b)

@@ -140,8 +140,50 @@ def _jobs_terminam_antes_do_teardown():
     _esperar_jobs()
 
 
+def _servidor_no_ar_nesta_copia() -> list[int]:
+    """PIDs de outros processos com o diretório de trabalho nesta cópia (o app no ar).
+
+    Revisão volta 7: o servidor de verdade grava history/media/api_jobs/contas.db sozinho
+    (progresso, poller, sessões), e a guarda abaixo não distingue essa gravação da de um
+    teste. Com o servidor no ar a guarda vira aviso; sem `lsof`, assume que não há servidor."""
+    import subprocess
+    try:
+        saida = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpcn"], capture_output=True,
+                               text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    # a própria suíte e quem a chamou (shell, IDE) também estão nesta pasta: ficam de fora
+    meus, atual = set(), os.getpid()
+    while atual > 1 and atual not in meus:
+        meus.add(atual)
+        try:
+            atual = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(atual)], capture_output=True,
+                                       text=True, timeout=5).stdout.strip() or 0)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            break
+    pids, pid, comando = [], None, ""
+    for linha in saida.splitlines():
+        if linha.startswith("p"):
+            pid, comando = int(linha[1:]), ""
+        elif linha.startswith("c"):
+            comando = linha[1:]
+        elif linha.startswith("n") and pid not in meus and comando.lower().startswith("python"):
+            if os.path.realpath(linha[1:]) == os.path.realpath(_RAIZ):
+                pids.append(pid)
+    return pids
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _dados_reais_intocados():
+    servidor = _servidor_no_ar_nesta_copia()
+    if servidor:
+        import warnings
+        warnings.warn(f"o app está no ar nesta cópia (PID {servidor}): a conferência dos dados reais "
+                      "fica desligada nesta rodada, porque o servidor grava neles sozinho. "
+                      "Pare o servidor para a suíte conferir.", stacklevel=1)
+        yield
+        _esperar_jobs()
+        return
     antes = _listar()
     antes_videos = _assinatura_videos()
     antes_contas = _assinatura(_REAL_CONTAS, com_pasta=True)
@@ -202,6 +244,9 @@ def _sem_email_real_e_memoria_limpa(monkeypatch):
     as põe de volta e troca o envio). (2) Os tetos em memória (alerta de código errado, linha
     de auditoria da trava) vazavam entre testes: ids e e-mails se repetem em bancos novos."""
     for v in ("RESEND_API_KEY", "EMAIL_FROM", "PUBLIC_URL"):
+        monkeypatch.delenv(v, raising=False)
+    # revisão volta 7: o .env de quem roda (ex.: WHISPER_2FA_ADMIN=0) mudava o resultado
+    for v in [k for k in os.environ if k.startswith("WHISPER_")]:
         monkeypatch.delenv(v, raising=False)
     try:
         from contas import convites, tentativas
