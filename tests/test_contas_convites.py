@@ -325,3 +325,103 @@ def test_redefinir_mata_qualquer_outro_link_pendente(correio):
     b = tokens.criar(u.id, "convite", invalidar_anteriores=False)
     assert tokens.redefinir_com_token(a, "senha-do-convidado-1") == u.id
     assert tokens.redefinir_com_token(b, "senha-do-convidado-2") is None
+
+
+# ── rodada 5: desativar no meio de um envio ──────────────────────────────
+class _CorreioQueDesativa(Correio):
+    """Dublê do Resend que, durante o envio, deixa outro admin desativar a conta."""
+
+    def __init__(self, usuario_id):
+        super().__init__()
+        self.usuario_id = usuario_id
+
+    def __call__(self, url, *a, json=None, **k):
+        usuarios.atualizar(self.usuario_id, ativo=False)
+        return super().__call__(url, *a, json=json, **k)
+
+
+def test_desativar_durante_o_envio_do_convite_nao_deixa_enviado_com_link_morto(correio, monkeypatch):
+    u = _convidado()
+    duble = _CorreioQueDesativa(u.id)
+    monkeypatch.setattr(requests, "post", duble)
+    envio = convites.enviar(u, por="1", por_nome="Admin")
+    assert len(duble.enviados) == 1                       # o e-mail saiu...
+    assert envio.ok is False and "desativada" in envio.mensagem
+    usuarios.atualizar(u.id, ativo=True)
+    # ...mas a tela não diz "enviado" de um link que responde "inválido"
+    assert convites.estado(u.id)["estado"] == "nenhum"
+    assert tokens.redefinir_com_token(duble.tokens()[0], "senha-nova-do-teste-9") is None
+    frases = [i["texto"] for i in auditoria.listar()]
+    assert not any(f.startswith("Enviou convite") for f in frases), frases
+    assert any("link já não vale" in f for f in frases), frases
+
+
+def test_conta_desativada_antes_do_token_nao_ganha_link_nem_email(correio, monkeypatch):
+    # A rota conferiu `ativo`, e a desativação caiu antes do token: nenhum link
+    # nasce (antes nascia DEPOIS da limpeza do desativar e valia na reativação).
+    u = usuarios.criar("rec-desat@teste.local", senha="senha-antiga-do-teste-1")
+    usuarios.atualizar(u.id, ativo=False)
+    convites.enviar_recuperacao(u)                        # `u` em memória ainda diz ativo
+    assert correio.enviados == []
+    assert _n_tokens() == 0
+    usuarios.atualizar(u.id, ativo=True)
+    assert tokens.contar_links_vivos(u.id, "recuperacao") == 0
+    envio = convites.enviar(usuarios.criar("conv-desat@teste.local"), por="1")
+    assert envio.ok is True                               # o caminho normal segue igual
+
+
+def test_timeout_seguido_de_chave_recusada_nao_fica_enviado_nem_deixa_link_vivo(correio, monkeypatch):
+    # 1ª tentativa: timeout (pode ter saído). 2ª, com a mesma Idempotency-Key:
+    # 401. Se a 1ª tivesse saído, o Resend devolveria o 200 dela; recusou, então
+    # nada saiu. O convite não pode aparecer como "Enviado" nem o link ficar vivo.
+    fila = [requests.Timeout("lento"), _Resp(401, {"name": "invalid_api_key", "message": "x"})]
+
+    def duble(url, *a, json=None, **k):
+        r = fila.pop(0)
+        if isinstance(r, BaseException):
+            raise r
+        return r
+    monkeypatch.setattr(requests, "post", duble)
+    u = _convidado()
+    r = convites.enviar(u, por="terminal")
+    assert r.ok is False and r.incerto is False
+    assert "pode ter saído" not in r.mensagem
+    assert convites.estado(u.id)["estado"] == "falhou"
+    assert tokens.contar_links_vivos(u.id, "convite") == 0
+
+
+# ── rodada 5: link morto no envio não é sempre "conta desativada" ──────────
+def test_envio_concorrente_que_volta_primeiro_nao_vira_conta_desativada(correio, monkeypatch):
+    u = _convidado("conv-corrida@teste.local")
+    dentro = []
+
+    def duble(url, *a, json=None, **k):
+        if not dentro:
+            dentro.append(1)
+            # o 2º envio sai e volta INTEIRO enquanto o 1º está no ar
+            assert convites.enviar(u, por="1", por_nome="Admin").ok is True
+        return correio(url, *a, json=json, **k)
+    monkeypatch.setattr(requests, "post", duble)
+    envio = convites.enviar(u, por="1", por_nome="Admin")
+    assert envio.ok is True and "desativada" not in envio.mensagem, envio
+    assert usuarios.obter(u.id).ativo is True
+    assert convites.estado(u.id)["estado"] == "enviado"
+    frases = [i["texto"] for i in auditoria.listar()]
+    assert not any("desativada" in f for f in frases), frases
+    # o link que vale é o do e-mail que voltou primeiro (o 2º)
+    assert tokens.contar_links_vivos(u.id, "convite") == 1
+
+
+def test_pessoa_que_aceita_o_convite_anterior_durante_o_envio(correio, monkeypatch):
+    u = _convidado("conv-aceita@teste.local")
+    anterior = tokens.criar(u.id, "convite")              # entregue à mão antes
+
+    def duble(url, *a, json=None, **k):
+        tokens.redefinir_com_token(anterior, "senha-nova-do-teste-9")
+        return correio(url, *a, json=json, **k)
+    monkeypatch.setattr(requests, "post", duble)
+    envio = convites.enviar(u, por="1", por_nome="Admin")
+    assert envio.ok is True and "criou a senha" in envio.mensagem, envio
+    assert "reative" not in envio.mensagem.lower() and "reenvie" not in envio.mensagem.lower()
+    frases = [i["texto"] for i in auditoria.listar()]
+    assert not any("desativada" in f for f in frases), frases

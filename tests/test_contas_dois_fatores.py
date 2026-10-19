@@ -239,7 +239,8 @@ def test_exige_2fa_so_para_admin_sem_totp(monkeypatch):
 def test_estado():
     u = _usuario()
     e = df.estado(u)
-    assert set(e) == {"totp_ativo", "totp_pendente", "totp_confirmado_em", "codigos_restantes", "exigido"}
+    assert set(e) == {"totp_ativo", "totp_pendente", "totp_confirmado_em", "codigos_restantes", "exigido",
+                      "admin_exige"}
     assert e["totp_ativo"] is False and e["codigos_restantes"] == 0 and e["exigido"] is False
     _ligado(u)
     df.gerar_codigos(u.id)
@@ -516,3 +517,127 @@ def test_gerar_codigos_nao_queima_os_de_outra_conta():
     df.gerar_codigos(a.id)
     assert df.codigos_restantes(b.id) == 8
     assert df.usar_codigo(b.id, cb[0]) is True
+
+
+# ── rodada r3: login com senha certa em loop; troca de aparelho ───────────
+def test_desafio_abandonado_conta_na_trava_e_o_loop_de_login_tranca():
+    # Quem tem a senha mas não o aplicativo repetia o login sem limite: cada
+    # repetição matava o desafio da dona e não contava na trava (senha certa).
+    from contas import acesso, config as _cfg
+    u = _usuario("loop@teste.local")
+    usuarios.definir_senha(u.id, "senha-do-loop-123456")
+    _ligado(u)
+    teto = _cfg().login_max_tentativas
+    df.desafio_criar(u.id)                       # o da dona
+    for _ in range(teto):                        # o atacante repete o login
+        acesso.autenticar(u.email, "senha-do-loop-123456")
+        df.desafio_criar(u.id)
+    assert tentativas.travado(u.email) is True
+    with pytest.raises(ContaErro) as e:
+        acesso.autenticar(u.email, "senha-do-loop-123456")
+    assert e.value.status == 429
+
+
+def test_desafio_com_codigo_tentado_nao_conta_de_novo_ao_morrer():
+    u = _usuario("ja-contou@teste.local")
+    s = _ligado(u)
+    errado = "000000" if _cod(s) != "000000" else "111111"
+    tok = df.desafio_criar(u.id)
+    with pytest.raises(ContaErro):
+        df.desafio_resolver(tok, errado)         # 1 falha (o código errado)
+    df.desafio_criar(u.id)                       # mata o A, que já contou
+    with db.read() as c:
+        n = c.execute("SELECT COUNT(*) FROM tentativas_login WHERE email = ? AND conta = 1",
+                      (tentativas.chave_email(u.email),)).fetchone()[0]
+    assert n == 1
+
+
+def test_desafio_vencido_nao_conta_ao_morrer(monkeypatch):
+    u = _usuario("vencido@teste.local")
+    _ligado(u)
+    df.desafio_criar(u.id)
+    t = time.time() + 3600
+    monkeypatch.setattr(db, "agora", lambda: t)
+    df.desafio_criar(u.id)
+    with db.read() as c:
+        n = c.execute("SELECT COUNT(*) FROM tentativas_login WHERE email = ?",
+                      (tentativas.chave_email(u.email),)).fetchone()[0]
+    assert n == 0
+
+
+def test_codigo_de_recuperacao_antigo_morre_no_confirmar_da_troca():
+    # Troca de aparelho: `confirmar` promove o segredo novo; o código do papel
+    # antigo não pode resolver um desafio entre ele e o `gerar_codigos` da rota
+    # (a sessão nasceria com o segredo novo e sobreviveria ao `girar`).
+    u = _usuario("troca-papel@teste.local")
+    _ligado(u)
+    antigos = df.gerar_codigos(u.id)
+    tok = df.desafio_criar(u.id)
+    novo = df.iniciar(u.id)
+    assert df.confirmar(u.id, _cod(novo, -1)) is True
+    assert df.codigos_restantes(u.id) == 0
+    with pytest.raises(ContaErro) as e:
+        df.desafio_resolver(tok, antigos[0])
+    assert e.value.status == 401
+
+
+def test_confirmar_nao_promove_segredo_trocado_no_meio(monkeypatch):
+    # Outra aba chama `iniciar` (segredo B) entre a leitura e o UPDATE de
+    # `confirmar`, que conferiu o código do segredo A. Sem a guarda
+    # `AND totp_pendente = ?`, o B — que ninguém cadastrou — virava o segredo
+    # ativo e a dona ficava trancada atrás de um aplicativo que não existe.
+    u = _usuario("meio-confirmar@teste.local")
+    a = df.iniciar(u.id)
+    original = totp.contador_de
+    trocou = {}
+
+    def gancho(segredo, codigo, em=None):
+        r = original(segredo, codigo, em)
+        if segredo == a and "b" not in trocou:
+            monkeypatch.setattr(totp, "contador_de", original)
+            trocou["b"] = df.iniciar(u.id)
+        return r
+
+    monkeypatch.setattr(totp, "contador_de", gancho)
+    assert df.confirmar(u.id, _cod(a)) is False
+    assert "b" in trocou
+    linha = _linha(u.id)
+    assert linha["totp_segredo"] is None and linha["totp_confirmado_em"] is None
+    assert cripto.decifrar(linha["totp_pendente"]) == trocou["b"]
+    # o cadastro que vale é o B, e ele confirma com o código dele
+    assert df.confirmar(u.id, _cod(trocou["b"])) is True
+
+
+# ── rodada 5 ───────────────────────────────────────────────────────────────
+def test_desafios_purgar_mantem_desafio_aberto():
+    from contas import rotas
+    u = _usuario("desafio-vivo@teste.local")
+    s = _ligado(u)
+    d = df.desafio_criar(u.id)
+    assert df.desafios_purgar() == 0
+    rotas._purgar_silencioso()            # login de outra pessoa no meio do código desta
+    usuario, por_rec = df.desafio_resolver(d, _cod(s))
+    assert usuario.id == u.id and por_rec is False
+
+
+def test_dois_codigos_validos_em_paralelo_abrem_uma_sessao_so(monkeypatch):
+    """Os dois pedidos passam pela 1ª transação (contagem) antes de qualquer
+    consumo; só o consumo condicional (`AND usado_em IS NULL`) barra o 2º."""
+    u = _usuario("paralelo@teste.local")
+    s = _ligado(u)
+    papel = df.gerar_codigos(u.id)
+    d = df.desafio_criar(u.id)
+    original = df.confere
+    vez = []
+
+    def confere(uid, codigo):
+        vez.append(1)
+        if len(vez) == 1:
+            # o outro pedido (código do papel) termina inteiro enquanto este confere
+            outro, por_rec, _c = df.desafio_resolver_para_sessao(d, papel[0])
+            assert outro.id == u.id and por_rec is True
+        return original(uid, codigo)
+    monkeypatch.setattr(df, "confere", confere)
+    with pytest.raises(ContaErro) as e:
+        df.desafio_resolver_para_sessao(d, _cod(s))
+    assert e.value.status == 401

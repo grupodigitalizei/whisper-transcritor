@@ -646,3 +646,204 @@ def test_app_e_sair_da_conta_apagam_o_passe_do_link_da_aba():
     logout = logout[:logout.index("\n}\n")]
     assert "_esquecerLinkDeSenha();" in logout
     assert "sessionStorage.removeItem('wt:redefinir')" in js
+
+
+# ══ rodada 5 ══════════════════════════════════════════════════════════════
+def test_conta_limpa_segredo_codigos_e_senhas_ao_sair_e_recarrega_do_bfcache():
+    # Os códigos e o segredo do 2FA só saíam do DOM no "Já guardei"/"Cancelar":
+    # a página ia inteira para o cache de voltar/avançar, e quem apertasse
+    # Voltar depois do logout (computador compartilhado) os via na tela.
+    codigo = _ler("static/js/pages/conta.js")
+    r = _node(f"const CODIGO = {json.dumps(codigo)};\n" + _DOM_FALSO + r"""
+const ouvintes = {}, recargas = [];
+const campos = [{ value: 'senha-digitada', type: 'text' }, { value: 'outra', type: 'text' }];
+const ctx = { console, Promise, JSON, Array, String, Number, Object, setTimeout,
+  esc: (s) => String(s), showToast() {},
+  window: { addEventListener: (n, f) => { ouvintes[n] = f; },
+            location: { reload: () => recargas.push(1) } },
+  document: { getElementById: el,
+    querySelectorAll: (sel) => sel === '.ct-input-senha' ? campos : [] } };
+vm.createContext(ctx);
+vm.runInContext(CODIGO, ctx);
+vm.runInContext(`
+  _contaRender2fa = () => {};
+  _contaSegredo = 'SEGREDO-EM-MEMORIA';
+  _contaCodigos = { lista: ['aaaa-bbbb'], motivo: 'cadastro' };
+`, ctx);
+el('ct-2fa-lista').innerHTML = '<li>aaaa-bbbb</li>';
+el('ct-2fa-segredo').textContent = 'SEGR EDO';
+el('ct-2fa-qr').attrs.src = 'data:image/png;base64,xx';
+el('ct-2fa-uri').attrs.href = 'otpauth://totp/x?secret=S';
+ouvintes.pagehide({});
+const depois = { lista: el('ct-2fa-lista').innerHTML, segredo: el('ct-2fa-segredo').textContent,
+  qr: 'src' in el('ct-2fa-qr').attrs, uri: 'href' in el('ct-2fa-uri').attrs,
+  codigos: vm.runInContext('_contaCodigos', ctx), memoria: vm.runInContext('_contaSegredo', ctx),
+  campos: campos.map(c => [c.value, c.type]), escondidos: [el('ct-2fa-codigos').hidden,
+  el('ct-2fa-cadastro').hidden] };
+ouvintes.pageshow({ persisted: false });
+const semRecarga = recargas.length;
+ouvintes.pageshow({ persisted: true });
+console.log(JSON.stringify({ depois, semRecarga, recargas: recargas.length }));
+""")
+    assert r == {"depois": {"lista": "", "segredo": "", "qr": False, "uri": False, "codigos": None,
+                            "memoria": "", "campos": [["", "password"], ["", "password"]],
+                            "escondidos": [True, True]},
+                 "semRecarga": 0, "recargas": 1}
+
+
+
+def test_aviso_de_modulos_salvos_diz_que_ja_valem():
+    # O porteiro relê os módulos a cada requisição (sem cache): tirar um
+    # módulo recusa na hora a tela aberta. "Valem a partir da próxima página"
+    # fazia o admin achar que a pessoa terminava o que estava fazendo.
+    js = _ler("static/js/pages/usuarios.js")
+    assert "Valem a partir da próxima página" not in js
+    assert "Já valem agora" in js
+
+
+# ── rodada r3: corrida da auditoria e frase do topo que não sai ──────────
+def test_auditoria_reaberta_antes_da_resposta_nao_duplica_as_linhas():
+    # Auditoria → Usuários → Auditoria antes de o 1º GET voltar: a resposta
+    # velha entrava na lista nova e a 1ª página aparecia duas vezes.
+    r = _rodar_usr(r"""
+      const pendentes = [];
+      ctx._usrApi = (metodo, url) => new Promise((ok) => {
+        chamadas.push([metodo, url]);
+        pendentes.push(() => ok({ ok: true, status: 200, data: { proximo: null,
+          itens: [{ id: 3, em: 1, tipo: 'Acesso', texto: 'linha 3' }, { id: 2, em: 1, tipo: 'Acesso', texto: 'linha 2' }] } }));
+      });
+      ctx.abrirAbaUsuarios('auditoria');
+      ctx.abrirAbaUsuarios('lista');
+      ctx.abrirAbaUsuarios('auditoria');
+      await new Promise(r => setImmediate(r));
+      pendentes.reverse().forEach(f => f());       // a ordem de chegada não importa
+      await new Promise(r => setImmediate(r));
+      const aud = vm.runInContext('_usrAud', ctx);
+      console.log(JSON.stringify({ itens: aud.itens.map(i => i.texto), ocupado: aud.ocupado,
+        carregada: aud.carregada, botao: ctx.document.getElementById('usr-aud-mais').disabled }));
+    """)
+    assert r == {"itens": ["linha 3", "linha 2"], "ocupado": False, "carregada": True, "botao": False}
+
+
+def test_frase_do_topo_some_quando_deixa_de_valer():
+    r = _rodar_usr(r"""
+      const topo = () => ctx.document.getElementById('usr-msg').textContent;
+      const out = {};
+      // 1) erro de carga da auditoria some ao voltar para Usuários
+      let falhar = true;
+      const api = ctx._usrApi;
+      ctx._usrApi = async (metodo, url) => {
+        if (falhar && url.startsWith('/api/contas/admin/auditoria')) return { ok: false, status: 500, data: {} };
+        if (falhar && url === '/api/contas/admin/usuarios') return { ok: false, status: 500, data: {} };
+        return api(metodo, url);
+      };
+      ctx.abrirAbaUsuarios('auditoria'); await new Promise(r => setImmediate(r));
+      out.audFalhou = topo();
+      ctx.abrirAbaUsuarios('lista');
+      out.depoisDeVoltar = topo();
+      // 2) erro de carga da lista some quando a recarga dá certo
+      await ctx.carregarUsuarios();
+      out.listaFalhou = topo();
+      falhar = false;
+      await ctx.carregarUsuarios();
+      out.listaRecarregada = topo();
+      // 3) a frase de uma ação fica depois da recarga da lista, e some quando
+      //    começa outra ação
+      vm.runInContext("_usrMsgTopo('Conta criada para x, mas o convite não saiu: y', 'error', 'acao')", ctx);
+      await ctx.carregarUsuarios();
+      out.acaoDepoisDaRecarga = topo();
+      ctx.showChoice = async () => null;
+      await ctx.acoesUsuario({ dataset: { uid: '7' } });
+      out.acaoCancelada = topo();
+      ctx.showChoice = async () => 'sessoes';
+      ctx._usrEncerrarSessoes = async () => {};
+      await ctx.acoesUsuario({ dataset: { uid: '7' } });
+      out.outraAcao = topo();
+      console.log(JSON.stringify(out));
+    """)
+    assert r["audFalhou"] == "Não foi possível carregar a auditoria."
+    assert r["depoisDeVoltar"] == ""
+    assert r["listaFalhou"] == "Não foi possível carregar os usuários."
+    assert r["listaRecarregada"] == ""
+    assert r["acaoDepoisDaRecarga"].startswith("Conta criada para x")
+    assert r["acaoCancelada"].startswith("Conta criada para x")
+    assert r["outraAcao"] == ""
+
+
+# ── rodada 5 (r4): convite lento, nome digitado, textos do 2FA ───────────
+def test_convite_mostra_que_esta_enviando_e_acoes_avisa_em_vez_de_calar():
+    r = _rodar_usr(r"""
+      const toasts = [];
+      ctx.showToast = (t, k) => toasts.push(t);
+      const botao = { dataset: { uid: '7' }, disabled: false, textContent: 'Ações', attrs: {},
+        setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
+      ctx.document.querySelectorAll = (sel) => sel === 'button[data-uid]' ? [botao] : [];
+      await ctx.carregarUsuarios();
+      let soltar;
+      const api = ctx._usrApi;
+      ctx._usrApi = (metodo, url) => url.endsWith('/convite')
+        ? new Promise(ok => { soltar = () => ok({ ok: true, status: 200, data: { ok: true, mensagem: 'Convite enviado.' } }); })
+        : api(metodo, url);
+      const envio = vm.runInContext('_usrConvite', ctx)({ id: 7, email: 'a@b.c' });
+      await new Promise(r => setImmediate(r));
+      const durante = { texto: botao.textContent, desabilitado: botao.disabled, toasts: toasts.slice() };
+      let escolheu = false;
+      ctx.showChoice = async () => { escolheu = true; return null; };
+      await ctx.acoesUsuario({ dataset: { uid: '7' } });
+      const aviso = toasts[toasts.length - 1];
+      soltar(); await envio;
+      console.log(JSON.stringify({ durante, aviso, escolheu, depois: [botao.textContent, botao.disabled],
+                                   fim: toasts[toasts.length - 1] }));
+    """)
+    assert r["durante"]["texto"] == "Enviando…" and r["durante"]["desabilitado"] is True
+    assert any("Enviando o convite" in t for t in r["durante"]["toasts"])
+    assert r["escolheu"] is False and "Aguarde" in r["aviso"]
+    assert r["depois"] == ["Ações", False] and r["fim"] == "Convite enviado."
+
+
+def test_conta_nao_apaga_o_nome_digitado_ao_reler_depois_de_outra_acao():
+    codigo = _ler("static/js/pages/conta.js")
+    r = _node(f"const CODIGO = {json.dumps(codigo)};\n" + _DOM_FALSO + r"""
+const ctx = { console, Promise, JSON, Array, String, Number, Object, setTimeout,
+  esc: (s) => String(s), showToast() {},
+  document: { getElementById: el, querySelectorAll: () => [], activeElement: null } };
+vm.createContext(ctx);
+vm.runInContext(CODIGO, ctx);
+vm.runInContext(`
+  _contaRender2fa = () => {}; _contaRenderSessoes = () => {};
+  _conta = { usuario: { nome: 'Nome Antigo', email: 'a@b.c' }, seguranca: {}, sessoes: [] };
+  _contaApi = async () => ({ ok: true, status: 200,
+    data: { usuario: { nome: 'Nome Antigo', email: 'a@b.c' }, seguranca: {}, sessoes: [] } });
+`, ctx);
+el('ct-nome').value = 'Nome Novo Digitado';
+ctx.document.activeElement = el('ct-2fa-senha-btn');       // o foco saiu do campo
+(async () => {
+  await vm.runInContext('_contaRecarregar', ctx)();
+  const editado = el('ct-nome').value;
+  el('ct-nome').value = 'Nome Antigo';                        // sem edição: relê do servidor
+  vm.runInContext("_contaApi = async () => ({ ok: true, status: 200, data: { usuario: { nome: 'Nome Salvo Em Outra Aba', email: 'a@b.c' }, seguranca: {}, sessoes: [] } })", ctx);
+  await vm.runInContext('_contaRecarregar', ctx)();
+  console.log(JSON.stringify({ editado, semEdicao: el('ct-nome').value }));
+})();
+""")
+    assert r == {"editado": "Nome Novo Digitado", "semEdicao": "Nome Salvo Em Outra Aba"}
+
+
+def test_textos_do_2fa_de_admin_respeitam_a_configuracao_e_zero_codigos():
+    conta = _ler("static/js/pages/conta.js")
+    usuarios_js = _ler("static/js/pages/usuarios.js")
+    assert "admin_exige !== false" in conta
+    assert "admin_exige_2fa === false" in usuarios_js
+    assert "nenhum código sobrando" in conta
+    html = _ler("templates/pages/conta.html")
+    # rótulo acessível começa com o texto visível (WCAG 2.5.3)
+    for visivel in ("Copiar segredo", "Baixar .txt", "Copiar todos"):
+        m = re.search(r'aria-label="([^"]*)">' + re.escape(visivel) + "<", html)
+        assert m and m.group(1).startswith(visivel), (visivel, m and m.group(1))
+    # o olho volta com a dica certa ao fechar o modal
+    fechar = usuarios_js[usuarios_js.index("function fecharModalUsuarios"):]
+    fechar = fechar[:fechar.index("\n}\n")]
+    assert "b.title = 'Mostrar senha'" in fechar
+    css = _ler("static/style.css")
+    regra = css[css.index(".overlay { position:fixed"):css.index(".overlay.open {")]
+    assert "visibility:hidden" in regra

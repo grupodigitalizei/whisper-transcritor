@@ -58,6 +58,13 @@ def _novo_token() -> str:
             return token
 
 
+class ContaInativa(contas.ContaErro):
+    """`criar` recusou: a conta não está ativa (ou sumiu) no instante do INSERT."""
+
+    def __init__(self, mensagem: str):
+        super().__init__(mensagem, 400)
+
+
 def criar(usuario_id: int, tipo: str = "recuperacao", minutos: int | None = None,
           *, invalidar_anteriores: bool = True) -> str:
     """Cria um token de uso único e devolve o token EM CLARO (só quem chama o vê).
@@ -95,13 +102,21 @@ def criar(usuario_id: int, tipo: str = "recuperacao", minutos: int | None = None
     token = _novo_token()
     agora = db.agora()
     with db.write() as c:
+        # A conta precisa estar ATIVA no momento do INSERT, na mesma transação.
+        # Quem chama já conferiu `ativo` antes, mas entre essa leitura e o token
+        # pode cair a desativação de outro admin; a limpeza dela (os links
+        # pendentes morrem) rodava ANTES de este token existir, e ele ficava
+        # vivo esperando a reativação para trocar a senha.
+        n = c.execute("INSERT INTO tokens_senha (token_hash, usuario_id, tipo, criado_em, expira_em) "
+                      "SELECT ?, id, ?, ?, ? FROM usuarios WHERE id = ? AND ativo = 1",
+                      (sessoes.sha(token), tipo, agora, agora + minutos * 60,
+                       int(usuario_id))).rowcount
+        if not n:
+            raise ContaInativa("A conta está desativada (ou não existe): nenhum link foi criado.")
         if invalidar_anteriores:
             c.execute("UPDATE tokens_senha SET usado_em = ? "
-                      "WHERE usuario_id = ? AND usado_em IS NULL",
-                      (agora, int(usuario_id)))
-        c.execute("INSERT INTO tokens_senha (token_hash, usuario_id, tipo, criado_em, expira_em) "
-                  "VALUES (?, ?, ?, ?, ?)",
-                  (sessoes.sha(token), int(usuario_id), tipo, agora, agora + minutos * 60))
+                      "WHERE usuario_id = ? AND usado_em IS NULL AND token_hash <> ?",
+                      (agora, int(usuario_id), sessoes.sha(token)))
     return token
 
 

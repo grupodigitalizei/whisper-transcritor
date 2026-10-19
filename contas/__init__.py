@@ -163,21 +163,42 @@ def host_permitido(host_header: str) -> bool:
             or any(nome.endswith(suf) for suf in SUFIXOS_PERMITIDOS))
 
 
-def aviso_public_url() -> "str | None":
-    """Frase de aviso quando o host do PUBLIC_URL não passa no porteiro, senão None.
+# Onde o servidor escuta (whisper-app.py: uvicorn.run(host="127.0.0.1", port=7860)).
+PORTA_DO_APP = 7860
+_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 
-    Sem isso, um PUBLIC_URL em domínio próprio ou IP da rede local (sem
-    WHISPER_ALLOWED_HOSTS) deixava o e-mail sair e o `email-teste` passar, e o
-    link do convite abria em 421 "Host não permitido." — o admin só descobria
-    quando o convidado reclamava."""
+
+def aviso_public_url() -> "str | None":
+    """Frase de aviso quando os links do PUBLIC_URL não vão abrir, senão None.
+
+    Dois casos:
+
+    * o host não passa no porteiro (domínio próprio sem WHISPER_ALLOWED_HOSTS):
+      o e-mail saía, o `email-teste` passava, e o link do convite abria em 421
+      "Host não permitido." — o admin só descobria quando o convidado reclamava;
+    * o endereço é http (ou a porta do app) fora de 127.0.0.1 — por exemplo o IP
+      da rede local. O servidor só escuta em 127.0.0.1, então nada atende nesse
+      IP; e, mesmo atrás de um proxy http, fora de 127.0.0.1 o cookie de sessão
+      sai Secure e o login não fica de pé. Aqui WHISPER_ALLOWED_HOSTS não
+      resolve, e o aviso não manda pôr (mandava, e sumia sem o link abrir)."""
     from urllib.parse import urlsplit
     url = config().public_url
     if not url:
         return None
     try:
-        host = urlsplit(url).netloc.rsplit("@", 1)[-1]
+        partes = urlsplit(url)
+        host = partes.netloc.rsplit("@", 1)[-1]
+        porta = partes.port
+        esquema = (partes.scheme or "").lower()
     except ValueError:
-        host = ""
+        host, porta, esquema = "", None, ""
+    nome_host = _nome_do_host(host) if host else ""
+    if nome_host and nome_host not in _LOOPBACK and (esquema == "http" or porta == PORTA_DO_APP):
+        return (f"PUBLIC_URL ({url}) não abre fora deste computador: o servidor só escuta em "
+                f"127.0.0.1:{PORTA_DO_APP}, e fora de 127.0.0.1 o cookie de sessão exige "
+                f"HTTPS. Use o endereço https do Tailscale (https://<máquina>.<tailnet>.ts.net) "
+                f"ou de um proxy reverso com HTTPS que encaminhe para 127.0.0.1:{PORTA_DO_APP}, "
+                f"e reinicie o app.")
     if host and host_permitido(host):
         return None
     nome = _nome_do_host(host) or url

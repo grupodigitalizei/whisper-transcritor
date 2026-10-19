@@ -423,12 +423,12 @@ const _mediaView = { type: 'all' }; // 'all' | 'audio' | 'video' | 'image'
               <div class="dd-item" role="menuitem" tabindex="-1" onclick="publishMediaGroup('${jsAttr(g.id)}', false)">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
                 Tornar tudo privado
-              </div>` : ''}
+              </div>
               <div class="dd-sep"></div>
               <div class="dd-item danger" role="menuitem" tabindex="-1" onclick="deleteMediaGroup('${jsAttr(g.id)}')">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
                 Excluir o post inteiro (${g.itens.length})
-              </div>
+              </div>` : ''}
             </div>
           </div>
         </td>`;
@@ -609,6 +609,8 @@ const _mediaView = { type: 'all' }; // 'all' | 'audio' | 'video' | 'image'
       }
     }
 
+    // Só o admin: /api/media/cleanup é `_require_admin` (o botão e o item do
+    // menu do grupo ficam escondidos para a equipe, que apaga um item por vez).
     async function deleteSelectedMedia() {
       const ids = _selectedVisibleMediaIds();
       if (!ids.length) return;

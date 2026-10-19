@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import logging
 import re
+import ssl
 import time
 import uuid
 from dataclasses import dataclass
@@ -185,6 +186,47 @@ def _nao_conectou(exc: Exception) -> bool:
     return False
 
 
+# Funções do urllib3/ssl em que o TLS falha ANTES de o pedido sair: o
+# handshake (certificado, versão, proxy que intercepta) roda dentro de
+# `_validate_conn` → `connect` → `do_handshake`.
+_FASE_DE_CONEXAO = frozenset({"do_handshake", "_validate_conn", "_new_conn",
+                              "_connect_tls_proxy", "ssl_wrap_socket"})
+
+
+def _ssl_depois_de_enviar(exc: Exception) -> bool:
+    """O `SSLError` aconteceu DEPOIS de o pedido sair (ao ler a resposta)?
+
+    O requests levanta o mesmo `SSLError` para as duas fases: o urllib3
+    embrulha em SSLError tanto a falha do handshake quanto um registro TLS
+    corrompido em `getresponse`, com o corpo já entregue. Só o traceback do
+    `ssl.SSLError` original diz onde foi. Handshake ou certificado → o pedido
+    não saiu (False). Erro de TLS fora do handshake → pode ter saído (True).
+    Sem como saber (exceção sem a cadeia do urllib3) → False, como antes.
+    """
+    vistos: set = set()
+    fila = [exc]
+    achou_tls_fora_da_conexao = False
+    while fila:
+        e = fila.pop()
+        if e is None or id(e) in vistos or not isinstance(e, BaseException):
+            continue
+        vistos.add(id(e))
+        if isinstance(e, ssl.SSLCertVerificationError):
+            return False
+        if isinstance(e, ssl.SSLError) and e.__traceback__ is not None:
+            nomes = set()
+            tb = e.__traceback__
+            while tb is not None:
+                nomes.add(tb.tb_frame.f_code.co_name)
+                tb = tb.tb_next
+            if nomes & _FASE_DE_CONEXAO:
+                return False
+            achou_tls_fora_da_conexao = True
+        fila.extend([getattr(e, "reason", None), e.__cause__, e.__context__])
+        fila.extend(a for a in getattr(e, "args", ()) if isinstance(a, BaseException))
+    return achou_tls_fora_da_conexao
+
+
 def _vale_repetir(status: int, nome: str | None) -> bool:
     """5xx e 429 por ritmo repetem; cota esgotada (diária/mensal) não: repetir um
     segundo depois só gasta tempo. 4xx não repete: o mesmo pedido volta igual."""
@@ -241,6 +283,30 @@ def enviar(para: str, assunto: str, html: str, texto: str, *,
             # Conectou e mandou; a resposta é que não veio. Pode ter saído.
             motivo, repetir, incerto = "O Resend não respondeu a tempo.", True, True
             log.warning("e-mail: timeout (tentativa %d) para %s", tentativa, mascarar(para))
+        except requests.exceptions.SSLError as exc:
+            if _ssl_depois_de_enviar(exc):
+                # TLS quebrou ao LER a resposta (registro corrompido, MAC
+                # inválido): o corpo já tinha sido entregue, e o Resend pode
+                # ter processado. Pode ter saído — descartar o link aqui
+                # mandava um e-mail com link morto.
+                motivo, repetir, incerto = ("A conexão com o Resend caiu no meio do envio.",
+                                            True, True)
+                log.warning("e-mail: TLS caiu depois do envio (tentativa %d) para %s",
+                            tentativa, mascarar(para))
+            else:
+                # TLS recusado no handshake (certificado, proxy que intercepta
+                # TLS): o pedido HTTP nem começou a sair. SSLError é subclasse
+                # de ConnectionError, e o ramo de baixo o tomava por "caiu no
+                # meio do envio" — o link ficava valendo e o convite aparecia
+                # como enviado sem ninguém ter recebido nada.
+                motivo, repetir = "Não foi possível abrir uma conexão segura com o Resend.", True
+                log.warning("e-mail: falha de TLS (tentativa %d) para %s",
+                            tentativa, mascarar(para))
+        except requests.exceptions.ProxyError:
+            # Proxy que não abriu o túnel: o pedido nem começou a sair.
+            motivo, repetir = "Não foi possível abrir uma conexão segura com o Resend.", True
+            log.warning("e-mail: falha de proxy (tentativa %d) para %s",
+                        tentativa, mascarar(para))
         except requests.ConnectionError as exc:
             if _nao_conectou(exc):
                 motivo, repetir = "Não foi possível conectar ao Resend.", True
@@ -284,6 +350,14 @@ def enviar(para: str, assunto: str, html: str, texto: str, *,
             repetir = _vale_repetir(status, nome)
             if status == 409 and nome in (None, "concurrent_idempotent_requests"):
                 incerto = True
+            elif 400 <= status < 500 and status not in (409, 429):
+                # Recusa definitiva (chave inválida, domínio não verificado,
+                # corpo inválido). Vale também DEPOIS de um timeout: a 2ª
+                # tentativa leva o mesmo corpo e a mesma Idempotency-Key, então,
+                # se a 1ª tivesse saído, o Resend devolveria o mesmo 200 dela.
+                # Recusou: nada saiu, e o "pode ter saído" da 1ª deixa de valer
+                # (senão o convite ficava "Enviado" e o link vivo sem envio).
+                incerto = False
             log.warning("e-mail: Resend respondeu %s%s (tentativa %d) para %s",
                         status, f" {nome}" if nome else "", tentativa, mascarar(para))
         if not repetir or tentativa == 2:

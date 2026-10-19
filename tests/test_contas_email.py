@@ -162,9 +162,48 @@ def test_timeout_repete_com_a_mesma_chave_e_nao_levanta(configurado, monkeypatch
     assert d.chamadas[0]["headers"]["Idempotency-Key"] == d.chamadas[1]["headers"]["Idempotency-Key"]
 
 
+@pytest.mark.parametrize("resp", [
+    _Resp(401, {"name": "invalid_api_key", "message": "x"}),
+    _Resp(403, {"name": "validation_error", "message": "domain is not verified"}),
+    _Resp(422, {"name": "validation_error", "message": "x"}),
+])
+def test_timeout_seguido_de_recusa_definitiva_nao_fica_incerto(configurado, monkeypatch, resp):
+    # A 2ª tentativa vai com o mesmo corpo e a mesma Idempotency-Key: se a 1ª
+    # tivesse saído, o Resend devolveria o 200 dela. Uma recusa definitiva quer
+    # dizer que nada saiu — não pode virar "pode ter saído" (convite "Enviado",
+    # link vivo, nada na caixa da pessoa).
+    d = _duble(monkeypatch, requests.Timeout("lento"), resp)
+    r = _enviar()
+    assert len(d.chamadas) == 2
+    assert r.ok is False and r.incerto is False
+    assert "pode ter saído" not in r.motivo
+
+
+@pytest.mark.parametrize("resp", [_Resp(500, None), _Resp(429, {"name": "rate_limit_exceeded"}),
+                                  _Resp(409, {"name": "concurrent_idempotent_requests"})])
+def test_timeout_seguido_de_resposta_ambigua_continua_incerto(configurado, monkeypatch, resp):
+    d = _duble(monkeypatch, requests.Timeout("lento"), resp)
+    r = _enviar()
+    assert len(d.chamadas) == 2
+    assert r.ok is False and r.incerto is True
+
+
 def test_erro_de_conexao_repete(configurado, monkeypatch):
     d = _duble(monkeypatch, requests.ConnectionError("caiu"), _Resp(200, {"id": "volta"}))
     assert _enviar().ok is True and len(d.chamadas) == 2
+
+
+@pytest.mark.parametrize("exc", [requests.exceptions.SSLError("certificado recusado"),
+                                 requests.exceptions.ProxyError("proxy recusou o túnel")])
+def test_falha_de_tls_ou_proxy_e_nao_conectou_e_nao_incerto(configurado, monkeypatch, exc):
+    # SSLError/ProxyError são subclasses de ConnectionError: caíam no ramo de
+    # "a conexão caiu no meio do envio" (incerto), e o link ficava valendo e o
+    # convite aparecia como enviado sem ninguém ter recebido nada.
+    d = _duble(monkeypatch, exc, exc)
+    r = _enviar()
+    assert r.ok is False and r.incerto is False
+    assert "pode ter saído" not in (r.motivo or "")
+    assert len(d.chamadas) == 2                     # repete uma vez, como erro de conexão
 
 
 def test_excecao_qualquer_nunca_levanta(configurado, monkeypatch):
@@ -268,3 +307,38 @@ def test_teste_de_configuracao_sem_link():
     _sem_quebra(assunto)
     assert "token=" not in html and "token=" not in texto
     assert "Transcritor" in assunto
+
+
+# ── rodada 5: SSLError depois de o pedido sair é "pode ter saído" ──────────
+def _ssl_de_requests(fase):
+    """Monta o SSLError do requests com a cadeia real do urllib3:
+    requests.SSLError(MaxRetryError(reason=urllib3.SSLError(ssl.SSLError))),
+    com o traceback do ssl.SSLError na fase pedida."""
+    import ssl
+    from urllib3.exceptions import MaxRetryError, SSLError as U3SSLError
+
+    def do_handshake():
+        raise ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number")
+
+    def recv_into():
+        raise ssl.SSLError(1, "[SSL] record layer failure")
+
+    def verificar():
+        raise ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED]")
+
+    try:
+        {"handshake": do_handshake, "leitura": recv_into, "certificado": verificar}[fase]()
+    except ssl.SSLError as e:
+        interno = e
+    return requests.exceptions.SSLError(
+        MaxRetryError(None, "/emails", reason=U3SSLError(interno)))
+
+
+@pytest.mark.parametrize("fase, incerto", [("handshake", False), ("certificado", False),
+                                           ("leitura", True)])
+def test_ssl_error_separa_handshake_de_leitura_da_resposta(configurado, monkeypatch, fase, incerto):
+    exc = _ssl_de_requests(fase)
+    d = _duble(monkeypatch, exc, exc)
+    r = _enviar()
+    assert r.ok is False and r.incerto is incerto, (fase, r)
+    assert len(d.chamadas) == 2

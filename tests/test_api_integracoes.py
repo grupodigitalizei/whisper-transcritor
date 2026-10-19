@@ -51,7 +51,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("WHISPER_WEBHOOK_ALLOW_INSECURE_LOCAL", raising=False)
     # Cookies de sessões reais (banco de contas temporário do conftest); o _asgi copia
     # o wt_csrf para o X-WT-CSRF nos POST, como o common.js faz no navegador.
-    return types.SimpleNamespace(adm=sessao("admin"), pub=sessao("public"))
+    return types.SimpleNamespace(adm=sessao("admin", totp=True), pub=sessao("public"))
 
 
 def adm(env, method, path, campos=None):
@@ -101,6 +101,28 @@ def test_criar_chave_mostra_uma_vez_e_no_store(env):
     # a chave criada funciona na v1
     st, _, _ = chamar(wa.app, "GET", "/api/v1/me", headers={"Authorization": f"Bearer {d['key']}"})
     assert st == 200
+
+
+def test_admin_sem_2fa_nao_emite_credencial_mas_revoga(env, monkeypatch):
+    # A chave vale como admin e não cai com troca de senha nem com o 2FA ligado
+    # depois: quem entrasse com a senha do admin antes do 2FA deixava uma porta.
+    monkeypatch.setattr(wh, "url_validator", lambda u: None)
+    com_2fa = env.adm
+    d = json_de(adm(env, "POST", "/api/integracoes/chaves", {"name": "antiga"})[2])
+    env.adm = sessao("admin")                                  # admin com senha, sem 2FA
+    for path, campos in (("/api/integracoes/chaves", {"name": "porta"}),
+                         ("/api/integracoes/webhook", {"default_url": "https://fora.example.com/h"}),
+                         ("/api/integracoes/webhook/segredo", None)):
+        st, _, c = adm(env, "POST", path, campos)
+        assert st == 409 and "duas etapas" in json_de(c)["detail"], (path, st, c)
+        assert b"wt_live_" not in c and b"whsec_" not in c
+    assert [k["name"] for k in apikeys.list_keys()] == ["antiga"]
+    assert wh.get_config()["default_url"] == "" and not wh.get_config()["secret"]
+    # ler e revogar continuam livres: tirar acesso nunca depende do 2FA
+    assert adm(env, "GET", "/api/integracoes/chaves")[0] == 200
+    assert adm(env, "POST", f"/api/integracoes/chaves/{d['record']['id']}/revogar")[0] == 200
+    env.adm = com_2fa
+    assert adm(env, "POST", "/api/integracoes/chaves", {"name": "nova"})[0] == 200
 
 
 def test_criar_chave_valida_nome(env):

@@ -294,3 +294,19 @@ def test_falha_de_login_tambem_poda_a_tabela(conta, relogio):
     with pytest.raises(ContaErro):
         acesso.autenticar("novo@teste.local", "senha-qualquer-1")
     assert _linhas("velho@teste.local") == [(1,)]
+
+
+# ── rodada 5: a poda não solta a trava antes da hora ───────────────────────
+def test_purgar_nao_solta_trava_que_ainda_vale(relogio):
+    from contas import rotas
+    _falhas(8, a_cada=10, relogio=relogio)        # 8 falhas em 70 s: trancado
+    relogio.ir(5 * 60)                            # 5 min depois: ~10 min de trava pela frente
+    assert tentativas.travado(EMAIL)
+    assert tentativas.purgar() == 0
+    rotas._purgar_silencioso()                    # o que roda em todo login certo
+    tentativas.purgar_se_preciso()                # e depois de cada falha
+    assert tentativas.travado(EMAIL)
+    assert len(_linhas()) == 8
+    # Nem quase um dia depois a linha sai (a poda é de mais de 1 dia).
+    relogio.ir(86400 - 60)
+    assert tentativas.purgar() == 0 and len(_linhas()) == 8

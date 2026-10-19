@@ -185,8 +185,14 @@ def apagar_cookies(resp: Response) -> None:
 def ip_de(request: Request) -> "str | None":
     """O IP do outro lado, só para REGISTRO (auditoria, lista de sessões).
 
-    Não serve de controle: atrás do Tailscale Funnel todo request chega como
-    127.0.0.1, então uma regra por IP passaria sempre (ver o plano, seção 2).
+    Não serve de controle, e nem como registro é prova. O uvicorn roda com os
+    padrões (proxy_headers=True, forwarded_allow_ips=127.0.0.1): o
+    `request.client.host` vira o X-Forwarded-For de QUALQUER conexão que vem
+    do loopback. Atrás do Tailscale Funnel/Serve o tailscaled grava ali o IP de
+    origem (lido no código do Tailscale, não medido pelo Funnel), mas um
+    processo local ou um túnel SSH que fale direto com 127.0.0.1:7860 escolhe
+    o IP que aparece aqui. O GC só lê o cabeçalho com TRUST_PROXY ligado; esta
+    montagem ainda não tem a chave (decisão pendente, ver o plano, seção 2).
     """
     cliente = getattr(request, "client", None)
     return getattr(cliente, "host", None) or None
@@ -502,6 +508,9 @@ def api_login(request: Request, corpo: "_Login | None" = None):
         # quem só tem a senha não deve sair da primeira etapa sabendo mais do
         # que já sabia. O desafio é curto, de uso único e com teto de chutes.
         ip, ua = ip_de(request), _ua(request)
+        # `desafio_criar` conta na trava o desafio anterior que mata sem nenhum
+        # código tentado: é o teto de quem tem a senha e repete o login em
+        # loop (derrubando o desafio da dona e enchendo a auditoria abaixo).
         desafio = dois_fatores.desafio_criar(usuario.id, ip=ip, user_agent=ua, desde=inicio)
         auditoria.registrar("Acesso", "Passou pela senha, aguardando o código",
                             ator=usuario, ip=ip, user_agent=ua)
@@ -546,8 +555,8 @@ def api_login_2fa(request: Request, corpo: "_DoisFatores | None" = None):
 
 # Limites do "esqueci", em memória e SILENCIOSOS.
 #
-# Não há limite por IP (todo request chega como 127.0.0.1 atrás do túnel), então
-# o freio é por conta e um teto global. "Silencioso" é o ponto: o resultado NÃO
+# Não há limite por IP (o IP vem do X-Forwarded-For, forjável por quem fala
+# direto com 127.0.0.1 — ver `ip_de`), então o freio é por conta e um teto global. "Silencioso" é o ponto: o resultado NÃO
 # muda a resposta. Devolver 429 aqui diria "este e-mail existe e alguém andou
 # pedindo link para ele" — exatamente o oráculo que a resposta igual existe para
 # fechar. O que o limite segura é a caixa de entrada da vítima (e a cota do
@@ -823,9 +832,15 @@ def api_csrf(request: Request):
     if site and site != "same-origin":
         raise ContaErro("Requisição inválida (CSRF). Recarregue a página.", 403)
     _usuario, sessao = _logado(request)
-    csrf = sessoes.renovar_csrf(sessao.token_hash)
-    resp = JSONResponse({"ok": True})
-    _cookie_csrf(resp, csrf, request)
+    # Sessão na folga do `girar` (o cookie velho, de um pedido que saiu antes
+    # de a troca de senha/2FA chegar ao navegador): NÃO grava cookie. O CSRF
+    # dela não vale mais para escrita, e um Set-Cookie aqui podia chegar depois
+    # dos cookies novos e apagar o CSRF bom da sessão nova. Sem cookie, o
+    # common.js repete com o que o navegador já tem — o par novo, se chegou.
+    csrf = None if getattr(sessao, "em_folga", False) else sessoes.renovar_csrf(sessao.token_hash)
+    resp = JSONResponse({"ok": True, "renovado": csrf is not None})
+    if csrf is not None:
+        _cookie_csrf(resp, csrf, request)
     return resp
 
 
@@ -865,15 +880,19 @@ def api_conta_senha(request: Request, corpo: "_TrocaSenha | None" = None):
     ip, ua = ip_de(request), _ua(request)
     acesso.conferir_senha_atual(usuario, corpo.senha_atual, acao="a troca de senha",
                                 ip=ip, user_agent=ua)
-    usuarios.definir_senha(usuario.id, corpo.senha_nova)
+    # `sessao_hash`: desativada ou com esta sessão derrubada durante os scrypt,
+    # a senha não é gravada (401) — ver `usuarios.definir_senha`.
+    usuarios.definir_senha(usuario.id, corpo.senha_nova, sessao_hash=sessao.token_hash)
+    # Auditada já: a senha está trocada mesmo que o `girar` abaixo recuse
+    # (sessão derrubada entre a gravação e ele).
+    auditoria.registrar("Conta", "Trocou a própria senha", ator=usuario,
+                        ip=ip, user_agent=ua)
     # Todas as sessões caem — as OUTRAS e o token desta também —, e quem pediu
     # segue logado com um token novo (`sessoes.girar`). Trocar a senha é, quase
     # sempre, reação a uma suspeita: a sessão aberta por quem sabia a senha
     # antiga, ou uma cópia do cookie desta, anularia a troca.
     token, csrf = sessoes.girar(usuario.id, motivo="senha", ip=ip, user_agent=ua,
                                 token_atual_hash=sessao.token_hash)
-    auditoria.registrar("Conta", "Trocou a própria senha", ator=usuario,
-                        ip=ip, user_agent=ua)
     resp = JSONResponse({"ok": True})
     definir_cookies(resp, token, csrf, request)
     return resp
@@ -1059,6 +1078,7 @@ def api_admin_listar(request: Request):
     return JSONResponse({"usuarios": saida,
                          "modulos": modulos.catalogo_publico(),
                          "email_configurado": bool(convites.configurado()),
+                         "admin_exige_2fa": bool(contas.config().dois_fatores_admin),
                          "eu": admin.id})
 
 
@@ -1131,12 +1151,23 @@ def api_admin_encerrar(request: Request, usuario_id: int):
     return JSONResponse({"ok": True, "encerradas": n})
 
 
+_MSG_2FA_DE_ADMIN = ("A verificação em duas etapas de um administrador não sai por esta tela. "
+                     "A própria pessoa desliga em Minha conta; se ela perdeu o telefone, use o "
+                     "terminal: ./venv/bin/python -m contas.cli desligar-2fa {email}")
+
+
 @router.post("/api/contas/admin/usuarios/{usuario_id}/2fa/desligar")
 def api_admin_2fa_desligar(request: Request, usuario_id: int,
                            corpo: "_Senha | None" = None):
     corpo = corpo or _Senha()
     admin, _sessao = _admin(request)
     alvo = _alvo(usuario_id)
+    if alvo.is_admin:
+        # Como no GC, ninguém mexe no 2FA de um administrador pela tela: uma
+        # sessão de admin comprometida (com a senha) tiraria o segundo fator
+        # dos OUTROS admins num clique. O próprio desliga em Minha conta; o
+        # resgate de um admin que perdeu o telefone é pelo terminal.
+        raise ContaErro(_MSG_2FA_DE_ADMIN.format(email=alvo.email), 400)
     # A senha é a DO ADMIN: desligar o segundo fator de alguém tira a proteção
     # inteira daquela conta, e uma sessão de admin esquecida aberta não pode
     # bastar para isso. Erro aqui conta na trava do próprio admin.
@@ -1144,6 +1175,10 @@ def api_admin_2fa_desligar(request: Request, usuario_id: int,
                                 acao=f"o desligamento do 2FA de {alvo.email}",
                                 ip=ip_de(request), user_agent=_ua(request))
     dois_fatores.desligar(alvo.id)
+    # Resgate, como o `desligar-2fa` da CLI: quem perdeu o telefone costuma ter
+    # se trancado errando códigos (que contam na trava do e-mail). Sem isto o
+    # admin resgatava e a pessoa seguia levando 429 "procure o administrador".
+    tentativas.soltar(alvo.email)
     auditoria.registrar("Admin",
                         f"Desligou a verificação em duas etapas de {alvo.email}",
                         ator=admin, alvo_id=alvo.id,

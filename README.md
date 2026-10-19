@@ -190,7 +190,9 @@ desativada sozinha, e você escolhe quais abas ela vê.
 - proteção CSRF: toda ação que muda algo precisa do cabeçalho `X-WT-CSRF`
   com o token da sessão (o `common.js` põe sozinho), além da checagem de Origin;
 - **trava por e-mail**: 8 senhas erradas em 15 min trancam aquele e-mail por
-  15 min — inclusive com a senha certa;
+  15 min — inclusive com a senha certa; o link de recuperação e os comandos de
+  resgate `definir-senha` e `desligar-2fa` (e o "Desligar verificação em duas
+  etapas" de Admin > Usuários) soltam a trava na hora;
 - **verificação em duas etapas (TOTP)** em *Minha conta*: QR para o aplicativo
   autenticador (Google Authenticator, 1Password…), 8 códigos de recuperação de
   uso único; o administrador **precisa** dela para abrir *Admin → Usuários*
@@ -251,11 +253,16 @@ Os e-mails saem pela API do [Resend](https://resend.com). Preencha no `.env`
 boot; a CLI lê a cada comando. Então o `contas.cli email-teste` pode passar
 enquanto *Admin → Usuários* ainda diz "E-mail não configurado", até o restart.
 
-Se o `PUBLIC_URL` não for `*.ts.net` (domínio próprio atrás de outro proxy, IP
-da rede local), ponha o mesmo host em `WHISPER_ALLOWED_HOSTS` (lista separada
-por vírgula). Sem isso o servidor recusa o host com 421 "Host não permitido." e
-o link do e-mail não abre. O boot, o `email-teste`, o `convite` e o
-`link-recuperacao` avisam quando o host do `PUBLIC_URL` vai ser recusado.
+O `PUBLIC_URL` precisa ser um endereço **https** que chegue ao app: o servidor
+só escuta em `127.0.0.1:7860` e, fora de 127.0.0.1, o cookie de sessão sai
+`Secure` (só grava em HTTPS). Então **não** serve o IP da rede local
+(`http://192.168.0.10:7860`): nada atende nele, e mesmo atrás de um proxy em
+http o login não fica de pé. Use o endereço do Tailscale (`*.ts.net`) ou um
+proxy reverso com HTTPS que encaminhe para `127.0.0.1:7860`. Se o host não for
+`*.ts.net` (domínio próprio atrás de outro proxy), ponha o mesmo host em
+`WHISPER_ALLOWED_HOSTS` (lista separada por vírgula); sem isso o servidor recusa
+o host com 421 "Host não permitido." e o link do e-mail não abre. O boot, o
+`email-teste`, o `convite` e o `link-recuperacao` avisam nos dois casos.
 
 Sem e-mail configurado o app funciona igual: o convite e o link de
 recuperação saem **só pelo terminal** (o servidor nunca devolve link de senha
@@ -301,11 +308,11 @@ servidor já tem acesso a tudo, por isso só ela imprime link de senha.
 |---------|-----------|
 | `criar-admin <email> [--nome N] [--senha-stdin]` | Cria uma conta de administrador com senha |
 | `promover <email>` | Torna administradora uma conta que já existe |
-| `definir-senha <email> [--senha-stdin]` | Troca a senha da pessoa e derruba as sessões dela |
-| `link-recuperacao <email> [--enviar]` | Imprime o link de redefinir senha (ou manda por e-mail com `--enviar`) |
+| `definir-senha <email> [--senha-stdin]` | Troca a senha da pessoa, derruba as sessões dela e solta a trava de login |
+| `link-recuperacao <email> [--enviar]` | Imprime o link de redefinir senha (ou manda por e-mail com `--enviar`). Para quem ainda não criou a senha, recusa e manda usar `convite` |
 | `convite <email> [--nome N] [--admin] [--enviar]` | Cria a conta (sem senha) se não existir e imprime o link de convite (ou manda por e-mail) |
 | `listar` | Lista as contas: admin, ativa, senha (ou convite pendente), 2FA, último login, módulos |
-| `desligar-2fa <email>` | Desliga a verificação em duas etapas de quem perdeu o telefone e os códigos |
+| `desligar-2fa <email>` | Desliga a verificação em duas etapas de quem perdeu o telefone e os códigos (e solta a trava de login) |
 | `desativar <email>` / `ativar <email>` | Bloqueia ou libera a conta (o último administrador ativo não pode ser desativado) |
 | `email-teste <destino>` | Manda um e-mail de teste para conferir a configuração do Resend |
 | `podar` | Aplica as retenções: auditoria com mais de 90 dias, links de senha usados/vencidos, sessões e desafios encerrados, tentativas antigas (o login já faz isso sozinho; o comando é para rodar à mão ou num cron) |
@@ -339,7 +346,8 @@ e a API do módulo responde `403`.
 > administrador**, com ou sem módulo.
 >
 > **Biblioteca e Download** barram as APIs que só a aba deles usa (Biblioteca:
-> listar, apagar, baixar com extras e baixar em ZIP; Download: o download
+> listar, apagar um item por vez, baixar com extras e baixar em ZIP — apagar em
+> lote e "Excluir o post inteiro" são só do administrador; Download: o download
 > avançado e a leitura de playlist). Ficam abertas, para quem tem acesso ao
 > item, as rotas que outras abas dividem com elas: baixar o arquivo original
 > (`/api/download-media/`) e abrir os extras (`/api/media-extra/`), que a aba

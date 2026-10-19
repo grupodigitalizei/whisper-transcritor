@@ -182,6 +182,19 @@ def test_remover_apaga_em_cascata():
         assert c.execute("SELECT COUNT(*) FROM usuario_modulos WHERE usuario_id = ?", (u.id,)).fetchone()[0] == 0
 
 
+def test_conta_de_admin_nao_e_removida_direto():
+    # GC: o administrador não é removido; aqui, rebaixa antes (passo reversível
+    # e auditado). A remoção é DELETE com CASCADE, sem volta.
+    a = usuarios.criar("adm-a@teste.local", is_admin=True, senha=SENHA)
+    b = usuarios.criar("adm-b@teste.local", is_admin=True, senha=SENHA)
+    e = _erro(usuarios.remover, b.id, por=a.id)
+    assert e.status == 400 and "administrador" in e.mensagem
+    assert usuarios.obter(b.id) is not None and usuarios.obter(b.id).is_admin
+    usuarios.atualizar(b.id, is_admin=False, por=a.id)
+    usuarios.remover(b.id, por=a.id)
+    assert usuarios.obter(b.id) is None
+
+
 def test_definir_senha_valida_e_nao_derruba_sessoes():
     u = usuarios.criar("senha@teste.local")
     tok, _ = sessoes.abrir(u.id)

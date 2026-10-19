@@ -69,7 +69,10 @@ CATALOGO: tuple[Modulo, ...] = (
     Modulo("enviar", "Enviar", ("enviar",), ("/enviar",), (), True),
     Modulo("publicas", "Transcrições Públicas", ("publicas",), ("/publicas",), (), True),
     Modulo("assinaturas", "Assinaturas", ("assinaturas",), ("/assinaturas",), (), True),
-    Modulo("redes-sociais", "Redes Sociais", ("redes-sociais",), ("/redes-sociais",), (), True),
+    # /api/social/ aqui é a segunda tranca: o porteiro já fecha o prefixo para
+    # quem não é admin (usa a sessão logada do Instagram do dono).
+    Modulo("redes-sociais", "Redes Sociais", ("redes-sociais",), ("/redes-sociais",),
+           ("/api/social/",), True),
     Modulo("armazenamento", "Armazenamento", ("armazenamento",), ("/armazenamento",), (), True),
     Modulo("comprimir", "Comprimir Vídeo", ("comprimir",), ("/comprimir",), (), True),
     Modulo("integracoes", "API e Integrações", ("integracoes",), ("/integracoes",), (), True),

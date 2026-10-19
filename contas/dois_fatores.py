@@ -116,7 +116,8 @@ def confirmar(usuario_id: int, codigo: str) -> bool:
     o telefone antigo deixa de servir.
 
     Quem chama decide o resto (derrubar as outras sessões, gerar os códigos
-    de recuperação, auditar): esta função só troca o segredo.
+    novos de recuperação, auditar): esta função troca o segredo e queima os
+    códigos de recuperação do cadastro anterior, na mesma transação.
     """
     with db.read() as c:
         linha = c.execute("SELECT totp_pendente FROM usuarios WHERE id = ?",
@@ -138,6 +139,12 @@ def confirmar(usuario_id: int, codigo: str) -> bool:
     # o código conferido contra o segredo A promoveria o segredo B — que a
     # pessoa nunca provou ter no telefone, e a conta ficaria trancada atrás
     # de um aplicativo que não existe.
+    #
+    # Os códigos de recuperação que valiam QUEIMAM na mesma transação. Eles
+    # pertencem ao cadastro anterior; se ficassem vivos até o `gerar_codigos`
+    # da rota (outra transação), alguém com a senha e um código do papel
+    # antigo resolvia o desafio nesse intervalo — o desafio já lia o segredo
+    # NOVO, e a sessão dele nascia viva depois do `girar` da troca de aparelho.
     agora = db.agora()
     with db.write() as c:
         gravou = c.execute(
@@ -150,6 +157,10 @@ def confirmar(usuario_id: int, codigo: str) -> bool:
                 WHERE id = ? AND totp_pendente = ?
             RETURNING id""",
             (agora, contador, agora, usuario_id, cifrado)).fetchone()
+        if gravou:
+            c.execute("""UPDATE codigos_recuperacao SET usado_em = ?
+                          WHERE usuario_id = ? AND usado_em IS NULL""",
+                      (agora, usuario_id))
     return bool(gravou)
 
 
@@ -344,6 +355,10 @@ def estado(usuario) -> dict:
         "totp_confirmado_em": atual.totp_confirmado_em,
         "codigos_restantes": codigos_restantes(atual.id),
         "exigido": exige_2fa(atual),
+        # A regra "admin precisa de 2FA para Admin > Usuários" está ligada
+        # (WHISPER_2FA_ADMIN)? As telas usam para não prometer uma perda de
+        # acesso que, com a variável desligada, não acontece.
+        "admin_exige": bool(config().dois_fatores_admin),
     }
 
 
@@ -384,10 +399,32 @@ def desafio_criar(usuario_id: int, *, ip: str | None = None,
     # ESPERAREM em vez de baterem no índice (500 no login). Aqui não: o
     # `BEGIN IMMEDIATE` de `db.write()` já serializa todo escritor do banco,
     # então o segundo login só enxerga a tabela depois do COMMIT do primeiro.
+    #
+    # Desafio vivo e INTOCADO (nenhum código tentado) que este login mata conta
+    # como uma falha na trava do e-mail. Login com a senha certa não conta na
+    # trava; sem isto, quem descobriu a senha mas não tem o aplicativo repetia
+    # o login em loop: cada repetição matava o desafio que a dona acabara de
+    # receber (ela levava "Código inválido" com o código CERTO) e gravava uma
+    # linha "Passou pela senha" na auditoria, sem teto. Agora, 8 desafios
+    # abandonados em 15 min trancam o e-mail como 8 senhas erradas — e o login
+    # trancado nem chega a gravar auditoria. Desafio com código tentado não
+    # conta de novo: cada código errado já contou. Quem só fechou a aba e
+    # entrou de novo gasta 1 de 8, que a janela devolve.
     with db.write() as c:
+        abandonados = c.execute(
+            """UPDATE desafios_2fa SET usado_em = ?
+                WHERE usuario_id = ? AND usado_em IS NULL
+                  AND expira_em > ? AND tentativas = 0""",
+            (agora, usuario_id, agora)).rowcount
         c.execute("""UPDATE desafios_2fa SET usado_em = ?
                       WHERE usuario_id = ? AND usado_em IS NULL""",
                   (agora, usuario_id))
+        if abandonados:
+            dono = c.execute("SELECT email FROM usuarios WHERE id = ?",
+                             (usuario_id,)).fetchone()
+            if dono:
+                c.execute("INSERT INTO tentativas_login (email, em, conta) VALUES (?, ?, 1)",
+                          (tentativas.chave_email(dono["email"]), agora))
         c.execute("""INSERT INTO desafios_2fa
                          (token_hash, usuario_id, criado_em, expira_em, ip, user_agent)
                      VALUES (?, ?, ?, ?, ?, ?)""",
@@ -434,10 +471,10 @@ def desafio_resolver_para_sessao(token: str, codigo: str, *, ip: str | None = No
     "Entre novamente" contradiria a tela, que deixa a pessoa corrigir o
     código ali mesmo em vez de expulsá-la para a senha a cada dígito errado.
 
-    `ip` não é comparado com o do desafio (o GC compara): atrás do Tailscale
-    Funnel todo request chega como 127.0.0.1, e uma checagem que passa sempre
-    é promessa de segurança que não se cumpre. Fica na assinatura para o
-    registro e para o dia em que houver IP de verdade.
+    `ip` não é comparado com o do desafio (o GC compara): o IP aqui vem do
+    X-Forwarded-For, que qualquer cliente local forja (ver `rotas.ip_de`), e
+    uma checagem que o atacante controla é promessa que não se cumpre. Fica na
+    assinatura para o registro e para o dia em que houver IP confiável.
 
     **Só o código errado de um desafio de verdade vai para a auditoria.**
     Desafio vazio, inventado, vencido ou esgotado volta o mesmo 401/429 sem
@@ -446,7 +483,9 @@ def desafio_resolver_para_sessao(token: str, codigo: str, *, ip: str | None = No
     enchia o disco do banco e soterrava a tela de auditoria sem gastar nada.
     Um desafio de verdade só nasce de quem acertou a senha, e cada código
     errado conta na trava por e-mail; então as linhas de auditoria daqui têm
-    teto pela própria trava.
+    teto pela própria trava. (O login com a senha certa também tem: cada
+    desafio abandonado que um login novo mata conta na trava — ver
+    `desafio_criar`.)
     """
     if not token or len(str(token)) > _TOKEN_MAX:
         raise ContaErro(_GENERICO, 401)

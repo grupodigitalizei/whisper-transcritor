@@ -282,6 +282,15 @@ def test_config_padroes(sem_env):
     assert c.emissor_totp == "Transcritor"
 
 
+def test_folga_do_token_girado_e_curta():
+    # A folga só cobre os pedidos que já estavam no ar quando o token girou.
+    # Os testes da folga avançam o relógio por um valor fixo; esta fixa a
+    # constante, para uma folga de horas (cookie roubado vivo depois da troca
+    # de senha) não passar calada.
+    from contas import sessoes
+    assert sessoes.FOLGA_GIRAR_S == 15
+
+
 def test_config_le_o_ambiente_a_cada_chamada(sem_env):
     sem_env.setenv("WHISPER_SESSAO_DIAS", "7")
     sem_env.setenv("PUBLIC_URL", "https://mac.tailnet.ts.net/")

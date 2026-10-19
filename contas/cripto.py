@@ -76,9 +76,23 @@ def _fernet_proprio(path: str) -> Fernet:
         return f
 
 
+def _recusar_chave_real_em_teste() -> None:
+    """Sem `set_key_path`, a cifra cai na chave mestra real do app
+    (.whisper_data/.carousel_secret) e a CRIA se faltar. Num teste isso é sempre
+    falha de isolamento (o conftest liga um caminho temporário em todo teste):
+    para antes de tocar no arquivo, como `db.base_dir()` faz com o banco."""
+    from . import db
+    if _path is None and db.em_teste():
+        raise db.BancoRealEmTeste(
+            "teste tentou usar a chave mestra real (.whisper_data/.carousel_secret). "
+            "Chame contas.cripto.set_key_path(<arquivo temporário>) antes — a fixture "
+            "_contas_isoladas de tests/conftest.py faz isso.")
+
+
 def cifrar(texto: str) -> str:
     """Texto em claro → texto cifrado, pronto para gravar. Erro de chave levanta
     (não há como guardar o segredo sem cifra)."""
+    _recusar_chave_real_em_teste()
     path = _path
     if path is None:
         from carousel import secretbox
@@ -90,6 +104,7 @@ def decifrar(token: str | None) -> str | None:
     """Texto cifrado → em claro. None quando não dá para ler. Nunca levanta."""
     if not token or not isinstance(token, str):
         return None
+    _recusar_chave_real_em_teste()   # fora do try: falha de isolamento não vira "ilegível"
     try:
         path = _path
         if path is None:
@@ -115,6 +130,7 @@ _derivadas: dict = {}
 
 def _bytes_da_chave_mestra() -> tuple[str, bytes]:
     """(caminho, bytes) da chave mestra; cria o arquivo se ainda não existe."""
+    _recusar_chave_real_em_teste()
     path = _path
     if path is None:
         from carousel import secretbox

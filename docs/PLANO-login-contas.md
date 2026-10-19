@@ -50,8 +50,8 @@ os testes novos da seção 13.1. Python 3.12.14, SQLite 3.53.1 (tem `RETURNING` 
 |---|---|---|
 | Dono dos dados | `owner` de carrosséis, vídeos salvos, coleções e jobs continua sendo o **papel** (`"admin"`/`"public"`). Todos os não-admin compartilham o acervo "public". | É o comportamento de hoje (todos usam a mesma senha de equipe). Dono por usuário mexeria em 4 bancos/arquivos e é outra mudança. |
 | Sessão | 30 dias, absoluta (`WHISPER_SESSAO_DIAS`). | Hoje é 30 dias: a equipe abre no celular. O GC usa 12 h. |
-| Sessão presa ao IP | **Não.** | Atrás do Tailscale Funnel todo request chega como 127.0.0.1 — a checagem passaria sempre (o mesmo engano que o GC documenta em `ip_cliente`). |
-| Limite por IP | **Não.** Trava por e-mail + serialização do hash + teto global silencioso no "esqueci". | Mesmo motivo: IP é sempre loopback. |
+| Sessão presa ao IP | **Não.** | A premissa original ("atrás do Funnel todo request chega como 127.0.0.1") não vale: o uvicorn roda com `proxy_headers=True` e `forwarded_allow_ips=127.0.0.1` (padrão), então `request.client.host` é o X-Forwarded-For de toda conexão do loopback. Atrás do Funnel, o tailscaled grava ali o IP de origem (lido no código do Tailscale, não medido); um processo local ou túnel SSH direto em 127.0.0.1:7860 forja o valor. Por isso o IP é só registro. **Pendente (decisão do dono):** chave equivalente ao `TRUST_PROXY` do GC e, com IP confiável, portar as defesas por IP (limite no login/2FA/redefinir, faixa de IP na sessão, IP no desafio). |
+| Limite por IP | **Não.** Trava por e-mail + serialização do hash + teto global silencioso no "esqueci". | Mesmo motivo: o IP visto é forjável por cliente local (ver a linha acima). |
 | Trava por e-mail | Igual ao GC: 8 falhas em 15 min trancam **inclusive a senha certa**; a tentativa barrada não conta. | É o modelo do GC. Trade-off: quem sabe o e-mail de alguém consegue trancá-lo por 15 min (a CLI destranca indiretamente via `link-recuperacao`). A regra antiga "senha certa sempre entra" era para a trava GLOBAL, que deixa de existir. |
 | Senha | Mínimo 10, máximo 256; **sem `strip()`** em lugar nenhum. | GC. O `strip` do auth.py antigo existia por causa da senha por variável de ambiente, que deixa de existir. |
 | 2FA obrigatório | Só para as rotas de **Admin > Usuários** (`/api/contas/admin/*`): admin sem 2FA recebe 409 `precisa_2fa`. Liga/desliga em `WHISPER_2FA_ADMIN` (padrão ligado). O resto do app não exige. | GC exige 2FA para telas de administração; aplicar a TODO `_require_admin` do app (60+ rotas) quebraria o uso diário e a suíte. |
@@ -357,6 +357,8 @@ def definir_senha(usuario_id: int, senha: str) -> None
 def remover(usuario_id: int, *, por: int | None = None) -> None
     # DELETE (CASCADE leva sessões, módulos, tokens, códigos). 404 | último admin 400 |
     # por == usuario_id → 400 "Você não pode remover a sua própria conta." Audita antes de apagar.
+    # Conta de administrador → 400 "Não é possível remover uma conta de administrador. Remova o
+    #      acesso de administrador antes." (como o GC; o DELETE não tem volta, rebaixar tem).
 def marcar_login(usuario_id: int) -> None              # ultimo_login_em = agora
 ```
 
@@ -546,7 +548,8 @@ def iniciar(usuario_id: int) -> str
 def cancelar(usuario_id: int) -> None
 def confirmar(usuario_id: int, codigo: str) -> bool
     # promove pendente → totp_segredo, totp_confirmado_em = agora,
-    # totp_ultimo_contador = janela usada (o código da confirmação não serve para entrar depois)
+    # totp_ultimo_contador = janela usada (o código da confirmação não serve para entrar depois);
+    # na MESMA transação queima os códigos de recuperação do cadastro anterior
 def desligar(usuario_id: int) -> None
     # zera os 4 campos TOTP e marca usado_em em todos os códigos de recuperação
 def confere(usuario_id: int, codigo: str) -> bool
@@ -558,10 +561,13 @@ def usar_codigo(usuario_id: int, codigo: str) -> bool  # normaliza (sem hífen/e
 def codigos_restantes(usuario_id: int) -> int
 def exige_2fa(usuario: Usuario) -> bool              # is_admin and config().dois_fatores_admin and not totp_ativo
 def estado(usuario: Usuario) -> dict
-    # {"totp_ativo","totp_pendente","totp_confirmado_em","codigos_restantes","exigido": exige_2fa(usuario)}
+    # {"totp_ativo","totp_pendente","totp_confirmado_em","codigos_restantes","exigido": exige_2fa(usuario),
+    #  "admin_exige": config().dois_fatores_admin}  (as telas não prometem perda de acesso com WHISPER_2FA_ADMIN=0)
 def desafio_criar(usuario_id: int, *, ip: str | None = None, user_agent: str | None = None) -> str
     # mata desafios pendentes do usuário e cria um novo NA MESMA transação (índice único parcial
-    # garante um por usuário); expira em desafio_minutos; devolve o token em claro
+    # garante um por usuário); expira em desafio_minutos; devolve o token em claro.
+    # O desafio vivo SEM código tentado que ele mata conta 1 falha na trava do e-mail
+    # (teto para quem tem a senha e repete o login derrubando o desafio da dona)
 def desafio_resolver(token: str, codigo: str, *, ip: str | None = None,
                      user_agent: str | None = None) -> tuple[Usuario, bool]
     # (usuario, por_recuperacao). Mensagem única ContaErro 401 "Código inválido ou expirado."
@@ -735,13 +741,13 @@ Chave de API Bearer nunca entra (prefixo `/api/conta` está em `_BEARER_FORBIDDE
 
 | Método | Caminho | Corpo | Resposta | Erros |
 |---|---|---|---|---|
-| GET | `/api/contas/admin/usuarios` | — | `{usuarios:[{...publico, modulos:[..], convite:{estado}, sessoes_ativas:N}], modulos: catalogo_publico(), email_configurado: bool, eu: <id>}` | — |
+| GET | `/api/contas/admin/usuarios` | — | `{usuarios:[{...publico, modulos:[..], convite:{estado}, sessoes_ativas:N}], modulos: catalogo_publico(), email_configurado: bool, admin_exige_2fa: bool, eu: <id>}` | — |
 | POST | `/api/contas/admin/usuarios` | `{email, nome?, is_admin?:false, modulos?:[..], enviar_convite?:true}` | **201** `{usuario, convite: {ok, mensagem, barrado} \| null}` (convite null se `enviar_convite` falso; sem e-mail configurado → `{ok:false, mensagem: NAO_CONFIGURADO}`, a conta é criada mesmo assim) | 400; 409 duplicado |
 | PATCH | `/api/contas/admin/usuarios/{id}` | `{nome?, is_admin?, ativo?}` | `{usuario}` | 400 último admin/si mesmo; 404 |
 | PUT | `/api/contas/admin/usuarios/{id}/modulos` | `{modulos:[..]}` | `{modulos:[..]}` | 400 módulo inválido; 404 |
 | POST | `/api/contas/admin/usuarios/{id}/convite` | — | `{ok, mensagem, barrado}` (200 mesmo com ok:false — a tela mostra a mensagem) | 404; 400 "Esta pessoa já tem senha. Use a recuperação de senha." |
 | POST | `/api/contas/admin/usuarios/{id}/sessoes/encerrar` | — | `{ok:true, encerradas:N}` | 404 |
-| POST | `/api/contas/admin/usuarios/{id}/2fa/desligar` | `{senha}` (a senha DO ADMIN) | `{ok:true}` | 403/429; 404 |
+| POST | `/api/contas/admin/usuarios/{id}/2fa/desligar` | `{senha}` (a senha DO ADMIN) | `{ok:true}`; solta a trava do e-mail do alvo | 403/429; 404; 400 se o alvo é admin (GC: ninguém mexe no 2FA de outro admin; resgate de admin só pela CLI) |
 | DELETE | `/api/contas/admin/usuarios/{id}` | — | `{ok:true}` | 400 si mesmo/último admin; 404 |
 | GET | `/api/contas/admin/auditoria?limite=100&antes_de=<id>` | — | `{itens:[...], proximo: <id> \| null}` | — |
 
@@ -885,7 +891,7 @@ def main(argv: list[str] | None = None) -> int
 | `criar-admin <email> [--nome N] [--senha-stdin]` | Cria conta admin com senha. Se o e-mail já existe: erro (para promover use `promover`). Imprime "Conta de administrador criada para <email>. Entre em <PUBLIC_URL ou http://127.0.0.1:7860>/login e ative a verificação em duas etapas em Minha conta." |
 | `promover <email>` | Torna admin uma conta existente (caminho de resgate). |
 | `definir-senha <email> [--senha-stdin]` | Troca a senha e derruba as sessões da pessoa. |
-| `link-recuperacao <email> [--enviar]` | Sem `--enviar`: cria token de recuperação e **imprime** o link (`tokens.link`), avisa validade e que os links anteriores morreram. Com `--enviar`: manda pelo Resend e imprime só "enviado (id …) para j***@…" (exige e-mail configurado; sem ele, nenhum token nasce). Audita sem o token. |
+| `link-recuperacao <email> [--enviar]` | Sem `--enviar`: cria token de recuperação e **imprime** o link (`tokens.link`), avisa validade e que os links anteriores morreram. Com `--enviar`: manda pelo Resend e imprime só "enviado (id …) para j***@…" (exige e-mail configurado; sem ele, nenhum token nasce). Audita sem o token. Conta sem senha (convidado) → erro que manda usar `convite` (o link de recuperação mataria o convite e a tela seguiria "Enviado"). |
 | `convite <email> [--nome N] [--admin] [--enviar]` | Cria a conta se não existir (sem senha). Sem `--enviar`: imprime o link de convite (`tipo="convite"`, `convite_horas`). Com `--enviar`: `convites.enviar(..., por="terminal")`. Conta que já tem senha → erro "Esta pessoa já tem senha; use link-recuperacao." |
 | `listar` | Tabela: id, e-mail, nome, admin, ativo, 2FA, último login, módulos. |
 | `desligar-2fa <email>` | Resgate de quem perdeu telefone e códigos. |

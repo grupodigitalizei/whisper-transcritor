@@ -108,3 +108,22 @@ def test_migracao_que_quebra_referencia_e_recusada(monkeypatch):
     monkeypatch.setattr(db, "SCHEMA_VERSION", 1)
     db._ready.clear()
     assert usuarios.obter(u.id) is not None               # o ROLLBACK desfez tudo
+
+
+# ── rodada 5: avisos de falha no boot saem com flush ───────────────────────
+def test_avisos_de_falha_no_boot_saem_com_flush():
+    """Com a saída indo para arquivo (nohup, launchd), print sem flush fica no
+    buffer até o processo sair: "[contas] banco de contas não inicializou" —
+    o motivo de ninguém conseguir entrar — nunca aparecia no log."""
+    import ast
+    with open(os.path.join(_ROOT, "whisper-app.py"), encoding="utf-8") as fh:
+        arvore = ast.parse(fh.read())
+    lifespan = next(n for n in ast.walk(arvore)
+                    if isinstance(n, (ast.AsyncFunctionDef, ast.FunctionDef)) and n.name == "_lifespan")
+    prints = [c for c in ast.walk(lifespan)
+              if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "print"]
+    assert prints
+    sem_flush = [c.lineno for c in prints
+                 if not any(k.arg == "flush" and getattr(k.value, "value", None) is True
+                            for k in c.keywords)]
+    assert sem_flush == [], sem_flush

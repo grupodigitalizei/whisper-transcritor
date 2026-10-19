@@ -49,6 +49,7 @@ needs_ffmpeg = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("
 class _Req:
     def __init__(self, role="admin"):
         self.state = types.SimpleNamespace(role=role)
+        self.headers = {}      # sem Sec-Fetch: as rotas de exportação atendem
 
 
 ADMIN, EQUIPE = _Req("admin"), _Req("public")
@@ -552,6 +553,28 @@ def test_share_export_usa_o_mesmo_render(monkeypatch):
     run(r.background())
 
 
+@pytest.mark.parametrize("site", ["cross-site", "same-site"])
+def test_export_recusa_navegacao_vinda_de_outro_site(monkeypatch, site):
+    # O render é serializado por um lock global: uma página de fora que abrisse
+    # o export do link compartilhado em série (com a sessão Lax de quem a
+    # visitasse) enfileirava renders e esgotava o pool de threads.
+    doc = criar()
+    tok = run(R.api_carousel_share(doc["id"], app._CarShareBody(enabled=True)))["token"]
+    fake = _render_falso()
+    monkeypatch.setattr(app, "_car_render_module", lambda: fake)
+    fora = types.SimpleNamespace(headers={"sec-fetch-site": site, "sec-fetch-mode": "navigate"})
+    e = http(app.api_carousel_share_export(tok, "zip", "", "", request=fora), 403)
+    assert "própria tela" in e.detail
+    http(app.api_carousel_export(doc["id"], "zip", "", "", request=fora), 403)
+    assert fake.chamadas == []                                    # nenhum render começou
+    # endereço digitado / favorito (none) e navegador sem Sec-Fetch seguem valendo
+    for req in (types.SimpleNamespace(headers={"sec-fetch-site": "none"}),
+                types.SimpleNamespace(headers={})):
+        r = run(app.api_carousel_share_export(tok, "jpg", "", "", request=req))
+        assert isinstance(r, FileResponse)
+        run(r.background())
+
+
 # ── permissões: middleware e router ────────────────────────────────────────
 from starlette.datastructures import QueryParams
 
@@ -613,6 +636,35 @@ def test_middleware_fecha_configuracoes_de_ia_para_a_equipe(path, monkeypatch):
     assert not chegou and resp.status_code == 403
     resp, chegou = _guard(path, "admin", monkeypatch, "POST")
     assert chegou and resp == "OK"
+
+
+@pytest.mark.parametrize("method, path", [
+    ("GET", "/api/social/status"), ("POST", "/api/social/collect"),
+    ("POST", "/api/social/collect-urls"), ("GET", "/api/social/job/abc"),
+    ("GET", "/api/social/datasets"), ("GET", "/api/social/dataset/abc"),
+    ("GET", "/api/social/thumb"), ("GET", "/api/social/media"), ("POST", "/api/social/fetch"),
+    ("POST", "/api/social/export"), ("POST", "/api/social/comments"),
+    ("GET", "/api/social/export-file/x.csv"),
+])
+def test_middleware_fecha_redes_sociais_para_a_equipe_mesmo_com_todos_os_modulos(
+        method, path, monkeypatch):
+    """As rotas /api/social/* não conferem admin sozinhas (`_require_social`):
+    usam a sessão logada do Instagram do dono, e quem fecha é o porteiro.
+    Equipe com TODOS os módulos concedíveis continua barrada."""
+    from contas import modulos as contas_modulos
+    resp, chegou = _guard(path, "public", monkeypatch, method,
+                          modulos=list(contas_modulos.CONCEDIVEIS))
+    assert not chegou and resp.status_code == 403, (method, path)
+    resp, chegou = _guard(path, "admin", monkeypatch, method)
+    assert chegou and resp == "OK"
+
+
+def test_modulo_redes_sociais_e_segunda_tranca_de_api_social():
+    # Sem a linha do porteiro, o catálogo ainda barra (módulo só-admin).
+    from contas import modulos as contas_modulos
+    todos = frozenset(contas_modulos.CONCEDIVEIS)
+    assert contas_modulos.bloqueio("/api/social/collect", todos, False) == "redes-sociais"
+    assert contas_modulos.bloqueio("/api/social/collect", frozenset(), True) is None
 
 
 @pytest.mark.parametrize("path", ["/api/carousel-share/tok", "/api/carousel-share/tok/assets/a.png",

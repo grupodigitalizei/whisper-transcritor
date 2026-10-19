@@ -81,6 +81,8 @@ class Usuario:
 
 _UNICO_ADMIN = "Não é possível remover o único administrador ativo."
 _NAO_ENCONTRADA = "Conta não encontrada."
+_REMOVER_ADMIN = ("Não é possível remover uma conta de administrador. Remova o acesso de "
+                  "administrador antes.")
 
 
 def normaliza_email(email: str) -> str:
@@ -340,7 +342,8 @@ def atualizar(usuario_id: int, *, nome: str | None = None, is_admin: bool | None
     return usuario
 
 
-def definir_senha(usuario_id: int, senha: str) -> None:
+def definir_senha(usuario_id: int, senha: str, *,
+                  sessao_hash: "str | None" = None) -> None:
     """Grava a senha nova. NÃO revoga sessões: quem chama decide quais caem
     (a troca pela própria tela gira a sessão atual; a CLI derruba todas).
 
@@ -350,11 +353,27 @@ def definir_senha(usuario_id: int, senha: str) -> None:
     ainda apagaria a trava de login do e-mail) e os desafios de 2FA pendentes
     (o meio-login de quem passou pela senha antiga). Trocar a senha é, quase
     sempre, reação a "alguém sabe a minha senha".
+
+    `sessao_hash` (a troca pela própria tela): grava só se a conta continua
+    ATIVA e essa sessão continua viva, na mesma transação. O pedido passou pelo
+    porteiro antes de dois scrypt; uma desativação ou um "Encerrar todas" no
+    meio não pode terminar com a senha gravada numa conta desativada nem por
+    uma sessão já derrubada (401). Sem `sessao_hash` (a CLI, o link), grava
+    mesmo em conta desativada: o resgate pelo terminal faz isso de propósito.
     """
     senhas.valida(senha)
     senha_hash = senhas.gerar_hash(senha)
     agora = db.agora()
     with db.write() as c:
+        if sessao_hash is not None:
+            viva = c.execute(
+                "SELECT 1 FROM usuarios u JOIN sessoes s ON s.usuario_id = u.id"
+                " WHERE u.id = ? AND u.ativo = 1 AND s.token_hash = ? AND s.expira_em > ?"
+                " AND (s.revogado_em IS NULL OR s.revogado_em > ?)",
+                (usuario_id, sessao_hash, agora, agora)).fetchone()
+            if viva is None:
+                from .sessoes import SESSAO_CAIU
+                raise ContaErro(SESSAO_CAIU, 401)
         n = c.execute("UPDATE usuarios SET senha_hash = ?, senha_trocada_em = ?, atualizado_em = ?"
                       " WHERE id = ?", (senha_hash, agora, agora, usuario_id)).rowcount
         if n:
@@ -381,6 +400,13 @@ def remover(usuario_id: int, *, por: int | None = None) -> None:
             raise ContaErro("Você não pode remover a sua própria conta.", 400)
         if _seria_o_ultimo_admin_que_entra(c, linha):
             raise ContaErro(_UNICO_ADMIN, 400)
+        if linha["is_admin"]:
+            # Como no GC: conta de administrador não se apaga direto. A
+            # remoção é DELETE com CASCADE, sem volta; um clique errado (ou uma
+            # sessão de admin comprometida, num passo só) sumia com os outros
+            # administradores. Tirar o acesso de admin antes é um passo à parte,
+            # reversível e que fica na auditoria.
+            raise ContaErro(_REMOVER_ADMIN, 400)
         email = linha["email"]
         c.execute("DELETE FROM usuarios WHERE id = ?", (usuario_id,))
     auditoria.registrar("Admin", f"Removeu a conta de {email}",

@@ -628,16 +628,27 @@ def _seletor_de_formato(is_video: bool, quality: str, audio_lang: str | None = N
     return "/".join(saida)
 
 
+def _mesmo_stem(nome: str, stem: str) -> bool:
+    """`nome` é um arquivo DESTE stem (o próprio, ou um parcial do yt-dlp)?
+
+    O outtmpl é `<stem>.%(ext)s`, então tudo que o yt-dlp grava começa com
+    `<stem>.` (`X_1.mp4`, `X_1.f137.mp4.part`, `X_1.temp.mp4`). Casar por
+    SUBSTRING, como era, levava os irmãos de um carrossel: o stem `X_1` está
+    contido em `X_10.jpg`, `X_11.jpg`… (o Instagram aceita até 20 itens)."""
+    return bool(stem) and (nome == stem or nome.startswith(stem + "."))
+
+
 def _cleanup_task_files(prefix: str) -> None:
-    """Best-effort removal of any (partial/.part) files matching `prefix` in
+    """Best-effort removal of any (partial/.part) files of the stem `prefix` in
     UPLOAD_DIR. Called on download error/cancel so aborted writes don't pile up
     (audit finding #5). `prefix` should be the target filename's own stem
     (e.g. os.path.splitext(filename)[0]) — NOT necessarily task_id, since a
     retry reuses the original filename under a brand-new task_id, and yt-dlp's
-    outtmpl is built from the filename, not the task_id."""
+    outtmpl is built from the filename, not the task_id. Casa o stem EXATO
+    (`_mesmo_stem`): um retry que falha no item `X_1` não apaga `X_10`."""
     try:
         for f in os.listdir(UPLOAD_DIR):
-            if prefix in f:
+            if _mesmo_stem(f, prefix):
                 try: os.remove(os.path.join(UPLOAD_DIR, f))
                 except OSError: pass
     except OSError:
@@ -1627,21 +1638,24 @@ async def _lifespan(_app: FastAPI):
         _api_jobs_reconcile_on_boot()
         webhooks.start()
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
-        print(f"[api] webhooks/reconcile não iniciaram: {exc}")
+        print(f"[api] webhooks/reconcile não iniciaram: {exc}", flush=True)
     # Contas: cria/migra o banco e, se ainda não há administrador, diz no
     # terminal como criar o primeiro (não existe cadastro público nem senha
     # gerada no boot — a primeira conta nasce pela CLI).
     try:
         _contas_no_boot()
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
-        print(f"[contas] banco de contas não inicializou: {type(exc).__name__}: {exc}")
+        # flush: com a saída indo para arquivo (nohup, launchd) o stdout tem buffer
+        # de bloco, e esta linha — a que explica por que ninguém consegue entrar —
+        # ficava presa até o processo sair (ver `avisar` em `_contas_no_boot`).
+        print(f"[contas] banco de contas não inicializou: {type(exc).__name__}: {exc}", flush=True)
     # Assinaturas: liga o módulo ao pipeline e sobe o poller de fundo.
     try:
         _configure_subscriptions()
         subscriptions.start_poller()
         storage.configure(em_uso=_active_task_for)
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
-        print(f"[subs] poller não iniciou: {exc}")
+        print(f"[subs] poller não iniciou: {exc}", flush=True)
     # Carrosséis: injeta o pipeline do app e fecha o que ficou pendente no
     # último desligamento (jobs não sobrevivem ao reinício).
     try:
@@ -1651,7 +1665,7 @@ async def _lifespan(_app: FastAPI):
         carousel_store.purge_trash()
         carousel_identities.migrate_embedded()
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
-        print(f"[carrosséis] não inicializou: {type(exc).__name__}")
+        print(f"[carrosséis] não inicializou: {type(exc).__name__}", flush=True)
     # Vídeos salvos: banco SQLite (cria/migra as tabelas), categorias iniciais e
     # o que ficou "processando" no último desligamento vira erro com "Tentar de novo".
     try:
@@ -1661,7 +1675,7 @@ async def _lifespan(_app: FastAPI):
         videos_repo.reset_stale()
         _vs_dispatch()          # retoma a fila que ficou do último desligamento
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
-        print(f"[vídeos salvos] não inicializou: {type(exc).__name__}: {exc}")
+        print(f"[vídeos salvos] não inicializou: {type(exc).__name__}: {exc}", flush=True)
     yield
     subscriptions.stop_poller()
     try:
@@ -2272,15 +2286,34 @@ app.add_middleware(_TetoDeCorpo)
 # Registrado DEPOIS do porteiro de autenticação: no Starlette o último
 # middleware registrado é o mais externo, então estes cabeçalhos valem também
 # para as respostas 401/403/421 que o porteiro devolve sozinho.
+# CSP do app inteiro (as telas de conta e de login têm a delas, mais fechada).
+# Fecha só PARTE da saída: um script injetado em qualquer tela (onde aparece
+# texto de transcrição, nome de mídia, legenda) age com a sessão inteira — o
+# wt_csrf é legível pelo JS de propósito —, e connect-src/form-action barram o
+# fetch/XHR/WebSocket/beacon e o <form> para outro host. NÃO barram tudo: sem
+# default-src/img-src, `new Image().src = 'https://outro/?d=…'` ainda leva o
+# que o script leu, e navegar a aba (`location.href = …`) nenhuma CSP impede.
+# Isto é defesa em profundidade, não contenção: o que segura XSS aqui é o
+# escape na saída. script/style/img continuam livres porque o layout usa
+# onclick/style inline em dezenas de lugares, a referência da API carrega o
+# Swagger de CDN e as miniaturas vêm de fora — fechar img-src (e script-src
+# sem 'unsafe-inline', como o GC) exige medir tela por tela antes.
+_CSP_GLOBAL = ("connect-src 'self'; object-src 'none'; base-uri 'none'; "
+               "form-action 'self'; frame-ancestors 'self'")
+
 @app.middleware("http")
 async def _cabecalhos_de_seguranca(request: Request, call_next):
     """Em toda resposta: nosniff (o navegador nunca "adivinha" HTML/SVG num
-    arquivo servido por tipo genérico) e SAMEORIGIN (as telas não podem ser
-    embutidas por outro site para clickjacking). Rotas que já definem o próprio
+    arquivo servido por tipo genérico), SAMEORIGIN (as telas não podem ser
+    embutidas por outro site para clickjacking), Referrer-Policy same-origin
+    (o endereço das telas, com ids e tokens de compartilhamento, não vaza no
+    Referer para fora) e a CSP global acima. Rotas que já definem o próprio
     valor mantêm o delas."""
     resp = await call_next(request)
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    resp.headers.setdefault("Content-Security-Policy", _CSP_GLOBAL)
     return resp
 
 
@@ -2428,6 +2461,11 @@ def _registrar_pagina(pid: str, rota: str):
     async def _pagina(request: Request):
         resp = _render_page(pid, _role_of(request), **_conta_do_request(request))
         if pid in _PAGINAS_DE_CONTA:
+            # no-store, não só no-cache: Minha conta mostra o segredo do 2FA e
+            # os códigos de recuperação. Página no-store não volta pelo cache
+            # de voltar/avançar depois do logout (o conta.js também limpa no
+            # pagehide, para o navegador que guardar mesmo assim).
+            resp.headers["Cache-Control"] = "no-store"
             resp.headers["Content-Security-Policy"] = _CSP_TELAS_DE_CONTA
             resp.headers["Referrer-Policy"] = "same-origin"
             resp.headers["X-Frame-Options"] = "DENY"
@@ -3297,7 +3335,8 @@ def _so_navegacao_da_casa(request: Request) -> None:
     """Recusa o GET de download pesado que veio de OUTRO site.
 
     Os ZIPs por GET (`download-all`, `download-media-full`,
-    `download-with-original`, `kb/zip`) são disparáveis por um link ou um
+    `download-with-original`, `kb/zip`) e a exportação de carrossel (render no
+    Ego Browser, `/api/carousel/{cid}/export` e `/api/carousel-share/{token}/export`) são disparáveis por um link ou um
     `location.href` de qualquer página: o cookie de sessão é SameSite=Lax e
     vai junto numa navegação de topo, e o porteiro só confere Origin/CSRF em
     POST/PUT/PATCH/DELETE. A resposta é um anexo, então a página do atacante
@@ -4575,24 +4614,47 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None,
         # limpeza de sidecars em _cleanup_social_sidecars sabe desmontar).
         base = re.sub(r"_\d+$", "", os.path.splitext(existing_filename)[0]) if existing_filename \
                else f"{task_id[:8]}_social"
+        # Retry de UM item de carrossel (`X_k`): refaz só esse item. Antes o
+        # laço gravava X_1..X_N por cima — conteúdo, nome, grupo e pasta dos
+        # irmãos —, e quem tinha acesso só ao item público (a equipe) alterava
+        # os irmãos privados do mesmo post.
+        m_item = re.match(r"^.+_(\d+)$", os.path.splitext(existing_filename)[0]) \
+                 if existing_filename else None
+        so_item = int(m_item.group(1)) if m_item else None
+        if so_item is not None:
+            if not 1 <= so_item <= len(origens):
+                raise RuntimeError(f"o post não tem mais o item {so_item}")
+            escolhidos = [(so_item, origens[so_item - 1])]
+        else:
+            escolhidos = list(enumerate(origens, 1))
+        carrossel = so_item is not None or len(origens) > 1
         titulo_post = _nome_com_origem(res.get("title") or "", url) or base
+        # A visibilidade ATUAL da entrada provisória, não a do kickoff: o admin
+        # pode ter tornado o item privado enquanto ele baixava, e os nomes
+        # finais nasciam com a de antes (pública, se a equipe enviou) — e a
+        # provisória, a única privada, saía do catálogo logo abaixo.
+        vis_final = _visibility_for_file(prov)
         # Capa/legendas/metadados são do POST, então ficam sob a base — num
-        # carrossel os 8 arquivos compartilham os mesmos extras.
-        _guardar_extras(base, res.get("extras"))
+        # carrossel os 8 arquivos compartilham os mesmos extras. Num retry de
+        # um item só, os extras do post (que são dos irmãos também) ficam.
+        if so_item is None:
+            _guardar_extras(base, res.get("extras"))
         finais = []
-        for i, src in enumerate(origens, 1):
+        for i, src in escolhidos:
             ext = os.path.splitext(src)[1].lower() or (".mp3" if audio_only else ".mp4")
-            fn = f"{base}{ext}" if len(origens) == 1 else f"{base}_{i}{ext}"
+            fn = f"{base}_{i}{ext}" if carrossel else f"{base}{ext}"
             os.replace(src, os.path.join(UPLOAD_DIR, fn))
-            rotulo = titulo_post if len(origens) == 1 else f"{titulo_post} ({i}/{len(origens)})"
-            _mark_pending_visibility(fn, visibility)
+            rotulo = titulo_post if not carrossel else f"{titulo_post} ({i}/{len(origens)})"
+            _mark_pending_visibility(fn, vis_final)
             # Vários arquivos do mesmo post andam juntos na Biblioteca: o grupo
             # é o que faz as 8 fotos de um carrossel aparecerem como um item só.
+            # Num retry de um item, o grupo é o que ele já tinha.
+            novo_grupo = len(origens) > 1 and so_item is None
             _save_media(fn, f"{rotulo}{ext}", url=url, is_transcribed=False,
                         status="done", force_name=True,
-                        group=(base if len(origens) > 1 else group),
-                        group_name=(titulo_post if len(origens) > 1 else group_name),
-                        group_index=(i if len(origens) > 1 else group_index))
+                        group=(base if novo_grupo else group),
+                        group_name=(titulo_post if novo_grupo else group_name),
+                        group_index=(i if novo_grupo else group_index))
             finais.append(fn)
 
         # A entrada provisória só sai depois de os arquivos reais estarem no
@@ -4612,7 +4674,9 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None,
         _set_task(task_id, status="done", progress=100, phase="done", phase_progress=100,
                   name=nome_tarefa, filename=finais[0], files=finais)
     except Exception as e:
-        _cleanup_task_files(os.path.splitext(state["filename"])[0])
+        # Sem _cleanup_task_files aqui: o download vai para `tmpdir` (apagado
+        # no finally), então no UPLOAD_DIR não há parcial deste pedido — só o
+        # arquivo BOM do item num retry, que a limpeza apagava junto.
         _save_media(state["filename"], "Erro no Download", url=url, is_transcribed=False, status="error")
         _set_task(task_id, status="error", progress=0, phase="error",
                   name="Erro no Download", error=str(e), filename=state["filename"])
@@ -4756,7 +4820,7 @@ def _kickoff_url_transcription(url: str, model: str, language: str, task: str,
             # a partir do filename, que num retry é reaproveitado sob um task_id novo.
             search_prefix = os.path.splitext(filename)[0]
             for f in os.listdir(UPLOAD_DIR):
-                if search_prefix in f:
+                if _mesmo_stem(f, search_prefix) and not f.endswith(".part"):
                     final_path = os.path.join(UPLOAD_DIR, f)
                     break
 
@@ -5454,6 +5518,9 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
                     url, base_sem_ext,
                     on_progress=lambda pct: _set_task(task_id, phase="download",
                                                       phase_progress=pct, progress=pct))
+            # A visibilidade ATUAL da provisória (o admin pode tê-la tornado
+            # privada durante o download), lida antes de ela sair do catálogo.
+            vis_final = _visibility_for_file(filename)
             # O nome final carrega a extensão real descoberta no conteúdo, então
             # a entrada provisória (…​.img) precisa sair do catálogo.
             _remove_media_entry(filename)
@@ -5462,7 +5529,7 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
             nomes = []
             for i, (caminho, _tam) in enumerate(baixadas, 1):
                 fn = os.path.basename(caminho)
-                _mark_pending_visibility(fn, visibility)
+                _mark_pending_visibility(fn, vis_final)
                 rotulo = titulo_base if len(baixadas) == 1 else f"{titulo_base} ({i}/{len(baixadas)})"
                 _save_media(fn, rotulo, url=url, is_transcribed=False, status="done",
                             group=(task_id if len(baixadas) > 1 else group),
@@ -5565,7 +5632,7 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
             # a partir do filename, que num retry é reaproveitado sob um task_id novo.
             search_prefix = os.path.splitext(filename)[0]
             for f in os.listdir(UPLOAD_DIR):
-                if search_prefix in f:
+                if _mesmo_stem(f, search_prefix) and not f.endswith(".part"):
                     actual_path = os.path.join(UPLOAD_DIR, f)
                     filename = f
                     break
@@ -7929,7 +7996,12 @@ async def _car_export_response(cid: str, doc: dict, fmt: str, ratio: str, slide:
 
 
 @_car_router.get("/{cid}/export")
-async def api_carousel_export(cid: str, fmt: str = "zip", format: str = "", slide: str = ""):
+async def api_carousel_export(cid: str, fmt: str = "zip", format: str = "", slide: str = "",
+                              *, request: Request):
+    # Render no Ego Browser, serializado por um lock global: o mesmo GET pesado
+    # dos ZIPs, disparável por navegação vinda de outro site (ver
+    # `_so_navegacao_da_casa`).
+    _so_navegacao_da_casa(request)
     doc = _car_doc(cid)
     return await _car_export_response(cid, doc, fmt, format, slide)
 
@@ -7990,7 +8062,12 @@ async def api_carousel_share_asset(token: str, name: str):
 
 
 @_car_share_router.get("/{token}/export")
-async def api_carousel_share_export(token: str, fmt: str = "zip", format: str = "", slide: str = ""):
+async def api_carousel_share_export(token: str, fmt: str = "zip", format: str = "",
+                                    slide: str = "", *, request: Request):
+    # O token de compartilhamento circula fora da equipe: sem esta guarda, uma
+    # página de fora abria este GET em série com a sessão de quem a visitasse,
+    # e cada abertura era um render completo na fila do lock global.
+    _so_navegacao_da_casa(request)
     doc = _car_shared(token)
     return await _car_export_response(doc["id"], doc, fmt, format, slide)
 
@@ -9660,6 +9737,24 @@ async def _auditar_integracao(request: Request, texto: str) -> None:
                             ip=contas_rotas.ip_de(request),
                             user_agent=request.headers.get("user-agent"))
 
+_MSG_INTEG_PRECISA_2FA = ("Ative a verificação em duas etapas em Minha conta para criar chaves "
+                          "de API e mudar o webhook — o acesso volta na mesma sessão.")
+
+def _exigir_2fa_integracao(request: Request) -> None:
+    """409 para admin sem 2FA nas rotas que EMITEM credencial ou mudam o destino
+    dos dados (criar chave, salvar webhook, gerar o segredo dele).
+
+    A chave de API vale como administrador e não cai com troca de senha nem
+    com o 2FA ligado depois: quem entrasse com a senha do admin antes de o
+    dono ativar o 2FA (o estado logo depois de `criar-admin`) deixava uma porta
+    permanente. Mesma exigência e mesmo 409 de Admin > Usuários (GC: toda rota
+    de administrador). Revogar chave e ler a tela continuam livres: tirar
+    acesso nunca pode depender do 2FA."""
+    from contas import dois_fatores as _df
+    usuario = getattr(request.state, "usuario", None)
+    if usuario is not None and _df.exige_2fa(usuario):
+        raise HTTPException(409, _MSG_INTEG_PRECISA_2FA)
+
 @app.get("/api/integracoes/info")
 async def api_integracoes_info(request: Request):
     _require_admin(request)
@@ -9684,6 +9779,7 @@ async def api_integracoes_chaves_criar(request: Request, name: str = Form(...),
                                        description: str = Form("")):
     """Cria a chave. O texto dela só existe nesta resposta (mostrar uma vez)."""
     _require_admin(request)
+    _exigir_2fa_integracao(request)
     try:
         rec, chave = apikeys.create_key(name, description)
     except ValueError as exc:
@@ -9711,6 +9807,7 @@ async def api_integracoes_webhook_salvar(request: Request):
     """Salva só os campos enviados. Campo vazio limpa (por isso lê o form cru:
     o FastAPI trocaria "" por None, que significaria "não mexer")."""
     _require_admin(request)
+    _exigir_2fa_integracao(request)
     form = await request.form()
     kw = {}
     try:
@@ -9732,6 +9829,7 @@ async def api_integracoes_webhook_salvar(request: Request):
 async def api_integracoes_webhook_segredo(request: Request):
     """Gera (ou rotaciona) o segredo. Aparece uma única vez, nesta resposta."""
     _require_admin(request)
+    _exigir_2fa_integracao(request)
     segredo = webhooks.rotate_secret()
     await _auditar_integracao(request, "Gerou um novo segredo do webhook")
     return JSONResponse({"secret": segredo, "hint": webhooks.secret_hint(segredo),

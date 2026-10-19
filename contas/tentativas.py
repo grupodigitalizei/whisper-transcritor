@@ -7,8 +7,9 @@ simples fato de ter entrado. O custo conhecido (quem sabe o e-mail de alguém
 consegue trancá-lo por 15 min) está registrado no plano; o resgate é o link de
 recuperação pela CLI.
 
-Por que por e-mail e não por IP: atrás do Tailscale Funnel todo pedido chega
-como 127.0.0.1, então "por IP" seria uma trava global — um chute qualquer
+Por que por e-mail e não por IP: o IP que o app vê vem do X-Forwarded-For e
+é forjável por quem fala direto com 127.0.0.1 (ver `rotas.ip_de`); sem ele,
+tudo seria 127.0.0.1 e "por IP" viraria uma trava global — um chute qualquer
 trancaria a equipe inteira.
 
 A contagem mora no banco (e não em memória) pelo mesmo motivo do GC: o
@@ -105,6 +106,20 @@ def anular(tentativa_id: "int | None") -> None:
         return
     with db.write() as c:
         c.execute("DELETE FROM tentativas_login WHERE id = ?", (int(tentativa_id),))
+
+
+def soltar(email: str) -> int:
+    """Apaga as falhas contadas contra este e-mail (solta a trava). Devolve quantas.
+
+    Só para caminhos em que alguém PROVOU que é da conta por fora do login: o
+    link de recuperação (que já faz o mesmo DELETE na transação da troca) e os
+    comandos de resgate da CLI, rodados por quem tem o terminal do servidor.
+    Sem isto, `definir-senha` e `desligar-2fa` resgatavam a conta e a pessoa
+    continuava recebendo 429 por até 15 minutos.
+    """
+    with db.write() as c:
+        return c.execute("DELETE FROM tentativas_login WHERE email = ?",
+                         (chave_email(email),)).rowcount
 
 
 def _janela_s() -> int:

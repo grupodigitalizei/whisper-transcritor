@@ -15,7 +15,8 @@
 //  3. Os códigos de recuperação aparecem UMA vez (o servidor guarda só o hash).
 //     A tela diz isso com todas as letras e oferece copiar e baixar ali mesmo.
 // O segredo e os códigos nunca vão para console, localStorage, sessionStorage
-// ou URL, e saem do DOM quando a etapa fecha: valem sozinhos como credencial.
+// ou URL, e saem do DOM quando a etapa fecha ou a página sai da tela
+// (`_contaLimparAoSair`): valem sozinhos como credencial.
 //
 // Nomes de topo terminam em "Conta"/começam com "_conta": common.js e esta
 // página dividem o escopo global (tests/test_paginas.py barra repetição).
@@ -187,12 +188,19 @@ async function carregarConta() {
 }
 
 // Relê sem mexer no que a pessoa está digitando (nome, etapas abertas).
+// O nome conta como "digitando" com o foco nele OU com um valor diferente do
+// salvo: quem edita o Nome, não clica em "Salvar nome" e vai trocar a senha
+// tira o foco do campo — e a releitura apagava o que ela digitou, sem aviso.
 async function _contaRecarregar() {
   const r = await _contaApi('/api/conta');
   if (!r.ok) return;
-  const nomeDigitado = _contaEl('ct-nome') && document.activeElement === _contaEl('ct-nome');
+  const campo = _contaEl('ct-nome');
+  const salvo = (_conta && _conta.usuario && _conta.usuario.nome) || '';
+  const digitado = campo ? campo.value : '';
+  const editado = !!campo && (document.activeElement === campo || digitado !== salvo);
   _conta = r.data;
-  if (!nomeDigitado) _contaRenderPerfil();
+  _contaRenderPerfil();
+  if (editado) campo.value = digitado;
   _contaRender2fa();
   _contaRenderSessoes();
 }
@@ -324,8 +332,12 @@ function _contaRender2fa() {
   const rest = _contaEl('ct-2fa-restantes');
   if (ligado) {
     const n = Number(s.codigos_restantes || 0);
+    // Zero é outro caso: já acabou — perdeu o telefone agora, fica trancada.
+    const aviso = n === 0
+      ? 'nenhum código sobrando. Gere uma lista nova agora: sem ela, perder o telefone tranca a conta.'
+      : (n <= 2 ? 'poucos códigos. Gere uma lista nova antes de acabar.' : '');
     rest.innerHTML = `Códigos de recuperação restantes: <strong>${esc(String(n))}</strong>`
-      + (n <= 2 ? ' — <span style="color:var(--warn-fg)">poucos códigos. Gere uma lista nova antes de acabar.</span>' : '');
+      + (aviso ? ` — <span style="color:var(--warn-fg)">${aviso}</span>` : '');
     rest.hidden = false;
   } else {
     rest.hidden = true;
@@ -345,7 +357,10 @@ function pedirSenha2faConta(acao) {
   const p = _CONTA_PEDIDOS[acao];
   if (!p || _contaOcupado) return;
   _contaPedido = acao;
-  const admin = !!(_conta && _conta.usuario && _conta.usuario.is_admin);
+  // Só quando a regra está ligada no servidor (WHISPER_2FA_ADMIN): com ela
+  // desligada, o admin sem 2FA não perde nada, e a frase seria falsa.
+  const admin = !!(_conta && _conta.usuario && _conta.usuario.is_admin
+    && _contaSeg().admin_exige !== false);
   _contaEl('ct-2fa-senha-titulo').textContent = p.titulo;
   _contaEl('ct-2fa-senha-desc').textContent = p.descricao + (admin && p.descricaoAdmin ? p.descricaoAdmin : '');
   const btn = _contaEl('ct-2fa-senha-btn');
@@ -672,6 +687,25 @@ async function encerrarOutrasSessoesConta() {
   // ao título da seção, como encerrarSessaoConta, em vez de deixá-lo no <body>.
   const titulo = _contaEl('ct-sessoes-titulo');
   if (titulo) { titulo.setAttribute('tabindex', '-1'); titulo.focus(); }
+}
+
+// Ao sair da página (menu, Sair, fechar a aba), tudo que é credencial sai do
+// DOM e da memória: o segredo e o QR do cadastro, a lista de códigos e o que
+// estiver nos campos de senha. Sem isto, a página ia inteira para o cache de
+// voltar/avançar e quem apertasse Voltar depois do logout, num computador
+// compartilhado, via os códigos na tela. A página volta do cache? Recarrega:
+// com a sessão encerrada, o servidor manda para o login.
+function _contaLimparAoSair() {
+  try { _contaFecharCodigos(); } catch { /* elemento ausente: nada a limpar */ }
+  try { _contaFecharCadastro(); } catch { /* idem */ }
+  document.querySelectorAll('.ct-input-senha').forEach(c => { c.value = ''; });
+  _contaOcultarSenhas();
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', _contaLimparAoSair);
+  window.addEventListener('pageshow', (ev) => {
+    if (ev && ev.persisted) { try { window.location.reload(); } catch { /* fica limpo */ } }
+  });
 }
 
 PAGE_INIT = async () => {

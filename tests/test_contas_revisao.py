@@ -66,6 +66,13 @@ def test_redefinir_pelo_link_mata_o_desafio_aberto_com_a_senha_antiga():
         df.desafio_resolver(desafio, _errado(seg))       # e errou um código
     tok = tokens.criar(u.id)
     assert tokens.redefinir_com_token(tok, NOVA) == u.id  # a dona redefine pelo link
+    # A primeira linha de defesa é o próprio desafio morto no banco (a
+    # segunda, `senha_trocada_em`, tem teste à parte): sem conferir a linha, o
+    # UPDATE de `redefinir_com_token` podia sumir com este teste verde.
+    with db.read() as c:
+        usado = c.execute("SELECT usado_em FROM desafios_2fa WHERE usuario_id = ?",
+                          (u.id,)).fetchone()[0]
+    assert usado is not None
     with pytest.raises(ContaErro) as e:
         df.desafio_resolver(desafio, _cod(seg))          # nem com o código certo
     assert e.value.status == 401
@@ -368,7 +375,8 @@ def test_girar_da_folga_so_ao_token_do_pedido(monkeypatch):
     assert sessoes.validar(atual) is not None          # pedidos já em voo não levam 401
     assert sessoes.validar(outra) is None              # a outra sessão cai na hora
     assert [s["id"] for s in sessoes.listar(u.id)] == [sessoes.sha(token)[:16]]
-    _relogio(monkeypatch, sessoes.FOLGA_GIRAR_S + 1)
+    # 16 s FIXOS (não `FOLGA_GIRAR_S + 1`, que aceitaria qualquer folga)
+    _relogio(monkeypatch, 16)
     assert sessoes.validar(atual) is None              # passou a folga, morreu
     assert sessoes.validar(token) is not None
 
@@ -403,3 +411,37 @@ def test_girar_nao_mexe_nas_sessoes_de_outra_conta():
     sessoes.girar(a.id, motivo="2fa")
     assert sessoes.validar(sb1) is not None and sessoes.validar(sb2) is not None
     assert len(sessoes.listar(b.id)) == 2
+
+
+# ── rodada 5: folga do girar no logout e no /api/auth/csrf ──────────────────
+def test_sair_com_o_token_novo_corta_a_folga_do_velho():
+    # Troca a senha por desconfiança e clica em Sair: o cookie velho (talvez
+    # copiado) não pode seguir lendo pelo resto da folga.
+    u = usuarios.criar("sai-depois@teste.local")
+    velho, _ = sessoes.abrir(u.id)
+    novo, _ = sessoes.girar(u.id, motivo="senha", token_atual_hash=sessoes.sha(velho))
+    assert sessoes.validar(velho) is not None              # na folga
+    sessoes.encerrar(novo, "logout")
+    assert sessoes.validar(novo) is None
+    assert sessoes.validar(velho) is None
+
+
+def test_sair_nao_mexe_na_folga_de_outra_conta():
+    a = usuarios.criar("folga-a@teste.local")
+    b = usuarios.criar("folga-b@teste.local")
+    velho_b, _ = sessoes.abrir(b.id)
+    sessoes.girar(b.id, motivo="senha", token_atual_hash=sessoes.sha(velho_b))
+    sa, _ = sessoes.abrir(a.id)
+    sessoes.encerrar(sa, "logout")
+    assert sessoes.validar(velho_b) is not None
+
+
+def test_renovar_csrf_de_sessao_na_folga_nao_devolve_valor():
+    # Antes devolvia um CSRF que não foi gravado em sessão nenhuma; a rota o
+    # punha no cookie e podia apagar o CSRF bom da sessão nova.
+    u = usuarios.criar("csrf-folga@teste.local")
+    velho, _ = sessoes.abrir(u.id)
+    novo, csrf_novo = sessoes.girar(u.id, motivo="2fa", token_atual_hash=sessoes.sha(velho))
+    assert sessoes.renovar_csrf(sessoes.sha(velho)) is None
+    assert sessoes.csrf_confere(sessoes.validar(novo), csrf_novo) is True
+    assert sessoes.renovar_csrf(sessoes.sha(novo))          # a sessão ativa renova normalmente

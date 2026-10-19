@@ -12,9 +12,10 @@ cabeçalho `X-WT-CSRF`; quem decide é a comparação com o hash da sessão. É 
 forte que o double-submit puro do GC, que confia em que ninguém consiga
 plantar um cookie no domínio.
 
-Sessão NÃO é presa ao IP: atrás do Tailscale Funnel toda requisição chega
-como 127.0.0.1, e a checagem passaria sempre — dando a impressão de uma
-proteção que não existe (o mesmo engano que o GC documenta em `ip_cliente`).
+Sessão NÃO é presa ao IP: o IP que o app vê vem do X-Forwarded-For, que
+qualquer cliente que fale direto com 127.0.0.1 forja (ver `rotas.ip_de`) — a
+checagem daria a impressão de uma proteção que não existe (o mesmo engano que
+o GC documenta em `ip_cliente`).
 O IP fica gravado só para a pessoa reconhecer o aparelho na lista.
 """
 from __future__ import annotations
@@ -80,6 +81,9 @@ def _token_ok(token) -> bool:
 
 # Recusa de `abrir` quando a conta mudou durante o login (ver abaixo).
 CONTA_MUDOU = "A conta mudou enquanto você entrava. Entre de novo."
+# Recusa de `girar` (e da troca de senha) quando a sessão de origem caiu ou a
+# conta foi desativada enquanto o pedido rodava.
+SESSAO_CAIU = "Sua sessão foi encerrada enquanto o pedido rodava. Entre de novo."
 
 
 def abrir(usuario_id: int, *, ip: str | None = None,
@@ -191,22 +195,40 @@ def csrf_confere(sessao: Sessao, enviado: str | None) -> bool:
     return hmac.compare_digest(calculado.encode(), str(sessao.csrf_hash).encode())
 
 
-def renovar_csrf(token_hash: str) -> str:
-    """CSRF novo para a sessão; grava o hash e devolve o valor em claro (para o cookie)."""
+def renovar_csrf(token_hash: str) -> "str | None":
+    """CSRF novo para a sessão; grava o hash e devolve o valor em claro (para o cookie).
+
+    None quando nada foi gravado: a sessão já não está ativa (a que ficou na
+    folga do `girar`, ou revogada entre o porteiro e aqui). Devolver o valor
+    mesmo assim punha no cookie um CSRF que não vale para sessão nenhuma — e,
+    se essa resposta chegasse depois dos cookies do `girar`, apagava o CSRF
+    BOM da sessão nova.
+    """
     csrf = secrets.token_urlsafe(24)
     with db.write() as c:
-        c.execute("UPDATE sessoes SET csrf_hash = ? WHERE token_hash = ? AND revogado_em IS NULL",
-                  (sha(csrf), token_hash))
-    return csrf
+        n = c.execute("UPDATE sessoes SET csrf_hash = ? WHERE token_hash = ?"
+                      " AND revogado_em IS NULL AND expira_em > ?",
+                      (sha(csrf), token_hash, db.agora())).rowcount
+    return csrf if n else None
 
 
 def encerrar(token: str | None, motivo: str = "logout") -> None:
+    """Encerra a sessão deste token (o "Sair").
+
+    Corta também a folga do `girar` da mesma pessoa: quem troca a senha por
+    desconfiança e clica em Sair logo depois não pode deixar o cookie VELHO
+    (o que talvez esteja copiado) lendo por mais alguns segundos.
+    """
     if not _token_ok(token):
         return
     agora = db.agora()
+    th = sha(token)
     with db.write() as c:
+        linha = c.execute("SELECT usuario_id FROM sessoes WHERE token_hash = ?", (th,)).fetchone()
         c.execute("UPDATE sessoes SET revogado_em = ?, motivo_revogacao = ?"
-                  " WHERE token_hash = ? AND " + _VIVA, (agora, motivo, sha(token), agora))
+                  " WHERE token_hash = ? AND " + _VIVA, (agora, motivo, th, agora))
+        if linha is not None:
+            cortar_folga(c, linha[0], agora)
 
 
 def encerrar_por_id(usuario_id: int, sessao_id: str, motivo: str = "manual") -> bool:
@@ -278,6 +300,14 @@ def girar(usuario_id: int, *, motivo: str, ip: str | None = None,
     `token_atual_hash` (o da sessão de onde o pedido veio) ganha a folga de
     `FOLGA_GIRAR_S`: revogado com `revogado_em` no futuro, para os pedidos que
     já saíram com o cookie velho não voltarem 401 (ver a constante).
+
+    Como em `abrir`, a conta é relida na MESMA transação do INSERT: precisa
+    estar ATIVA e, com `token_atual_hash`, a sessão de origem precisa estar
+    viva. O pedido que gira (troca de senha, 2FA) passou pelo porteiro antes
+    de dois scrypt; uma desativação ou um "Encerrar todas" no meio já passou
+    pela revogação, e a sessão nascida aqui depois sobreviveria — 30 dias
+    valendo na reativação, ou a sessão que a dona/o admin acabou de derrubar
+    voltando com outro token. Recusa com 401 (`SESSAO_CAIU`).
     """
     token = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(24)
@@ -285,6 +315,14 @@ def girar(usuario_id: int, *, motivo: str, ip: str | None = None,
     expira = agora + config().sessao_dias * 86400
     th = sha(token)
     with db.write() as c:
+        if c.execute("SELECT 1 FROM usuarios WHERE id = ? AND ativo = 1",
+                     (usuario_id,)).fetchone() is None:
+            raise ContaErro(SESSAO_CAIU, 401)
+        if token_atual_hash and c.execute(
+                "SELECT 1 FROM sessoes WHERE token_hash = ? AND usuario_id = ?"
+                " AND expira_em > ? AND " + _VIVA,
+                (token_atual_hash, usuario_id, agora, agora)).fetchone() is None:
+            raise ContaErro(SESSAO_CAIU, 401)
         c.execute("UPDATE sessoes SET revogado_em = ?, motivo_revogacao = ?"
                   " WHERE usuario_id = ? AND " + _VIVA, (agora, motivo, usuario_id, agora))
         if token_atual_hash:

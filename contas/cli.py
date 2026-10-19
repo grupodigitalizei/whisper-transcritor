@@ -174,7 +174,7 @@ def promover(args) -> None:
 
 
 def definir_senha(args) -> None:
-    from contas import auditoria, sessoes, usuarios
+    from contas import auditoria, sessoes, tentativas, usuarios
     u = _conta(args.email)
     print(f"Definindo a senha de {u.nome or u.email} <{u.email}>")
     senha = _ler_senha(args)
@@ -182,6 +182,9 @@ def definir_senha(args) -> None:
     # Trocar a senha derruba as sessões: se a troca é por suspeita, sessões
     # antigas vivas anulariam a troca.
     n = sessoes.encerrar_todas(u.id, motivo="senha")
+    # Resgate: solta a trava do e-mail, como o link de recuperação faz. Sem
+    # isto, a pessoa trancada por senhas erradas levava 429 com a senha nova.
+    tentativas.soltar(u.email)
     auditoria.registrar("Admin", f"Definiu a senha de {u.email} pelo terminal",
                         alvo_id=u.id)
     if not u.ativo:
@@ -212,6 +215,15 @@ def link_recuperacao(args) -> None:
     if not u.ativo:
         raise SystemExit(f"A conta {u.email} está desativada. Ative antes: "
                          f"./venv/bin/python -m contas.cli ativar {_q(u.email)}")
+    if not u.tem_senha:
+        # Quem ainda não criou a senha recebe CONVITE, como no "esqueci" da
+        # tela: um link de recuperação (30 min) mataria o convite (72 h) e não
+        # mexeria na tabela de convites — a tela de Usuários seguia dizendo
+        # "Enviado" sem nenhum link valendo, e o admin não sabia que precisava
+        # reenviar.
+        raise SystemExit(f"{u.email} ainda não criou a senha: o caminho é o convite. "
+                         f"./venv/bin/python -m contas.cli convite {_q(u.email)} "
+                         "(com --enviar para mandar por e-mail)")
     minutos = contas.config().reset_minutos
     _avisar_public_url()
 
@@ -363,12 +375,15 @@ def desligar_2fa(args) -> None:
     sessões continuam como estavam; a pessoa entra só com a senha e cadastra
     o aparelho novo em Minha conta.
     """
-    from contas import auditoria, dois_fatores
+    from contas import auditoria, dois_fatores, tentativas
     u = _conta(args.email)
     if not (u.totp_ativo or u.totp_pendente):
         print(f"{u.email} não tem verificação em duas etapas ligada.")
         return
     dois_fatores.desligar(u.id)
+    # Quem perdeu o telefone costuma ter se trancado errando códigos (que
+    # contam na trava do e-mail): o resgate solta a trava também.
+    tentativas.soltar(u.email)
     auditoria.registrar("Admin",
                         f"Desligou a verificação em duas etapas de {u.email} pelo terminal",
                         alvo_id=u.id)

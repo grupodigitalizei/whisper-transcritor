@@ -493,3 +493,53 @@ def test_comandos_sugeridos_poem_o_email_entre_aspas(monkeypatch, tmp_path):
                        cwd=tmp_path, capture_output=True, text=True, timeout=10)
     assert r.stdout.strip().splitlines()[-1] == perigoso, r.stdout
     assert not (tmp_path / "pwn").exists()
+
+
+def _trancar(email):
+    from contas import acesso, config as _cfg, tentativas
+    for _ in range(_cfg().login_max_tentativas):
+        with pytest.raises(Exception):
+            acesso.autenticar(email, "senha-errada-qualquer")
+    assert tentativas.travado(email)
+
+
+def test_definir_senha_pela_cli_solta_a_trava(monkeypatch):
+    # Resgate pelo terminal: a pessoa trancada por senhas erradas entra com a
+    # senha nova na hora, sem esperar os 15 minutos.
+    from contas import acesso, tentativas
+    _stdin(monkeypatch, SENHA + "\n")
+    _rodar(["criar-admin", "trancado@teste.local", "--senha-stdin"])
+    _trancar("trancado@teste.local")
+    nova = "senha-nova-da-cli-456789"
+    _stdin(monkeypatch, nova + "\n")
+    _rodar(["definir-senha", "trancado@teste.local", "--senha-stdin"])
+    assert not tentativas.travado("trancado@teste.local")
+    assert acesso.autenticar("trancado@teste.local", nova).email == "trancado@teste.local"
+
+
+def test_desligar_2fa_pela_cli_solta_a_trava():
+    from contas import config as _cfg, tentativas, totp
+    u = usuarios.criar("errou-codigos@teste.local")
+    assert dois_fatores.confirmar(u.id, totp.codigo_atual(dois_fatores.iniciar(u.id)))
+    for _ in range(_cfg().login_max_tentativas):
+        tentativas.registrar_falha(u.email)
+    assert tentativas.travado(u.email)
+    _rodar(["desligar-2fa", u.email])
+    assert not tentativas.travado(u.email)
+
+
+# ── rodada 5: link-recuperacao não mata o convite de quem não tem senha ────
+@pytest.mark.parametrize("enviar", [False, True])
+def test_link_recuperacao_de_convidado_manda_para_o_convite(monkeypatch, enviar):
+    monkeypatch.setenv("RESEND_API_KEY", "re_chave_da_cli")
+    monkeypatch.setenv("EMAIL_FROM", "Transcritor <nao-responda@dominio.org>")
+    monkeypatch.setenv("PUBLIC_URL", "https://mac.tailnet.ts.net")
+    monkeypatch.setattr(requests, "post", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("não devia mandar e-mail")))
+    u = usuarios.criar("convidado-cli@teste.local")
+    convite = tokens.criar(u.id, "convite")
+    msg = _falha(["link-recuperacao", "convidado-cli@teste.local"] + (["--enviar"] if enviar else []))
+    assert "contas.cli convite" in msg
+    assert tokens.contar_links_vivos(u.id, "convite") == 1          # o convite segue vivo
+    assert tokens.contar_links_vivos(u.id, "recuperacao") == 0
+    assert tokens.redefinir_com_token(convite, "senha-nova-123456") == u.id

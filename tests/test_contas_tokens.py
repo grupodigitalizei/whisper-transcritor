@@ -156,14 +156,35 @@ def test_conta_desativada_nao_redefine_nem_destranca():
     # desativar não troca a senha nem apaga as falhas de login do e-mail.
     from contas import tentativas
     u = _u(senha="senha-antiga-do-teste")
-    usuarios.atualizar(u.id, ativo=False)
-    tok = tokens.criar(u.id)                      # criado DEPOIS de desativar
+    tok = tokens.criar(u.id)
+    # Um link que escapou da limpeza do desativar (gravado direto: `criar` já
+    # recusa conta desativada, ver o teste abaixo).
+    with db.write() as c:
+        c.execute("UPDATE usuarios SET ativo = 0 WHERE id = ?", (u.id,))
     tentativas.registrar_falha(u.email)
     assert tokens.redefinir_com_token(tok, NOVA) is None
     assert senhas.confere(usuarios.linha_por_email(u.email)["senha_hash"], "senha-antiga-do-teste")
     with db.read() as c:
         assert c.execute("SELECT COUNT(*) FROM tentativas_login WHERE email = ?",
                          (u.email,)).fetchone()[0] == 1
+
+
+def test_criar_recusa_conta_desativada_na_mesma_transacao():
+    # A desativação pode cair entre o "ativo?" de quem chama e o token: a
+    # limpeza dela rodava antes de o token existir, e ele ficava vivo esperando
+    # a reativação. O INSERT só entra com a conta ativa.
+    u = _u()
+    usuarios.atualizar(u.id, ativo=False)
+    with pytest.raises(tokens.ContaInativa):
+        tokens.criar(u.id)
+    with pytest.raises(tokens.ContaInativa):
+        tokens.criar(u.id, "convite", invalidar_anteriores=False)
+    with pytest.raises(tokens.ContaInativa):
+        tokens.criar(999999)                      # conta que não existe
+    with db.read() as c:
+        assert c.execute("SELECT COUNT(*) FROM tokens_senha").fetchone()[0] == 0
+    usuarios.atualizar(u.id, ativo=True)
+    assert tokens.redefinir_com_token(tokens.criar(u.id), NOVA) == u.id
 
 
 def test_redefinir_revoga_todas_as_sessoes():
@@ -318,3 +339,28 @@ def test_token_do_link_nunca_comeca_com_o_prefixo_das_chaves_de_api(monkeypatch)
     tok = tokens.criar(u.id)
     assert tok == "Xt_vale-este-token"
     assert tokens.redefinir_com_token(tok, NOVA) == u.id
+
+
+# ── rodada 5: a poda não apaga link que ainda vale ─────────────────────────
+def test_purgar_mantem_links_vivos_e_usados_recentes(relogio):
+    from contas import rotas
+    a = _u("conv-vivo@teste.local")
+    convite = tokens.criar(a.id, "convite", minutos=70)      # vale mais 1 h depois do salto
+    b = _u("rec-vivo@teste.local")
+    recuperacao = tokens.criar(b.id)                          # 30 min
+    c_ = _u("usado-ontem@teste.local")
+    usado = tokens.criar(c_.id)
+    tokens.redefinir_com_token(usado, NOVA)
+    relogio(10 * 60)
+    assert tokens.purgar() == 0
+    rotas._purgar_silencioso()                               # o que roda em todo login certo
+    with db.read() as c:
+        assert c.execute("SELECT COUNT(*) FROM tokens_senha").fetchone()[0] == 3
+    # os dois vivos ainda trocam a senha
+    tokens.redefinir_com_token(convite, NOVA)
+    tokens.redefinir_com_token(recuperacao, NOVA)
+    # usado há 1 dia (menos que os 7 da retenção) continua na tabela
+    relogio(86400)
+    tokens.purgar()
+    with db.read() as c:
+        assert c.execute("SELECT COUNT(*) FROM tokens_senha").fetchone()[0] == 3

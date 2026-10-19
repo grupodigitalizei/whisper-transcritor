@@ -17,6 +17,21 @@ import itertools
 _seq = itertools.count(1)
 
 
+def _exigir_banco_isolado() -> None:
+    """Estes atalhos só servem para banco temporário. Fora da fixture `_contas_isoladas`
+    — `--noconftest`, ou um script avulso importando este arquivo para tirar cookies
+    contra o servidor local — eles criariam contas `*@teste.local` e sessões "pytest"
+    no .whisper_data/contas real, que é o banco do servidor de teste. Vale também fora
+    do pytest, onde a trava de `contas.db.base_dir()` não alcança."""
+    from contas import db
+
+    if db._base_dir is None:
+        raise RuntimeError(
+            "tests/_contas.py: banco de contas não isolado (contas.db.set_base_dir não foi "
+            "chamado). Estes atalhos não gravam no banco real; para uma conta no servidor "
+            "local, use `python -m contas.cli`.")
+
+
 def _papel_admin(papel: str) -> bool:
     # "admin" é o mesmo valor de auth.ROLE_ADMIN e contas.PAPEL_ADMIN.
     return papel == "admin"
@@ -31,6 +46,7 @@ def criar_usuario(papel: str = "public", *, email: "str | None" = None, nome: st
     `email` None gera um único por chamada (f"{papel}-{n}@teste.local").
     `totp=True` liga o 2FA com um segredo novo, já confirmado e sem janela queimada
     (o primeiro código vale para entrar); o segredo sai em `usuario_totp_segredo(u.id)`."""
+    _exigir_banco_isolado()
     from contas import usuarios
 
     if email is None:
@@ -45,6 +61,7 @@ def _ligar_totp(usuario_id: int) -> str:
     """Grava o 2FA direto no banco, pelo esquema da migração 1: o caminho normal
     (dois_fatores.confirmar) queima a janela do código usado, e o teste teria de
     esperar a próxima para entrar. Aqui o 2FA nasce ativo e com o contador limpo."""
+    _exigir_banco_isolado()
     from contas import cripto, db, totp
 
     segredo = totp.gerar_segredo()
@@ -57,6 +74,7 @@ def _ligar_totp(usuario_id: int) -> str:
 
 def sessao_de(usuario) -> dict:
     """Abre uma sessão para a conta (aceita `Usuario` ou id) e devolve os cookies."""
+    _exigir_banco_isolado()
     import contas
     from contas import sessoes
 
@@ -74,6 +92,7 @@ def sessao(papel: str = "public", **kw) -> dict:
 
 def usuario_totp_segredo(usuario_id: int) -> str:
     """Segredo TOTP que vale para a conta, decifrado do banco."""
+    _exigir_banco_isolado()
     from contas import cripto, db
 
     with db.read() as c:

@@ -50,7 +50,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable
 
 import contas
-from . import auditoria, db, email_modelos, email_resend, tokens, usuarios
+from . import auditoria, db, email_modelos, email_resend, sessoes, tokens, usuarios
 
 log = logging.getLogger("contas.convites")
 
@@ -75,6 +75,7 @@ TETO = ("Já foram enviados {n} convites para esta pessoa na última hora. "
         "Espere um pouco antes de enviar de novo.")
 
 _ERRO_INTERNO = "Erro interno ao preparar o e-mail."
+CONTA_DESATIVADA = "A conta foi desativada; nenhum link foi criado."
 
 
 @dataclass(frozen=True)
@@ -282,21 +283,28 @@ def enviar(usuario, *, por: str | None = None, por_nome: str | None = None,
 
     cfg = contas.config()
     exige_2fa = bool(usuario.is_admin and cfg.dois_fatores_admin)
-    r = _enviar_com_token(
+    r, token_hash = _enviar_com_token_e_hash(
         usuario, "convite", "convite",
         lambda link: email_modelos.convite(usuario.nome, por_nome or "", link,
                                            cfg.convite_horas, exige_2fa=exige_2fa),
         manter_anteriores=manter_anteriores)
 
     agora = db.agora()
+    # Por que o link que acabou de sair já não vale (None = vale). Ver `_por_que_morreu`.
+    morto: "str | None" = None
     try:
         with db.write() as c:
-            if r.ok or getattr(r, "incerto", False):
+            saiu = r.ok or getattr(r, "incerto", False)
+            if saiu and not _link_vivo(c, usuario.id, token_hash, agora):
+                morto = _por_que_morreu(c, usuario.id, agora)
+            if saiu and morto in (None, "substituido"):
                 # Incerto (timeout depois de mandar, 409): o link fica valendo
                 # e pode estar na caixa da pessoa, então NÃO é "falhou" ("a
                 # pessoa ficou sem link novo"). Conta como enviado agora — é
                 # daqui que o link vale `convite_horas` —; a dúvida vai na
                 # mensagem para o admin e na auditoria.
+                # "substituido": outro envio/link mais novo (que vale) matou
+                # este no meio; a pessoa tem um convite valendo.
                 # Upsert: o reenvio do "esqueci" não passa por `reservar`, e o
                 # convite entregue à mão por `tokens.criar` pode não ter linha.
                 c.execute("""INSERT INTO convites (usuario_id, enviado_em, enviado_por, atualizado_em)
@@ -305,15 +313,49 @@ def enviar(usuario, *, por: str | None = None, por_nome: str | None = None,
                                 SET enviado_em = excluded.enviado_em, ultimo_erro = NULL,
                                     atualizado_em = excluded.atualizado_em""",
                           (usuario.id, agora, por, agora))
-            elif not pelo_esqueci:
+            elif not saiu and not pelo_esqueci:
                 c.execute("UPDATE convites SET ultimo_erro = ?, atualizado_em = ? "
                           "WHERE usuario_id = ?",
                           (r.motivo, agora, usuario.id))
+            # "desativada": a limpeza do desativar já zerou `enviado_em` (gravar
+            # "enviado" deixava a tela dizendo "Enviado" para um link que
+            # responde "inválido"). "senha": o convite já foi aceito. "sem_link":
+            # nada vale; o estado fica como estava.
     except Exception as exc:                                     # noqa: BLE001
         # O e-mail já saiu (ou não); errar ao anotar só deixa o estado da tela atrasado.
         log.error("convite: falha ao gravar o resultado (%s)", type(exc).__name__)
 
-    if r.ok:
+    ok_final = r.ok
+    if morto == "desativada":
+        ok_final = False
+        frase = (f"Convite para {usuario.email} saiu, mas a conta foi desativada durante o "
+                 "envio e o link já não vale")
+        mensagem = (f"O link enviado para {usuario.email} já não vale: a conta foi desativada "
+                    "durante o envio. Depois de reativar, reenvie o convite.")
+        log.warning("convite para %s saiu com o link já morto (conta desativada no envio)",
+                    email_resend.mascarar(usuario.email))
+    elif morto == "senha":
+        ok_final = True
+        frase = (f"Convite para {usuario.email} saiu, mas a pessoa criou a senha (com um link "
+                 "anterior) durante o envio")
+        mensagem = (f"{usuario.email} criou a senha com um link anterior enquanto este e-mail "
+                    "saía; o convite já foi aceito e não precisa ser reenviado.")
+        log.info("convite para %s saiu, mas a conta já tem senha", email_resend.mascarar(usuario.email))
+    elif morto == "substituido":
+        ok_final = True
+        frase = (f"Convite para {usuario.email} saiu, mas um link mais novo o substituiu "
+                 "durante o envio")
+        mensagem = (f"Convite enviado para {usuario.email}. Outro convite saiu ao mesmo tempo: "
+                    "vale o link do e-mail mais recente.")
+        log.info("convite para %s substituído por um link mais novo durante o envio",
+                 email_resend.mascarar(usuario.email))
+    elif morto == "sem_link":
+        ok_final = False
+        frase = f"Convite para {usuario.email} saiu, mas o link dele já não vale"
+        mensagem = (f"O link enviado para {usuario.email} já não vale (outro pedido o "
+                    "invalidou durante o envio). Reenvie o convite.")
+        log.warning("convite para %s saiu com o link já morto", email_resend.mascarar(usuario.email))
+    elif r.ok:
         frase = f"Enviou convite para {usuario.email}"
         mensagem = f"Convite enviado para {usuario.email}."
         log.info("convite enviado para %s (id %s)", email_resend.mascarar(usuario.email), r.id)
@@ -335,7 +377,47 @@ def enviar(usuario, *, por: str | None = None, por_nome: str | None = None,
                  ator=usuario, alvo_id=usuario.id)
     else:
         _auditar("Admin", frase, ator=_ator(por), alvo_id=usuario.id)
+    if morto is not None:
+        return Envio(ok_final, mensagem, id=r.id)
     return Envio(r.ok, mensagem, id=r.id, incerto=bool(getattr(r, "incerto", False)) and not r.ok)
+
+
+def _por_que_morreu(c, usuario_id: int, agora: float) -> str:
+    """O link que acabou de sair morreu durante o envio: por quê?
+
+    Não dá para supor "desativaram a conta": o link também morre por motivos
+    normais — outro envio concorrente que voltou primeiro (`tokens.efetivar`),
+    a pessoa usando o convite anterior (`redefinir_com_token`), um
+    `cli convite` sem --enviar no mesmo instante (`tokens.criar`).
+
+    * "desativada": a conta não está ativa (ou sumiu);
+    * "senha": a pessoa já criou a senha (o convite foi aceito);
+    * "substituido": há outro link vivo (mais novo) para ela;
+    * "sem_link": nenhum link vale.
+    """
+    u = c.execute("SELECT ativo, senha_hash FROM usuarios WHERE id = ?",
+                  (int(usuario_id),)).fetchone()
+    if u is None or not u["ativo"]:
+        return "desativada"
+    aceito = c.execute("SELECT aceito_em FROM convites WHERE usuario_id = ?",
+                       (int(usuario_id),)).fetchone()
+    if u["senha_hash"] or (aceito is not None and aceito["aceito_em"] is not None):
+        return "senha"
+    if c.execute("SELECT 1 FROM tokens_senha WHERE usuario_id = ? AND usado_em IS NULL"
+                 " AND expira_em > ?", (int(usuario_id), agora)).fetchone():
+        return "substituido"
+    return "sem_link"
+
+
+def _link_vivo(c, usuario_id: int, token_hash: "str | None", agora: float) -> bool:
+    """O link que acabou de sair ainda vale (conta ativa, token sem uso, no prazo)?"""
+    if not token_hash:
+        return False
+    return c.execute(
+        "SELECT 1 FROM tokens_senha t JOIN usuarios u ON u.id = t.usuario_id"
+        " WHERE t.token_hash = ? AND t.usuario_id = ? AND t.usado_em IS NULL"
+        " AND t.expira_em > ? AND u.ativo = 1",
+        (token_hash, int(usuario_id), agora)).fetchone() is not None
 
 
 def _enviar_com_token(usuario, tipo: str, tag: str, montar, *,
@@ -360,12 +442,24 @@ def _enviar_com_token(usuario, tipo: str, tag: str, montar, *,
 
     `montar(link)` devolve (assunto, html, texto).
     """
+    return _enviar_com_token_e_hash(usuario, tipo, tag, montar,
+                                    manter_anteriores=manter_anteriores)[0]
+
+
+def _enviar_com_token_e_hash(usuario, tipo: str, tag: str, montar, *,
+                             manter_anteriores: bool = False):
+    """`_enviar_com_token` que devolve também o sha do token enviado (ou None):
+    `enviar` confere, depois do envio, se o link que saiu ainda vale."""
     token = None
     try:
         token = tokens.criar(usuario.id, tipo=tipo, invalidar_anteriores=False)
         assunto, html, texto = montar(tokens.link(token, convite=(tipo == "convite")))
         r = email_resend.enviar(usuario.email, assunto, html, texto,
                                 tags=[{"name": "tipo", "value": tag}])
+    except tokens.ContaInativa:
+        # Desativada entre a conferência de quem chamou e o token: nenhum
+        # link nasceu, nenhum e-mail sai.
+        return email_resend.Resultado(False, motivo=CONTA_DESATIVADA), None
     except Exception as exc:                                     # noqa: BLE001
         # Só o NOME da exceção: a mensagem poderia citar o corpo ou o link.
         log.error("%s: falha ao preparar o e-mail (%s)", tipo, type(exc).__name__)
@@ -383,7 +477,7 @@ def _enviar_com_token(usuario, tipo: str, tag: str, montar, *,
             # ter saído): os dois valem até vencer.
         except Exception as exc:                                 # noqa: BLE001
             log.error("%s: falha ao acertar os links pendentes (%s)", tipo, type(exc).__name__)
-    return r
+    return r, (sessoes.sha(token) if token is not None else None)
 
 
 def enviar_recuperacao(usuario, *, manter_anteriores: bool = True) -> None:

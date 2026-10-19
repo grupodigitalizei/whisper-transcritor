@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import sys
 import threading
 import time
 
@@ -49,7 +50,30 @@ def set_base_dir(path) -> None:
     _base_dir = os.path.abspath(str(path)) if path else None
 
 
+def em_teste() -> bool:
+    """True dentro de um processo do pytest (ou filho dele, que herda a variável).
+
+    `PYTEST_CURRENT_TEST` cobre a fase de cada teste e os subprocessos que ele abre;
+    `_pytest` em sys.modules cobre a coleta e fixtures de sessão. O app de verdade
+    (uvicorn, CLI) não importa pytest."""
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) or "_pytest" in sys.modules
+
+
+class BancoRealEmTeste(RuntimeError):
+    """Um teste ia gravar no banco de contas real."""
+
+
 def base_dir() -> str:
+    if _base_dir is None and em_teste():
+        # Rede de segurança do isolamento do conftest (`_contas_isoladas`). Sem ela,
+        # rodar um teste de contas com `--noconftest`, ou de um jeito em que a
+        # fixture não liga o banco temporário, enche o .whisper_data/contas real de
+        # contas e sessões de teste — e o servidor local usa esse banco. Para ANTES
+        # de criar a pasta: nada é tocado.
+        raise BancoRealEmTeste(
+            "teste tentou usar o banco de contas real (.whisper_data/contas). "
+            "Chame contas.db.set_base_dir(<pasta temporária>) antes — a fixture "
+            "_contas_isoladas de tests/conftest.py faz isso; não rode com --noconftest.")
     d = _base_dir or _DEFAULT_BASE
     os.makedirs(d, mode=0o700, exist_ok=True)
     # O `mode` do makedirs passa pela umask e não vale para pasta que já

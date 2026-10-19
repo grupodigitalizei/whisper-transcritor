@@ -128,7 +128,9 @@ def test_carrossel_ganha_do_grupo_da_playlist():
     """Um post com 8 fotos dentro de uma playlist agrupa pelo post, que é mais
     específico — não pelos 30 vídeos da lista."""
     fonte = inspect.getsource(app._run_social_download_only)
-    assert "group=(base if len(origens) > 1 else group)" in fonte
+    # Retry de UM item (`so_item`) mantém o grupo que o item já tinha.
+    assert "novo_grupo = len(origens) > 1 and so_item is None" in fonte
+    assert "group=(base if novo_grupo else group)" in fonte
 
 
 def test_kickoff_social_repassa_o_vinculo():

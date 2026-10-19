@@ -18,7 +18,16 @@
 let _usrDados = null;         // última resposta de GET /api/contas/admin/usuarios
 let _usrAlvo = null;          // usuário do modal aberto (módulos, 2FA, remover)
 let _usrAud = { itens: [], proximo: null, carregada: false, ocupado: false };
+// Geração da lista da auditoria: cada `carregarAuditoria` começa uma nova. A
+// resposta de um GET de geração anterior (aba reaberta antes de ele voltar) é
+// descartada — senão ela entrava na lista NOVA e a 1ª página aparecia duas vezes.
+let _usrAudGeracao = 0;
 let _usrOcupado = false;
+// De onde veio a frase do topo (#usr-msg): 'usuarios' ou 'auditoria' (erro de
+// carga daquela aba) ou 'acao' (resultado de "Novo usuário"). A frase de erro de
+// carga some quando aquela carga dá certo ou quando se troca de aba; a de ação,
+// quando começa outra ação. Antes, nada a apagava e ela contradizia a tabela.
+let _usrMsgDe = '';
 
 const _USR_CONVITE = {
   nenhum:   { texto: '—',        classe: '' },
@@ -67,6 +76,16 @@ function _usrMsg(id, texto, tipo) {
   el.className = 'pub-msg' + (texto ? ' is-' + (tipo || 'ok') : '');
 }
 
+function _usrMsgTopo(texto, tipo, de) {
+  _usrMsg('usr-msg', texto, tipo);
+  _usrMsgDe = texto ? (de || 'acao') : '';
+}
+
+// Sem `de`: apaga qualquer frase do topo. Com `de`: só a que veio dali.
+function _usrLimparMsgTopo(de) {
+  if (!de || _usrMsgDe === de) _usrMsgTopo('', '', '');
+}
+
 // Devolve {ok, status, data}; nunca levanta. 401 = sessão acabou → login.
 async function _usrApi(metodo, url, corpo) {
   const opts = { method: metodo, cache: 'no-store' };
@@ -111,7 +130,7 @@ function _usrMostrarBloqueio(titulo, texto, comBotao) {
   _usrEl('usr-topo').hidden = true;
   _usrEl('usr-painel-lista').hidden = true;
   _usrEl('usr-painel-auditoria').hidden = true;
-  _usrMsg('usr-msg', '', '');
+  _usrMsgTopo('', '', '');
   for (const id of ['usr-novo-overlay', 'usr-modulos-overlay', 'usr-senha-overlay', 'usr-remover-overlay']) {
     if (_usrEl(id) && _usrEl(id).classList.contains('open')) fecharModalUsuarios(id);
   }
@@ -161,7 +180,9 @@ function fecharModalUsuarios(id) {
   document.body.style.overflow = '';
   // Senha digitada não fica esperando no DOM do modal fechado.
   ov.querySelectorAll('input[type="password"], .ct-input-senha').forEach(c => { c.value = ''; c.type = 'password'; });
-  ov.querySelectorAll('.login-eye.is-on').forEach(b => { b.classList.remove('is-on'); b.setAttribute('aria-label', 'Mostrar senha'); });
+  ov.querySelectorAll('.login-eye.is-on').forEach(b => {
+    b.classList.remove('is-on'); b.setAttribute('aria-label', 'Mostrar senha'); b.title = 'Mostrar senha';
+  });
   detachFocusTrap(id);
   _usrAlvo = null;
 }
@@ -181,6 +202,8 @@ function abrirAbaUsuarios(aba) {
   tA.setAttribute('aria-selected', String(!lista)); tA.tabIndex = lista ? -1 : 0;
   _usrEl('usr-painel-lista').hidden = !lista;
   _usrEl('usr-painel-auditoria').hidden = lista;
+  // O erro de carga da OUTRA aba não fala desta.
+  _usrLimparMsgTopo(lista ? 'auditoria' : 'usuarios');
   if (!lista && !_usrAud.carregada) carregarAuditoria();
 }
 
@@ -210,9 +233,10 @@ async function carregarUsuarios(focoUid) {
   if (!r.ok) {
     if (_usrTratarBloqueio(r)) return;
     _usrEl('usr-corpo').innerHTML = '';
-    _usrMsg('usr-msg', _usrErro(r, 'Não foi possível carregar os usuários.'), 'error');
+    _usrMsgTopo(_usrErro(r, 'Não foi possível carregar os usuários.'), 'error', 'usuarios');
     return;
   }
+  _usrLimparMsgTopo('usuarios');
   _usrDados = r.data || {};
   // Toda ação da lista termina aqui: a auditoria já lida ficou velha (sem a
   // linha do que acabou de ser feito) e é relida ao abrir a aba de novo.
@@ -282,7 +306,12 @@ function _usrRenderLista() {
 // uma folha de botões grandes, e cada item já diz o que acontece.
 async function acoesUsuario(btn) {
   const u = _usrPorId(btn && btn.dataset ? btn.dataset.uid : '');
-  if (!u || _usrOcupado) return;
+  if (!u) return;
+  if (_usrOcupado) {
+    // Antes voltava calado: o admin achava que o clique não pegou.
+    showToast('Aguarde: a ação anterior ainda está em andamento.', '');
+    return;
+  }
   const ehEu = String(u.id) === String(_usrDados.eu);
   const opcoes = [];
   opcoes.push({ value: 'nome', label: 'Editar nome', icon: _USR_ICONES.nome });
@@ -308,11 +337,14 @@ async function acoesUsuario(btn) {
     opcoes.push({ value: 'sessoes', label: 'Encerrar sessões', icon: _USR_ICONES.sessoes,
       description: `${u.sessoes_ativas} ${Number(u.sessoes_ativas) === 1 ? 'sessão ativa' : 'sessões ativas'}` });
   }
-  if (u.totp_ativo && !ehEu) {
+  // De administrador, não: o servidor recusa (o resgate de admin é pelo terminal).
+  if (u.totp_ativo && !ehEu && !u.is_admin) {
     opcoes.push({ value: 'dois', label: 'Desligar verificação em duas etapas', icon: _USR_ICONES.dois, danger: true,
       description: 'Para quem perdeu o telefone e os códigos' });
   }
-  if (!ehEu) opcoes.push({ value: 'remover', label: 'Remover conta', icon: _USR_ICONES.remover, danger: true });
+  // Conta de administrador não se remove direto (o servidor recusa): primeiro
+  // "Remover administrador", que é reversível e fica na auditoria.
+  if (!ehEu && !u.is_admin) opcoes.push({ value: 'remover', label: 'Remover conta', icon: _USR_ICONES.remover, danger: true });
 
   const escolha = await showChoice({
     title: _usrRotulo(u),
@@ -321,6 +353,9 @@ async function acoesUsuario(btn) {
     iconKind: 'edit',
   });
   if (!escolha) return;
+  // Outra ação começou: o resultado da anterior (ex.: "o convite não saiu")
+  // deixa de valer — o toast e a tabela relida dizem o que vale agora.
+  _usrLimparMsgTopo();
   if (escolha === 'nome') return _usrEditarNome(u);
   if (escolha === 'modulos') return _usrAbrirModulos(u);
   if (escolha === 'admin') return _usrAlternarAdmin(u);
@@ -384,7 +419,8 @@ async function _usrAlternarAdmin(u) {
     title: tornar ? 'Tornar administrador' : 'Remover administrador',
     message: tornar
       ? `${_usrRotulo(u)} passa a ver e administrar tudo, inclusive esta tela e o acervo privado. `
-        + 'Para gerenciar usuários, vai precisar ativar a verificação em duas etapas.'
+        + (_usrDados && _usrDados.admin_exige_2fa === false ? ''
+          : 'Para gerenciar usuários, vai precisar ativar a verificação em duas etapas.')
       : `${_usrRotulo(u)} volta a ser da equipe: vê só os módulos liberados e, no acervo, só o que é Público. `
         + 'Se a conta não tiver módulos guardados de antes, recebe o padrão de uma conta nova da equipe; '
         + 'ajuste depois em Editar módulos.',
@@ -417,6 +453,16 @@ async function _usrAlternarAtivo(u) {
       : (u.tem_senha ? 'Conta reativada.' : 'Conta reativada. Reenvie o convite pelo menu Ações.'), u.id);
 }
 
+// O botão "Ações" da linha desta conta (ou null).
+function _usrBotaoAcoes(uid) {
+  const botoes = document.querySelectorAll ? document.querySelectorAll('button[data-uid]') : [];
+  for (const b of Array.from(botoes || [])) {
+    const v = (b.dataset && b.dataset.uid !== undefined) ? b.dataset.uid : b.getAttribute('data-uid');
+    if (String(v) === String(uid)) return b;
+  }
+  return null;
+}
+
 async function _usrConvite(u) {
   if (!_usrDados.email_configurado) {
     await showAlert({
@@ -426,9 +472,20 @@ async function _usrConvite(u) {
     });
     return;
   }
+  // O e-mail sai na própria requisição: com o Resend lento (2 tentativas de
+  // até 10 s para conectar e 10 s para ler) leva perto de 40 s. O botão da
+  // linha diz que está enviando, e há um aviso logo de cara.
+  const botao = _usrBotaoAcoes(u.id);
+  if (botao) { botao.disabled = true; botao.textContent = 'Enviando…'; botao.setAttribute('aria-busy', 'true'); }
+  showToast(`Enviando o convite para ${u.email}… pode levar alguns segundos.`, '');
   _usrOcupado = true;
-  const r = await _usrApi('POST', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/convite`);
-  _usrOcupado = false;
+  let r;
+  try {
+    r = await _usrApi('POST', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/convite`);
+  } finally {
+    _usrOcupado = false;
+    if (botao) { botao.disabled = false; botao.textContent = 'Ações'; botao.setAttribute('aria-busy', 'false'); }
+  }
   if (!r.ok) {
     if (_usrTratarBloqueio(r)) return;
     showToast(_usrErro(r, 'Não foi possível enviar o convite.'), 'error');
@@ -523,7 +580,10 @@ async function salvarModulosUsuario(ev) {
     return;
   }
   fecharModalUsuarios('usr-modulos-overlay');
-  showToast(modulos.length ? 'Módulos salvos. Valem a partir da próxima página que a pessoa abrir.'
+  // O servidor confere os módulos a cada requisição: o que foi tirado é
+  // recusado já, na tela que a pessoa tem aberta; só o menu dela espera a
+  // próxima página.
+  showToast(modulos.length ? 'Módulos salvos. Já valem agora; o menu da pessoa muda na próxima página que ela abrir.'
                            : 'Módulos salvos. Sem nenhum módulo, a pessoa vê só Minha conta.', 'success');
   await carregarUsuarios(u.id);
 }
@@ -635,6 +695,7 @@ function abrirNovoUsuario() {
   }
   _usrEl('usr-novo-convite-rotulo').classList.toggle('is-bloqueado', conv.disabled);
   _usrMsg('usr-novo-msg', '', '');
+  _usrLimparMsgTopo();
   _usrAbrirModal('usr-novo-overlay', 'usr-novo-email');
 }
 
@@ -691,13 +752,14 @@ async function criarUsuario(ev) {
   else if (conv && !conv.ok) { texto = `Conta criada para ${email}, mas o convite não saiu: ${conv.mensagem || 'motivo desconhecido.'}`; tipo = 'error'; }
   else if (!_usrDados.email_configurado) texto = `Conta criada para ${email}. Para a pessoa criar a senha, gere o link no terminal: ${_usrCmdConvite(email)}`;
   else texto = `Conta criada para ${email}, sem convite. Envie quando quiser pelo menu Ações.`;
-  _usrMsg('usr-msg', texto, tipo);
+  _usrMsgTopo(texto, tipo, 'acao');
   const novo = r.data && r.data.usuario;
   await carregarUsuarios(novo && novo.id !== undefined ? novo.id : undefined);
 }
 
 // ── auditoria ──────────────────────────────────────────────────
 async function carregarAuditoria() {
+  _usrAudGeracao += 1;
   _usrAud = { itens: [], proximo: null, carregada: false, ocupado: false };
   _usrEl('usr-aud-lista').innerHTML = '<div class="ct-carregando">Carregando…</div>';
   await _usrBuscarAuditoria();
@@ -707,20 +769,25 @@ async function carregarMaisAuditoria() { await _usrBuscarAuditoria(); }
 
 async function _usrBuscarAuditoria() {
   if (_usrAud.ocupado) return;
+  const geracao = _usrAudGeracao;
   _usrAud.ocupado = true;
   const btn = _usrEl('usr-aud-mais');
   btn.disabled = true;
   const qs = new URLSearchParams({ limite: '100' });
   if (_usrAud.proximo !== null && _usrAud.proximo !== undefined) qs.set('antes_de', String(_usrAud.proximo));
   const r = await _usrApi('GET', `/api/contas/admin/auditoria?${qs.toString()}`);
+  // A lista recomeçou enquanto este GET estava no ar: a resposta é de outra
+  // geração e não entra (quem recomeçou já pediu a página dela).
+  if (geracao !== _usrAudGeracao) return;
   _usrAud.ocupado = false;
   btn.disabled = false;
   if (!r.ok) {
     if (_usrTratarBloqueio(r)) return;
     if (!_usrAud.itens.length) _usrEl('usr-aud-lista').innerHTML = '';
-    _usrMsg('usr-msg', _usrErro(r, 'Não foi possível carregar a auditoria.'), 'error');
+    _usrMsgTopo(_usrErro(r, 'Não foi possível carregar a auditoria.'), 'error', 'auditoria');
     return;
   }
+  _usrLimparMsgTopo('auditoria');
   const novos = Array.isArray(r.data.itens) ? r.data.itens : [];
   const antes = _usrAud.itens.length;
   _usrAud.itens = _usrAud.itens.concat(novos);
