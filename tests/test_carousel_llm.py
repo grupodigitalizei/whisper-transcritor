@@ -201,7 +201,8 @@ def test_cliente_real_criado_lazy_com_timeout_e_retries(monkeypatch):
             seen.update(kw)
     monkeypatch.setattr(anthropic, "Anthropic", Dummy)
     llm.LLM()._get_client()
-    assert seen == {"api_key": KEY, "timeout": 120, "max_retries": 1}   # 1 nova tentativa (v2)
+    # 1 nova tentativa (v2); endereço oficial fixo (um ANTHROPIC_BASE_URL no ambiente não desvia)
+    assert seen == {"api_key": KEY, "base_url": "https://api.anthropic.com", "timeout": 120, "max_retries": 1}
 
 
 # ── get_llm / FakeLLM ──────────────────────────────────────────────────────

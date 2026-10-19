@@ -7,7 +7,7 @@ Cifradas com o mesmo cofre das Configurações de IA (carousel.secretbox, Fernet
 Origem por provedor (o admin escolhe em Configurações e Integrações → Roteiros):
   propria   a chave colada aqui
   ia_texto  "usar a mesma do módulo IA de texto": a chave salva no bloco Texto das
-            Configurações de IA, quando ele usa o mesmo provedor (hoje, só a Anthropic)
+            Configurações de IA, quando ele usa o mesmo provedor (Anthropic ou Infinite Model)
 
 Ordem de uso:
   anthropic      a da origem escolhida; senão a outra (módulo / IA de texto); senão ANTHROPIC_API_KEY
@@ -36,7 +36,7 @@ _FORMATOS = {
 _ENV = {"anthropic": "ANTHROPIC_API_KEY", "infinitemodel": "INFINITEMODEL_API_KEY"}
 FONTES = {"propria": "Chave própria deste módulo", "ia_texto": "Usar a mesma do módulo IA de texto"}
 # provedores do Roteiros que existem no bloco Texto das Configurações de IA
-_NO_IA_TEXTO = {"anthropic"}
+_NO_IA_TEXTO = {"anthropic", "infinitemodel"}
 
 
 class ChaveInvalida(ValueError):

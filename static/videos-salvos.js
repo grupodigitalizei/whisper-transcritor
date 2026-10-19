@@ -392,12 +392,12 @@
     var t = S.ai.text || {}, tr = S.ai.transcribe || {};
     var falta = [];
     if (tr.ok === false) falta.push('transcrição');
-    if (t.ok === false) falta.push('análise (Claude)');
+    if (t.ok === false) falta.push('análise');
     if (!falta.length) return;
     add(refs.banner, h('div', { class: 'vs-banner', role: 'status' },
       'A IA de ' + falta.join(' e ') + ' não está configurada. ' +
       (t.ok === false ? 'Os vídeos são salvos com transcrição e frames, mas sem resumo e categoria. ' : ''),
-      isAdmin() ? h('a', { href: '/admin/ia', text: 'Abrir Configurações de IA →' })
+      isAdmin() ? h('a', { href: '/admin/ia', text: 'Abrir Configurações e Integrações →' })
                 : h('span', { text: 'Peça ao administrador para configurar.' })));
   }
 
@@ -891,15 +891,15 @@
     var field = function (label, input, hint) { return h('label', { class: 'vs-field' }, label, input, hint ? h('span', { class: 'vs-hint', text: hint }) : null); };
     add(box, h('section', { class: 'vs-section' },
       h('div', { class: 'vs-step' }, 'Etapa 1 · Transcrição'), h('h2', { text: 'Whisper' }),
-      h('p', { text: 'Transforma o áudio de cada vídeo em uma transcrição com tempos. Provedor, modelo e chave ficam em Configurações de IA.' }),
+      h('p', { text: 'Transforma o áudio de cada vídeo em uma transcrição com tempos. Provedor, modelo e chave ficam em Configurações e Integrações → IA.' }),
       aiLine('transcribe', 'Transcrição'),
       h('div', { class: 'vs-grid2' }, field('Idioma', lang, 'auto, pt, en, es…'))));
     add(box, h('section', { class: 'vs-section' },
-      h('div', { class: 'vs-step' }, 'Etapa 2 · Análise'), h('h2', { text: 'Claude' }),
+      h('div', { class: 'vs-step' }, 'Etapa 2 · Análise'), h('h2', { text: (ai.text && ai.text.provider_label) || 'IA de texto' }),
       h('p', { text: 'Lê a transcrição e os frames-chave, escreve o resumo, lê o texto na tela, extrai ferramentas e links e escolhe a categoria com base nas descrições das suas categorias.' }),
       aiLine('text', 'Análise'),
       field('Instruções extras', prompt, 'Enviadas em toda análise. As descrições da página Categorias vão junto automaticamente.'),
-      h('div', null, h('a', { class: 'vs-btn', href: '/admin/ia' }, 'Abrir Configurações de IA'))));
+      h('div', null, h('a', { class: 'vs-btn', href: '/admin/ia' }, 'Abrir Configurações e Integrações'))));
     add(box, h('section', { class: 'vs-section' },
       h('div', { class: 'vs-step' }, 'Etapa 3 · Armazenamento'), h('h2', { text: 'Arquivos Markdown' }),
       h('p', { text: 'Cada vídeo é salvo como um arquivo .md com metadados no topo, para que qualquer IA leia a biblioteca inteira como texto.' }),

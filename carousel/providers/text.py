@@ -27,6 +27,8 @@ Documentação consultada em 2026-10-11:
 from __future__ import annotations
 
 import copy
+import json
+import re
 import time
 
 from pydantic import ValidationError
@@ -249,6 +251,124 @@ class GeminiText(_HTTPText):
         return {"ok": True, "model": self.model, "message": "Conexão com o Gemini funcionando."}
 
 
+# ── Infinite Model (compatível com a API da Anthropic) ─────────────────────
+# Verificado contra a API real em 2026-10-19 (chamadas mínimas, modelo claude-sonnet-5):
+# texto, imagem base64, output_config.effort (low/medium/high), cache_control, models.retrieve e
+# o parâmetro fallbacks são aceitos; toda resposta traz um bloco "thinking" antes do "text".
+# NÃO é cumprido: output_format (saída estruturada) — o modelo devolve texto livre. Por isso o
+# JSON é pedido por instrução e validado aqui com o pydantic, com 1 nova tentativa.
+IM_URL = "https://api.infinitemodel.app"
+IM_EFFORTS = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
+# códigos de erro do provedor (https://docs.infinitemodel.app/erros), vêm no corpo da resposta
+IM_ERROS = {
+    "missing_api_key": "Falta a chave do Infinite Model. Coloque em Configurações e Integrações.",
+    "invalid_api_key": "A chave do Infinite Model não existe ou foi revogada. Gere outra no painel deles.",
+    "ip_not_allowed": "O IP deste servidor não é o autorizado para a chave do Infinite Model. Atualize o "
+                      "IP no painel deles (Chaves e IP).",
+    "inactive_plan": "O plano do Infinite Model não está ativo (nunca ativado ou vencido).",
+    "tier_not_allowed": "Este modelo não está incluído no seu plano do Infinite Model (o Fable 5.1 é só "
+                        "do plano Max).",
+}
+_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
+
+
+def map_infinite_error(e: Exception) -> Exception:
+    """Erro do SDK falando com o Infinite Model -> exceção do carousel com a mensagem certa."""
+    if isinstance(e, LLMError):
+        return e
+    corpo = getattr(e, "body", None)
+    codigo = ""
+    if isinstance(corpo, dict):
+        err = corpo.get("error") if isinstance(corpo.get("error"), dict) else corpo
+        codigo = str(err.get("type") or err.get("code") or "")
+    texto = codigo or str(getattr(e, "message", "") or "")
+    for k, msg in IM_ERROS.items():
+        if k in texto:
+            return (LLMAuthError if k in ("missing_api_key", "invalid_api_key", "ip_not_allowed")
+                    else LLMError)(msg)
+    status = getattr(e, "status_code", None)
+    if status == 429:
+        tem_espera = bool(getattr(getattr(e, "response", None), "headers", {}).get("retry-after"))
+        return LLMRateLimit("Limite do Infinite Model atingido. " + (
+            "Espere alguns minutos e tente de novo." if tem_espera else
+            "O saldo ou crédito do mês acabou: recarregue no painel deles."))
+    if status in (401, 403):
+        return LLMAuthError("A chave do Infinite Model é inválida ou não tem acesso a este modelo.")
+    out = LLM._map_error(e)
+    return type(out)(str(out).replace("a Anthropic", "o Infinite Model").replace("A Anthropic", "O Infinite Model")
+                     .replace("da Anthropic", "do Infinite Model"))
+
+
+def _json_text(texto: str) -> str:
+    """Tira cercas de código e texto em volta; devolve o primeiro objeto/lista JSON."""
+    t = _FENCE_RE.sub("", (texto or "").strip())
+    ini = min([i for i in (t.find("{"), t.find("[")) if i >= 0], default=-1)
+    if ini < 0:
+        return t
+    fim = max(t.rfind("}"), t.rfind("]"))
+    return t[ini:fim + 1] if fim > ini else t[ini:]
+
+
+class InfiniteModelText(LLM):
+    """Infinite Model: mesmo SDK da Anthropic em outro endereço, sem fallback nem saída estruturada."""
+    fallback_supported = False
+    base_url = IM_URL
+    nome = "Infinite Model"
+
+    def __init__(self, key: str | None = None, model: str | None = None, client=None):
+        super().__init__(client=client, key=key, model=model or "claude-sonnet-5")
+
+    def _get_client(self):
+        if self._client is None and not self._key:
+            raise NaoConfigurado("A chave do Infinite Model não está configurada. Coloque em "
+                                 "Configurações e Integrações → IA de texto.")
+        return super()._get_client()
+
+    @staticmethod
+    def _map_error(e: Exception) -> Exception:
+        return map_infinite_error(e)
+
+    def parse(self, system, blocks, model_cls, effort="low", max_tokens=16000):
+        schema = json.dumps(strict_schema(model_cls), ensure_ascii=False)
+        sys_json = (f"{system}\n\nFORMATO DA RESPOSTA: responda SOMENTE com um objeto JSON válido que "
+                    f"siga exatamente este JSON Schema, sem texto antes ou depois e sem cercas de "
+                    f"código.\n{schema}")
+        client = self._get_client()
+        usage = {"input_tokens": 0, "output_tokens": 0}
+        msgs = [{"role": "user", "content": blocks}]
+        for tentativa in range(2):
+            try:
+                resp = client.messages.create(model=self.model, max_tokens=max_tokens, system=sys_json,
+                                              messages=msgs,
+                                              output_config={"effort": IM_EFFORTS.get(effort, "high")})
+            except Exception as e:
+                raise self._map_error(e) from None
+            from ..llm import _add_usage
+            _add_usage(usage, getattr(resp, "usage", None))
+            stop = getattr(resp, "stop_reason", None)
+            if stop == "refusal":
+                raise LLMRefusal("A IA recusou este conteúdo.")
+            texto = "".join(getattr(b, "text", "") or "" for b in (getattr(resp, "content", None) or [])
+                            if getattr(b, "type", "") == "text")
+            if stop == "max_tokens":
+                if tentativa == 0:
+                    max_tokens = max(max_tokens, 32000)
+                    continue
+                raise LLMTruncated("A resposta da IA foi cortada por ser longa demais. "
+                                   "Tente com um conteúdo menor.")
+            try:
+                return model_cls.model_validate_json(_json_text(texto)), usage
+            except ValidationError as e:
+                if tentativa == 0:   # mostra o erro ao modelo e pede de novo, uma vez
+                    msgs = msgs + [{"role": "assistant", "content": texto or "(vazio)"},
+                                   {"role": "user", "content": "Essa resposta não é um JSON válido para o "
+                                    "esquema pedido (" + sanitize(str(e))[:400] + "). Responda de novo "
+                                    "SOMENTE com o JSON."}]
+                    continue
+                raise LLMBadOutput("A IA devolveu uma resposta fora do formato esperado.") from e
+        raise LLMBadOutput("A IA não devolveu uma resposta utilizável.")
+
+
 # ── fábrica ────────────────────────────────────────────────────────────────
 def get(provider: str, key: str | None = None, model: str | None = None, session=None):
     """Provedor de texto pronto para uso (chave/modelo da configuração de IA)."""
@@ -256,6 +376,8 @@ def get(provider: str, key: str | None = None, model: str | None = None, session
         return FakeLLM()
     if provider == "anthropic":
         return LLM(key=key, model=model)
+    if provider == "infinitemodel":
+        return InfiniteModelText(key=key, model=model)
     if provider == "openai":
         return OpenAIText(key, model or "gpt-6-astra", session=session)
     if provider == "gemini":

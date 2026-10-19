@@ -717,12 +717,14 @@ def test_roteiros_pode_usar_a_chave_do_modulo_ia_de_texto():
     # colar uma chave aqui volta para "própria"
     chave.salvar("anthropic", CHAVE, "admin")
     assert chave.fonte("anthropic") == "propria"
-    # Infinite Model não existe no módulo IA de texto
-    with pytest.raises(chave.ChaveInvalida):
-        chave.definir_fonte("infinitemodel", "ia_texto")
+    # o Infinite Model também existe na IA de texto: dá para ligar quando ela usa o mesmo provedor
+    im = "sk-dw" + "Z" * 41
+    aiconfig.save({"text": {"provider": "infinitemodel", "key": im}}, "admin")
+    chave.definir_fonte("infinitemodel", "ia_texto")
+    assert chave.efetiva("infinitemodel") == (im, "configuracoes_ia")
+    assert [f["id"] for f in chave.status()["providers"]["infinitemodel"]["fontes"]] == ["propria", "ia_texto"]
     with pytest.raises(chave.ChaveInvalida):
         chave.definir_fonte("anthropic", "qualquer")
-    assert [f["id"] for f in chave.status()["providers"]["infinitemodel"]["fontes"]] == ["propria"]
     bruto = open(os.path.join(str(db.base_dir()), "chave.json"), encoding="utf-8").read()
     assert CHAVE not in bruto and CHAVE_IA not in bruto
 
@@ -758,7 +760,7 @@ def test_rota_da_origem_da_chave_so_admin():
     st, r, h = req("admin", "PUT", "/api/roteiros/admin/chave/fonte", corpo)
     assert st == 200 and r["providers"]["anthropic"]["fonte"] == "ia_texto" and CHAVE_IA not in json.dumps(r)
     assert h.get("cache-control") == "no-store"
-    assert req("admin", "PUT", "/api/roteiros/admin/chave/fonte", {"provider": "infinitemodel", "fonte": "ia_texto"})[0] == 400
+    assert req("admin", "PUT", "/api/roteiros/admin/chave/fonte", {"provider": "anthropic", "fonte": "outra"})[0] == 400
     assert req("admin", "PUT", "/api/roteiros/admin/chave/fonte", {**corpo, "extra": 1})[0] == 422
     _, cfg, _ = req("admin", "GET", "/api/roteiros/admin/config")
     assert cfg["chave"]["providers"]["anthropic"]["origem"] == "configuracoes_ia"

@@ -115,6 +115,11 @@ CATALOG = {
         {"id": "anthropic", "label": "Anthropic (Claude)",
          "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
          "default_model": "claude-opus-5-5", "default_price": 55.0},
+        # provedor extra compatível com a API da Anthropic (docs.infinitemodel.app/modelos);
+        # plano mensal, então o preço por uso começa em 0 (o admin ajusta se quiser estimar)
+        {"id": "infinitemodel", "label": "Infinite Model (Claude, provedor extra)",
+         "models": ["claude-opus-5[1m]", "claude-sonnet-5", "claude-fable-5-1[1m]"],
+         "default_model": "claude-opus-5[1m]", "default_price": 0.0},
         {"id": "openai", "label": "OpenAI",
          "models": ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"],
          "default_model": "gpt-6-astra", "default_price": 45.0},
@@ -157,7 +162,8 @@ CATALOG = {
 FAKE = "fake"
 
 ENV_KEYS = {
-    "text": {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"},
+    "text": {"anthropic": "ANTHROPIC_API_KEY", "infinitemodel": "INFINITEMODEL_API_KEY",
+             "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"},
     "image": {"gamma": "GAMMA_API_KEY", "openai": "OPENAI_API_KEY",
               "replicate": "REPLICATE_API_TOKEN", "ideogram": "IDEOGRAM_API_KEY"},
     "transcribe": {"openai": "OPENAI_API_KEY", "deepgram": "DEEPGRAM_API_KEY",
@@ -402,7 +408,7 @@ def public_view() -> dict:
 
 
 # ── Validação e gravação (PUT /api/admin/ia) ───────────────────────────────
-_MODEL_RE = re.compile(r"^[\w.:/@+-]{1,120}$")
+_MODEL_RE = re.compile(r"^[\w.:/@+\[\]-]{1,120}$")    # [1m] = contexto de 1 milhão (Infinite Model)
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _URL_RE = re.compile(r"^https?://[^\s]+$")
 

@@ -145,37 +145,12 @@ def _make_client(key: str, base_url: str | None = None):
     return anthropic.Anthropic(api_key=key, base_url=base_url, timeout=TIMEOUT_S, max_retries=1)
 
 
-# Erros do Infinite Model (https://docs.infinitemodel.app/erros): o código vem no corpo da resposta.
-_ERROS_IM = {
-    "missing_api_key": "Falta a chave do Infinite Model. O admin coloca em Roteiros → Configurações.",
-    "invalid_api_key": "A chave do Infinite Model não existe ou foi revogada. Gere outra no painel deles.",
-    "ip_not_allowed": "O IP deste servidor não é o autorizado para a chave do Infinite Model. Atualize o "
-                      "IP no painel deles (Chaves e IP).",
-    "inactive_plan": "O plano do Infinite Model não está ativo (nunca ativado ou vencido).",
-    "tier_not_allowed": "Este modelo não está incluído no seu plano do Infinite Model (o Fable 5.1 é só "
-                        "do plano Max).",
-}
-
-
 def map_error(e: Exception, provider: str = "anthropic") -> Exception:
-    """Erro do SDK em exceção do carousel, com mensagens do provedor certo."""
+    """Erro do SDK em exceção do carousel, com mensagens do provedor certo (as do Infinite
+    Model ficam em carousel/providers/text.py, compartilhadas com a IA de texto)."""
     if provider == "infinitemodel":
-        corpo = getattr(e, "body", None)
-        codigo = ""
-        if isinstance(corpo, dict):
-            err = corpo.get("error") if isinstance(corpo.get("error"), dict) else corpo
-            codigo = str(err.get("type") or err.get("code") or "")
-        texto = codigo or str(getattr(e, "message", "") or "")
-        for k, msg in _ERROS_IM.items():
-            if k in texto:
-                return (LLMAuthError if k in ("missing_api_key", "invalid_api_key", "ip_not_allowed")
-                        else LLMError)(msg)
-        status = getattr(e, "status_code", None)
-        if status == 429:
-            tem_espera = bool(getattr(getattr(e, "response", None), "headers", {}).get("retry-after"))
-            return LLMRateLimit("Limite do Infinite Model atingido. " + (
-                "Espere alguns minutos e tente de novo." if tem_espera else
-                "O saldo ou crédito do mês acabou: recarregue no painel deles."))
+        from carousel.providers.text import map_infinite_error
+        return map_infinite_error(e)
     return LLM._map_error(e)
 
 
