@@ -831,6 +831,16 @@ class _DynamicSem:
             self._count -= 1
             self._cond.notify_all()
 
+    def tentar(self) -> bool:
+        """Entra só se houver vaga AGORA (sem esperar). Quem aceita "ocupado, tente depois"
+        usa isto: thread do pool parada na fila da compressão travava o porteiro de todos
+        (revisão, volta 12). Quem entra sai com __exit__."""
+        with self._cond:
+            if self._count >= self._max():
+                return False
+            self._count += 1
+            return True
+
 _transcribe_sem = _DynamicSem("transcribe_concurrent")  # was Semaphore(1) — now user-tunable
 _compress_sem   = _DynamicSem("compress_concurrent")    # a compressão era a única fila sem teto
 _download_sem   = _DynamicSem("download_concurrent")    # NEW — gate yt-dlp jobs
@@ -1662,6 +1672,38 @@ _rede_limitador = None
 _rede_em_uso: dict[str, int] = {}
 
 
+# O porteiro (sessão de cada pedido) tem pool próprio: no pool padrão, qualquer rota que
+# deixe threads esperando uma trava (compressão, exportação de carrossel) parava a validação
+# de sessão de todo mundo (revisão, volta 12).
+_porteiro_limitador = None
+
+
+async def _em_thread_do_porteiro(fn, *args):
+    global _porteiro_limitador
+    import anyio
+    import functools
+    if _porteiro_limitador is None:
+        _porteiro_limitador = anyio.CapacityLimiter(16)
+    return await anyio.to_thread.run_sync(functools.partial(fn, *args), limiter=_porteiro_limitador)
+
+
+# Exportação de carrossel: o render é um por vez (carousel.render._LOCK), então mais de 2
+# esperando na fila só prendiam threads do pool padrão. Cheio, 429.
+_RENDER_FILA = 2
+_render_em_uso = 0
+
+
+async def _em_thread_de_render(fn, *args):
+    global _render_em_uso
+    if _render_em_uso >= _RENDER_FILA:
+        raise HTTPException(429, "Já há exportações de carrossel na fila. Espere terminar e tente de novo.")
+    _render_em_uso += 1
+    try:
+        return await run_in_threadpool(fn, *args)
+    finally:
+        _render_em_uso -= 1
+
+
 def _quem_chama(request: Request | None) -> str:
     if request is None:
         return "interno"
@@ -2350,7 +2392,7 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     # eventos, um banco ocupado travaria o servidor inteiro.
     sessao = None
     if not path.startswith("/static/"):
-        sessao = await run_in_threadpool(_sessao_do_request, request)
+        sessao = await _em_thread_do_porteiro(_sessao_do_request, request)
     usuario = sessao.usuario if sessao is not None else None
     if usuario is None:
         role = None
@@ -6878,7 +6920,7 @@ def _run_compression(task_id: str, filename: str, preset: str,
 
 @app.get("/api/compress/capabilities")
 async def api_compress_capabilities(request: Request):
-    _role_of(request)
+    _require_admin(request)          # a tela de compressão é só do admin (revisão, volta 12)
     caps = compressor.capabilities()
     return {**caps,
             "presets": [{"id": p, "label": compressor.PRESET_LABEL[p]}
@@ -6887,18 +6929,24 @@ async def api_compress_capabilities(request: Request):
 @app.get("/api/compress/plan/{filename}")
 async def api_compress_plan(filename: str, request: Request, preset: str = "medio"):
     """Estimativa: quanto o arquivo encolheria, sem comprimir nada."""
+    _require_admin(request)          # a tela de compressão é só do admin (revisão, volta 12)
     filename = _safe_filename(filename)
-    _require_file_access(filename, request)
     if preset not in compressor.PRESETS:
         raise HTTPException(400, "Preset inválido")
     path = os.path.join(UPLOAD_DIR, filename)
     if not os.path.exists(path):
         raise HTTPException(404, "Arquivo não encontrado")
-    # ffprobe conta no mesmo teto da compressão (antes rodava fora do semáforo
-    # para qualquer sessão da equipe) e roda numa thread, fora do loop async.
+    # ffprobe conta no mesmo teto da compressão e roda numa thread, fora do loop async. Sem
+    # vaga, 429 na hora: esperar a fila dentro de uma thread do pool padrão (o do porteiro)
+    # deixava 40 pedidos travarem o login de todo mundo (revisão, volta 12).
+    if not _compress_sem.tentar():
+        raise HTTPException(429, "A compressão está ocupada agora. A estimativa volta quando ela terminar.")
+
     def _planejar():
-        with _compress_sem:
+        try:
             return compressor.plan(path, preset)
+        finally:
+            _compress_sem.__exit__(None, None, None)
     try:
         return await run_in_threadpool(_planejar)
     except compressor.CompressError as e:
@@ -7886,7 +7934,9 @@ async def api_carousel_create(
         identity_id = carousel_identities.ensure_default(role)["id"]
     reel_url = reel_url.strip()
     if reel_url:
-        reel_url = _validate_media_url(reel_url)       # SSRF + esquema (400)
+        # SSRF + esquema (400). No pool de rede: resolve DNS, e no laço de eventos um host lento
+        # parava o servidor (registrado na revisão, volta 12; já era assim no main)
+        reel_url = await _em_thread_de_rede(request, _validate_media_url, reel_url)
     transcript_from = transcript_from.strip()
     if transcript_from:
         try:
@@ -8363,7 +8413,7 @@ async def _car_export_response(cid: str, doc: dict, fmt: str, ratio: str, slide:
     slug = carousel_styles.slugify(doc.get("title") or "")
     try:
         if fmt == "pdf":
-            pdf = await run_in_threadpool(mod.export_pdf, doc, resolver, ratio or None)
+            pdf = await _em_thread_de_render(mod.export_pdf, doc, resolver, ratio or None)
             return Response(pdf, media_type="application/pdf", headers={
                 "Content-Disposition": f'attachment; filename="{slug}.pdf"', "Cache-Control": "no-store"})
         if slide:
@@ -8371,7 +8421,7 @@ async def _car_export_response(cid: str, doc: dict, fmt: str, ratio: str, slide:
             ids = [s.get("id") for s in doc.get("slides") or []]
             if slide not in ids:
                 raise HTTPException(404, "Slide não encontrado.")
-            shots = await run_in_threadpool(mod.render_slides, doc, resolver, [slide], img, ratio or None)
+            shots = await _em_thread_de_render(mod.render_slides, doc, resolver, [slide], img, ratio or None)
             if not shots:
                 raise HTTPException(404, "Slide não encontrado.")
             n = ids.index(slide) + 1
@@ -8380,7 +8430,7 @@ async def _car_export_response(cid: str, doc: dict, fmt: str, ratio: str, slide:
                 "Content-Disposition": f'attachment; filename="{slug}-{n:02d}.{img}"',
                 "Cache-Control": "no-store"})
         img = "jpg" if fmt == "jpg" else "png"
-        tmp = await run_in_threadpool(mod.export_zip, doc, resolver, img, ratio or None)
+        tmp = await _em_thread_de_render(mod.export_zip, doc, resolver, img, ratio or None)
     except mod.RenderError as e:
         raise HTTPException(502, _car_scrub(e) or "Falha ao exportar o carrossel.")
     return FileResponse(tmp, media_type="application/zip", filename=f"{slug}.zip",

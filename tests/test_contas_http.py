@@ -3892,3 +3892,45 @@ def test_busca_de_playlist_passa_pelo_pool_de_rede(monkeypatch):
     monkeypatch.setattr(wa, "_em_thread_de_rede", espia)
     s, _h, b = post("/api/resolve-playlist", {"url": "https://a.exemplo/lista"}, cookies=sessao("admin"))
     assert s == 200 and "<lambda>" in pelo_pool and len(pelo_pool) == 2, (s, b, pelo_pool)
+
+
+# ── revisão volta 12: nada de thread do pool padrão esperando trava ───────────
+def test_compressao_e_so_do_admin_e_a_previa_nao_espera_a_fila(monkeypatch, tmp_path):
+    equipe = sessao("public", modulos=["biblioteca"])
+    for path in ("/api/compress/capabilities", "/api/compress/plan/x.mp4"):
+        s, _h, _b = chamar(wa.app, "GET", path, cookies=equipe)
+        assert s == 403, (path, s)
+    up = tmp_path / "up_c"
+    up.mkdir()
+    (up / "x.mp4").write_bytes(b"x")
+    monkeypatch.setattr(wa, "UPLOAD_DIR", str(up))
+    monkeypatch.setattr(wa.compressor, "plan", lambda p, preset: {"ok": True})
+    monkeypatch.setattr(wa._compress_sem, "_max", lambda: 1)
+    admin = sessao("admin")
+    with wa._compress_sem:                                   # compressão em andamento
+        s, _h, b = chamar(wa.app, "GET", "/api/compress/plan/x.mp4", cookies=admin)
+        assert s == 429, (s, b)                              # responde na hora, sem esperar
+    s, _h, b = chamar(wa.app, "GET", "/api/compress/plan/x.mp4", cookies=admin)
+    assert s == 200 and wa._compress_sem._count == 0, (s, b)  # devolve a vaga
+
+
+def test_exportacao_de_carrossel_tem_fila_curta(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(wa, "_render_em_uso", wa._RENDER_FILA)
+    with pytest.raises(wa.HTTPException) as e:
+        asyncio.run(wa._em_thread_de_render(lambda: 1))
+    assert e.value.status_code == 429
+    monkeypatch.setattr(wa, "_render_em_uso", 0)
+    assert asyncio.run(wa._em_thread_de_render(lambda x: x * 2, 3)) == 6 and wa._render_em_uso == 0
+
+
+def test_porteiro_valida_sessao_em_pool_proprio(monkeypatch):
+    usados = []
+    original = wa._em_thread_do_porteiro
+
+    async def espia(fn, *args):
+        usados.append(fn.__name__)
+        return await original(fn, *args)
+    monkeypatch.setattr(wa, "_em_thread_do_porteiro", espia)
+    s, _h, _b = chamar(wa.app, "GET", "/api/me", cookies=sessao("admin"))
+    assert s == 200 and "_sessao_do_request" in usados
