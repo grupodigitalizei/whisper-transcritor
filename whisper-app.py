@@ -1336,7 +1336,40 @@ def _load_result_files(filename: str) -> dict | None:
     return out
 
 # ── History ────────────────────────────────────────────────────
+# Catálogos "congelados" na thread (revisão, volta 7): montar um ZIP de 2 mil itens chamava
+# _load_history/_load_media (um json.load inteiro) várias vezes POR ITEM. Dentro de
+# `_catalogos_congelados()` — só em caminhos de LEITURA, rodando em thread — cada catálogo é
+# lido uma vez e as chamadas seguintes recebem uma cópia rasa da mesma lista.
+_congelado = threading.local()
+
+
+@contextlib.contextmanager
+def _catalogos_congelados():
+    _congelado.ativo = getattr(_congelado, "ativo", 0) + 1
+    try:
+        yield
+    finally:
+        _congelado.ativo -= 1
+        if not _congelado.ativo:
+            _congelado.cache = {}
+
+
+def _do_congelado(chave, ler):
+    if not getattr(_congelado, "ativo", 0):
+        return ler()
+    cache = getattr(_congelado, "cache", None)
+    if cache is None:
+        cache = _congelado.cache = {}
+    if chave not in cache:
+        cache[chave] = ler()
+    return list(cache[chave])
+
+
 def _load_history() -> list:
+    return _do_congelado("history", _ler_history)
+
+
+def _ler_history() -> list:
     if not os.path.exists(HISTORY_FILE):
         return []
     try:
@@ -1399,6 +1432,10 @@ def _save_to_history(filename: str, result: dict, model_name: str,
 
 # ── Media Tracking ─────────────────────────────────────────────
 def _load_media() -> list:
+    return _do_congelado("media", _ler_media)
+
+
+def _ler_media() -> list:
     if not os.path.exists(MEDIA_FILE):
         return []
     try:
@@ -3621,17 +3658,23 @@ async def api_download_media_zip(request: Request, files: str = Form(...),
     conferir = _acesso_em_lote(request)
 
     uploads_real = os.path.realpath(UPLOAD_DIR)
-    entries = []
-    for fn in filenames:
-        fn = _safe_filename(fn)
-        # Mesma regra da rota individual: um item privado no meio da seleção é
-        # pedido forjado, então derruba o ZIP inteiro em vez de sair de fora.
-        conferir(fn)
-        path = os.path.join(UPLOAD_DIR, fn)
-        if os.path.commonpath([os.path.realpath(path), uploads_real]) != uploads_real:
-            continue
-        if os.path.isfile(path):
-            entries.append((fn, path, _original_media_name_for(fn)))
+
+    def _listar():
+        # em thread e com os catálogos lidos uma vez (revisão, volta 7)
+        saida = []
+        with _catalogos_congelados():
+            for fn in filenames:
+                fn = _safe_filename(fn)
+                # Mesma regra da rota individual: um item privado no meio da seleção é
+                # pedido forjado, então derruba o ZIP inteiro em vez de sair de fora.
+                conferir(fn)
+                path = os.path.join(UPLOAD_DIR, fn)
+                if os.path.commonpath([os.path.realpath(path), uploads_real]) != uploads_real:
+                    continue
+                if os.path.isfile(path):
+                    saida.append((fn, path, _original_media_name_for(fn)))
+        return saida
+    entries = await run_in_threadpool(_listar)
 
     if not entries:
         raise HTTPException(404, "Nenhum dos arquivos selecionados está no servidor")
@@ -3847,6 +3890,7 @@ async def api_transcribe(
     folder:          str        = Form(""),
 ):
     _validate_transcribe_params(model, task)
+    _assert_task_capacity(1)      # o teto agregado valia só para as rotas de URL (revisão volta 7)
     original_name = file.filename or f"audio_{uuid.uuid4().hex[:8]}.mp3"
     task_id  = str(uuid.uuid4())
     # O nome de exibição (original_name) é preservado como veio. Já o nome que vai
@@ -3935,6 +3979,21 @@ async def api_transcribe_existing(request: Request,
 
     iniciados, ignorados = [], []
     conferir = _acesso_em_lote(request)
+    eh_admin = request is not None and _is_admin(request)
+    await run_in_threadpool(_transcrever_existentes, pedidos, conferir, eh_admin, folder, model,
+                            language, task, filter_fillers, iniciados, ignorados)
+
+    if not iniciados:
+        motivo = ignorados[0]["motivo"] if ignorados else "nenhum arquivo compatível"
+        raise HTTPException(400, f"Nada foi enviado para transcrição: {motivo}.")
+    return {"ok": True, "iniciados": iniciados, "ignorados": ignorados,
+            "count": len(iniciados)}
+
+
+def _transcrever_existentes(pedidos, conferir, eh_admin, folder, model, language, task,
+                            filter_fillers, iniciados, ignorados) -> None:
+    """O laço do /api/transcribe-existing, fora do laço de eventos (revisão, volta 7: cada
+    item relia history/media; com 150 itens e catálogo grande o servidor parava ~10 s)."""
     for filename in list(dict.fromkeys(pedidos)):
         conferir(filename)
         caminho = os.path.join(UPLOAD_DIR, filename)
@@ -3966,7 +4025,7 @@ async def api_transcribe_existing(request: Request,
         # ação do administrador (/api/move-to-folder). Quem não é admin não
         # muda a pasta por aqui; vazio preserva a de sempre para todos.
         pasta = folder or None
-        if ja_no_historico and not _is_admin(request):
+        if ja_no_historico and not eh_admin:
             pasta = None
         # Entra no histórico já como "queued" para aparecer na lista antes de
         # a thread começar — o mesmo que o upload faz.
@@ -3982,11 +4041,6 @@ async def api_transcribe_existing(request: Request,
             daemon=True).start()
         iniciados.append({"file": filename, "task_id": task_id})
 
-    if not iniciados:
-        motivo = ignorados[0]["motivo"] if ignorados else "nenhum arquivo compatível"
-        raise HTTPException(400, f"Nada foi enviado para transcrição: {motivo}.")
-    return {"ok": True, "iniciados": iniciados, "ignorados": ignorados,
-            "count": len(iniciados)}
 
 
 @app.get("/api/progress/{task_id}")
@@ -4292,26 +4346,30 @@ async def api_download_selected_zip(request: Request, files: str = Form(...),
     results_real = os.path.realpath(RESULTS_DIR)
     # Loaded once and reused for every _ensure_markdown() call below, instead of
     # each call re-reading history.json for its own lookup.
-    history_cache = _load_history() if "md" in chosen else None
-    entries = []
-    for fn in filenames:
-        if not isinstance(fn, str):
-            raise HTTPException(400, "Cada item de 'files' deve ser string")
-        fn = _safe_filename(fn)
-        # Um item privado no meio da seleção derruba o ZIP inteiro com 404, em
-        # vez de sair sem ele: a tela de um usuário público só lista itens
-        # públicos, então uma seleção mista significa pedido forjado.
-        if visivel is not None and not visivel(fn):
-            raise HTTPException(404, "Arquivo não encontrado")
-        base = _result_base(fn)
-        d = os.path.join(RESULTS_DIR, base)
-        # Defense-in-depth: ensure path stays inside RESULTS_DIR
-        if os.path.commonpath([os.path.realpath(d), results_real]) != results_real:
-            continue
-        if os.path.isdir(d):
-            if "md" in chosen:
-                _ensure_markdown(fn, history_cache)  # gera .md se a transcrição é anterior ao export
-            entries.append((base, d, _nome_seguro_arquivo(_original_name_for(fn))))
+    def _listar():
+        # em thread e com os catálogos lidos uma vez (revisão, volta 7): o nome de exibição e
+        # o .md buscavam no history/media item a item, dentro do laço de eventos
+        saida = []
+        with _catalogos_congelados():
+            history_cache = _load_history() if "md" in chosen else None
+            for fn in filenames:
+                fn = _safe_filename(fn)
+                # Um item privado no meio da seleção derruba o ZIP inteiro com 404, em
+                # vez de sair sem ele: a tela de um usuário público só lista itens
+                # públicos, então uma seleção mista significa pedido forjado.
+                if visivel is not None and not visivel(fn):
+                    raise HTTPException(404, "Arquivo não encontrado")
+                base = _result_base(fn)
+                d = os.path.join(RESULTS_DIR, base)
+                # Defense-in-depth: ensure path stays inside RESULTS_DIR
+                if os.path.commonpath([os.path.realpath(d), results_real]) != results_real:
+                    continue
+                if os.path.isdir(d):
+                    if "md" in chosen:
+                        _ensure_markdown(fn, history_cache)  # gera .md se é anterior ao export
+                    saida.append((base, d, _nome_seguro_arquivo(_original_name_for(fn))))
+        return saida
+    entries = await run_in_threadpool(_listar)
 
     if not entries:
         raise HTTPException(404, "Nenhum resultado encontrado para os arquivos selecionados")
@@ -5893,6 +5951,7 @@ async def api_yt_download_only(
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado.")
     url = _validate_media_url(url)   # SSRF + scheme guard (finding #10)
+    _assert_task_capacity(1)
     res = _kickoff_download_only(url, media_type, quality,
                                  visibility=_visibility_for_new(request))
     return {"message": "Download_start", "task_id": res["task_id"]}
@@ -6007,13 +6066,21 @@ async def api_download_advanced(
         seeds.append(u)
     if not seeds:
         raise HTTPException(400, "Informe ao menos uma URL")
+    # teto ANTES de validar/expandir (revisão volta 7): centenas de links faziam o servidor
+    # resolver DNS e rodar o yt-dlp um a um
+    if len(seeds) > _BATCH_MAX_ITEMS:
+        raise HTTPException(400, f"No máximo {_BATCH_MAX_ITEMS} links por vez.")
 
-    validated_seeds = []
-    for u in seeds:
-        try:
-            validated_seeds.append(_validate_media_url(u))
-        except HTTPException:
-            continue  # URL inválida — pula sem derrubar o restante do lote
+    def _validar_todas():
+        ok = []
+        for u in seeds:
+            try:
+                ok.append(_validate_media_url(u))
+            except HTTPException:
+                continue  # URL inválida — pula sem derrubar o restante do lote
+        return ok
+    # DNS síncrono: fora do laço de eventos
+    validated_seeds = await run_in_threadpool(_validar_todas)
     if not validated_seeds:
         raise HTTPException(400, "Nenhuma URL válida informada")
 
@@ -6024,8 +6091,11 @@ async def api_download_advanced(
     final_urls: list[tuple[str, dict]] = []
     if playlist == "true":
         for seed in validated_seeds:
+            if len(final_urls) >= _ADVANCED_MAX_TOTAL_ITEMS:
+                break                  # já bateu o teto: não expande as que sobram
             try:
-                expanded, titulo = _resolve_playlist_urls(seed)
+                # yt-dlp síncrono (até minutos num alvo lento): em thread, como /api/resolve-playlist
+                expanded, titulo = await run_in_threadpool(_resolve_playlist_urls, seed)
             except Exception:
                 expanded, titulo = [seed], None  # falhou ao expandir — item único
             if len(expanded) > 1:
@@ -6041,6 +6111,7 @@ async def api_download_advanced(
 
     truncated = len(final_urls) > _ADVANCED_MAX_TOTAL_ITEMS
     final_urls = final_urls[:_ADVANCED_MAX_TOTAL_ITEMS]
+    _assert_task_capacity(len(final_urls))      # o mesmo teto agregado das outras rotas
 
     advanced = dict(
         subtitles=subtitles == "true", sub_langs=sub_langs,
