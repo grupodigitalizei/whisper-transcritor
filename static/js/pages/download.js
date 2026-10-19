@@ -255,7 +255,7 @@ async function submitAdvancedDownload() {
     }
     // Downloads aparecem (com progresso ao vivo) na Biblioteca de Mídia —
     // o polling da biblioteca (_ensureMediaProgressPolling) cuida do resto.
-    // O POST já respondeu; o toast anterior sobrevive à navegação.
+    // O POST já respondeu; a mensagem (com o aviso de corte) vai junto para a outra página.
     // Sem o módulo Biblioteca, fica aqui e diz onde o arquivo foi parar
     // (a navegação voltaria 303 para esta mesma tela, em silêncio).
     irParaPaginaComAviso('biblioteca', msgInicio, tipoInicio);

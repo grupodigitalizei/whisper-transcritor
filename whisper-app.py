@@ -9,6 +9,7 @@ from html import unescape as html_unescape
 # ter sido importado — a rota levantava NameError ao ser chamada.
 import requests
 import contextlib
+import contextvars
 from contextlib import asynccontextmanager
 
 # yt-dlp's YouTube extractor needs the Deno runtime (via yt-dlp-ejs) to solve
@@ -1545,8 +1546,17 @@ def _prune_tasks_locked():
         _tasks.pop(tid, None)
 
 def _set_task(task_id: str, **kw):
+    global _vagas_reservadas
     with _tasks_lock:
+        nova = task_id not in _tasks and kw.get("status") in _ACTIVE_STATES
         _tasks.setdefault(task_id, {}).update(kw)
+        if nova:
+            # a tarefa nova ocupa a vaga que o pedido tinha reservado: solta uma da reserva,
+            # senão o lote contava em dobro até o fim e barrava os outros (revisão, volta 10)
+            reserva = _reserva_atual.get()
+            if reserva is not None and reserva["restam"] > 0:
+                reserva["restam"] -= 1
+                _vagas_reservadas -= 1
         if kw.get("status") in _TERMINAL_STATES:
             _prune_tasks_locked()
     # Fora do lock: avisa o registro da API v1 (barato, nunca levanta).
@@ -1574,6 +1584,10 @@ _MAX_OPEN_TASKS = 300
 # quem confere a trava "já está sendo processado" e só registra a tarefa adiante.
 _vagas_reservadas = 0
 _arquivos_reservados: set = set()
+# A reserva do pedido em curso. Contexto do pedido: o anyio copia o contexto para a thread do
+# run_sync/run_in_threadpool, então o _set_task de um kickoff chamado de lá a enxerga; as
+# threads dos workers (threading.Thread) não copiam, e não mexem nela.
+_reserva_atual: contextvars.ContextVar = contextvars.ContextVar("_reserva_atual", default=None)
 
 
 def _open_task_count_locked() -> int:
@@ -1588,7 +1602,8 @@ def _open_task_count() -> int:
 @contextlib.contextmanager
 def _reservar_vagas(novos: int):
     """Confere o teto E segura `novos` vagas num passo só, até o fim do bloco (quando as
-    tarefas já estão registradas). Conta em dobro durante o bloco: erra para o lado seguro."""
+    tarefas já estão registradas). Cada tarefa nova registrada no bloco solta uma vaga da
+    reserva (ver _set_task), então reservadas + registradas nunca passa de `novos`."""
     global _vagas_reservadas
     novos = max(0, int(novos))
     with _tasks_lock:
@@ -1596,11 +1611,14 @@ def _reservar_vagas(novos: int):
             raise HTTPException(429, "Há muitas transcrições ou downloads em andamento. "
                                      "Espere alguns terminarem e tente de novo.")
         _vagas_reservadas += novos
+    reserva = {"restam": novos}
+    token = _reserva_atual.set(reserva)
     try:
         yield
     finally:
+        _reserva_atual.reset(token)
         with _tasks_lock:
-            _vagas_reservadas -= novos
+            _vagas_reservadas -= reserva["restam"]      # as que não viraram tarefa
 
 
 @contextlib.contextmanager
@@ -1669,7 +1687,8 @@ async def _em_thread_de_rede(request: Request | None, fn, *args):
     # (revisão, volta 10: a equipe ocupava as vagas do admin)
     if (sum(_rede_em_uso.values()) >= teto
             or (not eh_admin and _rede_em_uso.get(quem, 0) >= _REDE_POR_PESSOA)):
-        raise HTTPException(429, "Há muitas buscas de link em andamento. Espere alguns segundos e tente de novo.")
+        raise HTTPException(429, "Há muitos pedidos de download ou de tentar de novo em andamento. "
+                                 "Espere alguns segundos e tente de novo.")
     _rede_em_uso[quem] = _rede_em_uso.get(quem, 0) + 1
     try:
         return await anyio.to_thread.run_sync(functools.partial(fn, *args), limiter=_rede_limitador)

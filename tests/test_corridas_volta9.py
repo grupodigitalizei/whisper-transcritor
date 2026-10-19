@@ -13,11 +13,13 @@ app = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(app)
 
 def _req(uid):
     return types.SimpleNamespace(state=types.SimpleNamespace(usuario=types.SimpleNamespace(id=uid),
-                                                             api_key_id=None, role="public"))
+                                                             api_key_id=None, role="public",
+                                                             modulos=frozenset({"biblioteca", "transcricoes", "download"})))
 
 
 @pytest.fixture(autouse=True)
 def _estado_limpo(monkeypatch):
+    monkeypatch.setattr(app, "_tasks", {})       # revisão volta 10: tarefa de um teste barrava o outro
     monkeypatch.setattr(app, "_rede_em_uso", {})
     monkeypatch.setattr(app, "_rede_limitador", None)
     monkeypatch.setattr(app, "_vagas_reservadas", 0)
@@ -66,7 +68,7 @@ def test_download_avancado_simultaneo_respeita_o_teto(monkeypatch):
         return await asyncio.gather(*rs, return_exceptions=True)
     r = asyncio.run(varios())
     assert app._open_task_count() <= app._MAX_OPEN_TASKS, r
-    assert any(getattr(x, "status_code", None) == 429 for x in r)
+    assert any(getattr(x, "status_code", None) == 429 for x in r), [x if not isinstance(x, dict) else (x.get("submitted"), x.get("total")) for x in r]
 
 def test_transcrever_de_novo_simultaneo_respeita_o_teto(tmp_path, monkeypatch):
     up = tmp_path / "up"; up.mkdir()
@@ -91,7 +93,7 @@ def test_transcrever_de_novo_simultaneo_respeita_o_teto(tmp_path, monkeypatch):
             return_exceptions=True)
     r = asyncio.run(varios())
     assert app._open_task_count() <= app._MAX_OPEN_TASKS, r
-    assert any(getattr(x, "status_code", None) == 429 for x in r)
+    assert any(getattr(x, "status_code", None) == 429 for x in r), [x if not isinstance(x, dict) else (x.get("submitted"), x.get("total")) for x in r]
 
 
 def test_so_baixar_simultaneo_respeita_o_teto_e_o_limite_por_pessoa(monkeypatch):
@@ -118,3 +120,101 @@ def test_so_baixar_simultaneo_respeita_o_teto_e_o_limite_por_pessoa(monkeypatch)
     assert app._open_task_count() <= app._MAX_OPEN_TASKS
     assert len(aceitos) <= app._REDE_POR_PESSOA, len(aceitos)        # o resto levou 429
     assert all(getattr(x, "status_code", None) == 429 for x in r if not isinstance(x, dict))
+
+
+class _ThreadParada:
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+        pass
+
+    def start(self):
+        pass
+
+
+def _admin_req():
+    return types.SimpleNamespace(state=types.SimpleNamespace(usuario=types.SimpleNamespace(id=1),
+                                                             api_key_id=None, role=app.auth.ROLE_ADMIN))
+
+
+def test_so_baixar_de_varias_contas_respeita_o_teto(monkeypatch):
+    # contas diferentes: o limite de rede por pessoa não mascara a reserva do teto
+    monkeypatch.setattr(app, "YT_DLP_OK", True)
+    monkeypatch.setattr(app, "_validate_media_url", lambda u: (time.sleep(0.05), u)[1])
+    monkeypatch.setattr(app, "_visibility_for_new", lambda r: "private")
+    monkeypatch.setattr(app.threading, "Thread", _ThreadParada)
+    monkeypatch.setattr(app, "_tasks", {f"v{i}": {"status": "queued"} for i in range(app._MAX_OPEN_TASKS - 2)})
+
+    async def varios():
+        return await asyncio.gather(*[
+            app.api_yt_download_only(_req(10 + i), None, url=f"https://h{i}.example/v", media_type="video",
+                                     quality="best") for i in range(3)], return_exceptions=True)
+    r = asyncio.run(varios())
+    assert app._open_task_count() <= app._MAX_OPEN_TASKS, r
+    assert sum(1 for x in r if getattr(x, "status_code", None) == 429) == 1, r
+
+
+def test_lote_nao_conta_em_dobro_enquanto_registra(monkeypatch):
+    """Revisão volta 10: a reserva só saía no fim; um lote de 150 chegava a contar ~300 e
+    barrava todo mundo enquanto resolvia o DNS."""
+    monkeypatch.setattr(app, "YT_DLP_OK", True)
+    monkeypatch.setattr(app, "_visibility_for_new", lambda r: "private")
+    monkeypatch.setattr(app.threading, "Thread", _ThreadParada)
+    vistos = []
+    monkeypatch.setattr(app, "_validate_media_url", lambda u: vistos.append(app._open_task_count()) or u)
+    urls = "\n".join(f"https://h{i}.example/v" for i in range(150))
+    r = asyncio.run(app.api_download_advanced(_admin_req(), url="", urls=urls, media_type="video",
+                    quality="best", playlist="false", subtitles="false", sub_langs="pt", auto_subs="false",
+                    thumbnail="false", metadata="false", audio_lang="", container="auto", audio_format="auto"))
+    assert r["submitted"] == 150
+    assert max(vistos) <= 150, max(vistos)
+    assert app._open_task_count() == 150 and app._vagas_reservadas == 0
+
+
+def test_retry_batch_e_transcribe_batch_simultaneos_respeitam_o_teto(monkeypatch):
+    monkeypatch.setattr(app, "YT_DLP_OK", True)
+    monkeypatch.setattr(app, "_visibility_for_new", lambda r: "private")
+    monkeypatch.setattr(app.threading, "Thread", _ThreadParada)
+    monkeypatch.setattr(app, "_validate_media_url", lambda u: (time.sleep(0.002), u)[1])
+    monkeypatch.setattr(app, "_acesso_em_lote", lambda r: (lambda n: None))
+    monkeypatch.setattr(app, "_load_history", lambda: [])
+    nomes = [f"r{i}.mp4" for i in range(450)]
+    monkeypatch.setattr(app, "_load_media", lambda: [{"file": n, "url": f"https://x.example/{n}", "name": n}
+                                                     for n in nomes])
+    for f in ("_save_media", "_mark_pending_visibility", "_save_to_history"):
+        monkeypatch.setattr(app, f, lambda *a, **k: None)
+
+    async def retries():
+        return await asyncio.gather(*[app.api_retry_batch(_req(20 + k), files=json.dumps(nomes[k*150:(k+1)*150]))
+                                      for k in range(3)], return_exceptions=True)
+    r = asyncio.run(retries())
+    assert app._open_task_count() <= app._MAX_OPEN_TASKS, r
+    assert any(getattr(x, "status_code", None) == 429 for x in r), [x if not isinstance(x, dict) else (x.get("submitted"), x.get("total")) for x in r]
+
+    monkeypatch.setattr(app, "_tasks", {})
+
+    async def lotes():
+        return await asyncio.gather(*[app.api_transcribe_batch(
+            _req(30 + k), urls="\n".join(f"https://b{k}-{i}.example/v" for i in range(150)), model="turbo",
+            language="pt", task="transcribe", filter_fillers="false", folder="", transcribe="false",
+            media_type="video", quality="best") for k in range(3)], return_exceptions=True)
+    r = asyncio.run(lotes())
+    assert app._open_task_count() <= app._MAX_OPEN_TASKS, r
+    assert any(getattr(x, "status_code", None) == 429 for x in r), [x if not isinstance(x, dict) else (x.get("submitted"), x.get("total")) for x in r]
+
+
+def test_tentar_de_novo_de_um_item_usa_thread_e_reserva(monkeypatch):
+    monkeypatch.setattr(app, "YT_DLP_OK", True)
+    monkeypatch.setattr(app, "_require_file_access", lambda f, r: None)
+    pelo_pool = []
+    original = app._em_thread_de_rede
+
+    async def espia(request, fn, *args):
+        pelo_pool.append(fn)
+        return await original(request, fn, *args)
+    monkeypatch.setattr(app, "_em_thread_de_rede", espia)
+    monkeypatch.setattr(app, "_retry_item", lambda fn: {"kind": "download", "task_id": "t"})
+    assert asyncio.run(app.api_retry("x.mp4", _admin_req()))["task_id"] == "t"
+    assert pelo_pool == [app._retry_item]
+    monkeypatch.setattr(app, "_tasks", {f"v{i}": {"status": "queued"} for i in range(app._MAX_OPEN_TASKS)})
+    with pytest.raises(app.HTTPException) as e:
+        asyncio.run(app.api_retry("x.mp4", _admin_req()))
+    assert e.value.status_code == 429

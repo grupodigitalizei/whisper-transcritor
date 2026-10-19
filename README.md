@@ -761,7 +761,7 @@ para `/transcricoes` mantendo os filtros da URL; links antigos `/?aba=<tab>` e
 | `POST` | `/api/social/export` | Gera Excel/CSV da coleta (+ aba de Tendências) |
 | `GET` | `/api/social/export-file/{name}` | Baixa a planilha gerada |
 
-> **Segurança:** todos os endpoints com `{filename}` validam o nome contra path traversal (`..`, `/`, `\`, etc.). Os proxies `/api/social/thumb` e `/api/social/media` só falam com o CDN do Instagram/Facebook (trava SSRF, sem seguir redirecionamentos). Como o servidor escuta em `127.0.0.1`, não há autenticação — não exponha em rede sem proxy reverso.
+> **Segurança:** todos os endpoints com `{filename}` validam o nome contra path traversal (`..`, `/`, `\`, etc.). Os proxies `/api/social/thumb` e `/api/social/media` só falam com o CDN do Instagram/Facebook (trava SSRF, sem seguir redirecionamentos). Todas as rotas exigem sessão (e o módulo Redes Sociais, que é só do administrador); o servidor escuta só em `127.0.0.1` e é publicado pelo túnel HTTPS do `publicar.sh` — não o exponha direto na rede.
 
 ---
 
