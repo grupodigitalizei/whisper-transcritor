@@ -484,6 +484,9 @@
     try { sessionStorage.removeItem(CHAVE_LINK); } catch { /* nada a fazer */ }
   }
 
+  // marcador "o token está no cookie" (nunca vai para o servidor como token)
+  const POR_COOKIE = '__cookie__';
+
   function telaRedefinir() {
     // O token é um passe para a conta. Sai da barra de endereço na hora
     // (histórico, print, quem olha por cima do ombro, extensão que lê a
@@ -499,6 +502,9 @@
       const params = new URLSearchParams(window.location.search);
       token = (params.get('token') || '').trim();
       convite = params.get('convite') === '1';
+      // Chegou pelo redirecionamento do servidor: o token está num cookie HttpOnly que só
+      // vai para /api/auth/redefinir (o JS nem o vê). O marcador fica no lugar dele.
+      if (!token && params.get('link') === '1') token = POR_COOKIE;
     } catch { token = ''; }
     if (token) {
       guardarLink(token, convite);
@@ -577,7 +583,8 @@
       mensagem(msg, '');
       const soltar = ocupar(botao, 'Salvando...');
       try {
-        const { res, dados } = await postar('/api/auth/redefinir', { token, senha: a });
+        const { res, dados } = await postar('/api/auth/redefinir',
+          { token: token === POR_COOKIE ? '' : token, senha: a });
         soltar();
         enviando = false;
         if (res.ok && dados.ok) {

@@ -236,7 +236,14 @@ CREATE TRIGGER auditoria_sem_delete_recente BEFORE DELETE ON auditoria
 #                         linha sobrevive à remoção da conta, com o nome congelado.
 #                         Apagar só depois de 90 dias (7776000 s) — a retenção.
 
-MIGRATIONS: list[str] = [_V1]
+# Migração 2 — usuarios.admin_removido_em: quando a conta deixou de ser administradora pela
+# última vez. Fecha o caminho rebaixar → desligar o 2FA pela tela (só vale para não-admin, D3)
+# → promover de novo, que tirava o segundo fator de outro admin em três cliques.
+_V2 = """
+ALTER TABLE usuarios ADD COLUMN admin_removido_em REAL;
+"""
+
+MIGRATIONS: list[str] = [_V1, _V2]
 SCHEMA_VERSION = len(MIGRATIONS)
 
 

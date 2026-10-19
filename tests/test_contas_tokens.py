@@ -262,7 +262,8 @@ def _vizinha(email="vizinha@teste.local"):
     from contas import dois_fatores, tentativas
     b = _u(email, senha="senha-da-vizinha-1")
     sessao_b, _ = sessoes.abrir(b.id)
-    link_b = tokens.criar(b.id, "convite")
+    # recuperação: B já tem senha, e convite só nasce para quem ainda não tem
+    link_b = tokens.criar(b.id, "recuperacao")
     desafio_b = dois_fatores.desafio_criar(b.id)
     for _ in range(3):
         tentativas.registrar_falha(b.email)
@@ -364,3 +365,43 @@ def test_purgar_mantem_links_vivos_e_usados_recentes(relogio):
     tokens.purgar()
     with db.read() as c:
         assert c.execute("SELECT COUNT(*) FROM tokens_senha").fetchone()[0] == 3
+
+
+def test_convite_nao_nasce_para_quem_ja_tem_senha():
+    """Revisão (convite): a pessoa cria a senha com o convite anterior enquanto o admin reenvia;
+    o link novo não pode nascer (trocaria a senha sem pedir a atual por 72 h)."""
+    from _contas import criar_usuario
+    com = criar_usuario(email="ja-tem@teste.local", senha="senha-boa-12345")
+    with pytest.raises(tokens.JaTemSenha):
+        tokens.criar(com.id, "convite")
+    assert tokens.criar(com.id, "recuperacao")            # recuperação continua valendo
+    sem = criar_usuario(email="sem-senha@teste.local")
+    assert tokens.criar(sem.id, "convite")
+
+
+# ── mutação: cada camada da validade do link sozinha ──────────────────────
+def test_link_expirado_nem_calcula_o_scrypt(relogio, monkeypatch):
+    """A pré-checagem barra o link vencido ANTES do hash (rota anônima, ~32 MB por scrypt)."""
+    from contas import senhas
+    u = _u()
+    tok = tokens.criar(u.id)
+    relogio(30 * 60 + 5)
+    monkeypatch.setattr(senhas, "gerar_hash", lambda s: (_ for _ in ()).throw(AssertionError("scrypt rodou")))
+    assert tokens.redefinir_com_token(tok, NOVA) is None
+
+
+def test_link_que_vence_entre_a_conferencia_e_a_troca_nao_vale(monkeypatch):
+    """O UPDATE também confere a validade: o link pode vencer durante o scrypt."""
+    from contas import senhas
+    u = _u()
+    tok = tokens.criar(u.id)
+    orig = senhas.gerar_hash
+    agora_real = db.agora()
+
+    def hash_e_passa_o_tempo(s):
+        out = orig(s)
+        monkeypatch.setattr(db, "agora", lambda: agora_real + 30 * 60 + 5)
+        return out
+    monkeypatch.setattr(senhas, "gerar_hash", hash_e_passa_o_tempo)
+    assert tokens.redefinir_com_token(tok, NOVA) is None
+    assert usuarios.obter(u.id).tem_senha is False

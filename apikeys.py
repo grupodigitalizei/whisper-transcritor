@@ -99,9 +99,19 @@ def _ensure_loaded_locked() -> None:
 
 
 def _persist_locked() -> None:
+    """Junta o que está no disco e grava, com trava de ARQUIVO além da do processo: a CLI
+    (desativar um admin revoga as chaves dele) e o servidor gravam o mesmo arquivo, e sem a
+    trava um flush do servidor entre a leitura e a gravação da CLI apagava a revogação."""
     global _dirty, _last_flush, _file_mtime
-    _merge_from_disk_locked()
-    auth._atomic_write_json(KEYS_FILE, _keys)
+    import fcntl
+    os.makedirs(os.path.dirname(KEYS_FILE) or ".", exist_ok=True)
+    with open(KEYS_FILE + ".lock", "a") as trava:
+        fcntl.flock(trava, fcntl.LOCK_EX)
+        try:
+            _merge_from_disk_locked()
+            auth._atomic_write_json(KEYS_FILE, _keys)
+        finally:
+            fcntl.flock(trava, fcntl.LOCK_UN)
     _file_mtime = _mtime()
     _dirty = False
     _last_flush = time.time()

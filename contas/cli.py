@@ -528,10 +528,23 @@ def _python_serve() -> None:
                          "./venv/bin/python -m contas.cli <comando>")
 
 
+def _registrar_chaves_api() -> None:
+    """D1 também pela CLI: desativar um admin aqui revoga as chaves de API que ele criou, como
+    na tela. A CLI não importa o whisper-app (que registra isso no servidor); o apikeys mora
+    na raiz do app, ao lado deste pacote."""
+    try:
+        import apikeys
+    except ImportError:          # pacote usado fora do app: não há chaves de API para revogar
+        return
+    from contas import usuarios
+    usuarios.registrar_chaves_api(apikeys.active_count_by_creator, apikeys.revoke_by_creator)
+
+
 def main(argv: "list[str] | None" = None) -> int:
     _python_serve()
     args = _parser().parse_args(argv)
     _carregar_env()
+    _registrar_chaves_api()
     if not logging.getLogger().handlers:
         logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:

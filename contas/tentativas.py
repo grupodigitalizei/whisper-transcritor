@@ -63,17 +63,40 @@ def registrar_falha(email: str) -> None:
     _registrar(email, 1)
 
 
-def registrar_barrada(email: str) -> None:
-    """Tentativa que a trava recusou antes de conferir qualquer coisa: NÃO grava nada.
+# Última linha de auditoria de "barrada" por e-mail (em memória): no máximo UMA por janela da
+# trava. Sem isto um ataque que continua depois da 8ª falha ficava invisível; com uma linha
+# por pedido, o próprio ataque encheria a auditoria (que é só de inserção).
+_barradas_auditadas: dict = {}
+_barradas_lock = threading.Lock()
+_BARRADAS_MAX = 5000
 
-    Já gravou (conta = 0). Era a escrita anônima mais barata do login — um
-    INSERT + COMMIT por pedido, sem scrypt, para qualquer e-mail trancado (8
-    senhas erradas trancam um e-mail inventado) — e ninguém lia essas linhas:
-    `travado()` e `_solta_em()` só olham conta = 1. Pior, elas ficavam no
-    caminho do COUNT e do ORDER BY … OFFSET, que rodam dentro do lock global do
-    login. Fica a função, para quem chama continuar dizendo o que aconteceu.
+
+def registrar_barrada(email: str) -> None:
+    """Tentativa que a trava recusou antes de conferir qualquer coisa: NÃO conta na trava.
+
+    Não grava em `tentativas_login` (era a escrita anônima mais barata do login, e
+    `travado()`/`_solta_em()` só olham conta = 1). Mas, para conta que EXISTE, deixa uma
+    linha na auditoria a cada janela da trava (decisão do usuário, como o GC
+    `texto_trancado`): o admin distingue "8 tentativas e parou" de "8 e depois milhares".
     """
-    return None
+    chave = chave_email(email)
+    agora = db.agora()
+    with _barradas_lock:
+        if _barradas_auditadas.get(chave, 0) > agora:
+            return
+        if len(_barradas_auditadas) >= _BARRADAS_MAX:
+            for k in [k for k, ate in _barradas_auditadas.items() if ate <= agora]:
+                del _barradas_auditadas[k]
+            if len(_barradas_auditadas) >= _BARRADAS_MAX:
+                return
+        _barradas_auditadas[chave] = agora + _janela_s()
+    from . import auditoria, usuarios      # tardio: usuarios importa este módulo indiretamente
+    linha = usuarios.linha_por_email(chave)
+    if linha is None:
+        return
+    auditoria.registrar("Acesso", f"Tentativas de entrar em {linha['email']} seguem chegando com o "
+                        "login trancado (barradas pela trava; esta linha sai uma vez por janela)",
+                        alvo_id=int(linha["id"]))
 
 
 def reservar(email: str) -> "int | None":

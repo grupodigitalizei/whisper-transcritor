@@ -312,3 +312,25 @@ def teste_de_configuracao() -> tuple[str, str, str]:
                     "Se você recebeu, está tudo certo. Nenhuma ação é necessária."],
     )
     return assunto, pagina, texto
+
+
+def alerta_codigo_errado(nome: str, quando: str) -> tuple[str, str, str]:
+    """Aviso: alguém acertou a SENHA e errou o código do 2FA (decisão do usuário). Sem link
+    e sem IP (o IP que o app vê pode ser o do túnel); só o horário e o que fazer."""
+    nome = _uma_linha(nome)
+    quando = _uma_linha(quando)
+    assunto = f"{SISTEMA}: tentativa de entrar na sua conta"
+    saudacao = f"Olá, {nome}." if nome else "Olá."
+    corpo = (f"Em {quando}, alguém digitou a sua SENHA certa e errou o código da verificação em "
+             "duas etapas. Se foi você, ignore este aviso.")
+    acao = ("Se não foi você, a sua senha vazou: troque-a agora em Minha conta (ou pelo "
+            "\"Esqueci minha senha\") e avise o administrador.")
+    texto = f"{saudacao}\n\n{corpo}\n\n{acao}\n"
+    pagina = _pagina(
+        etiqueta="Alerta de segurança",
+        titulo="Alguém tentou entrar na sua conta",
+        preheader="A senha estava certa, o código da verificação em duas etapas não.",
+        paragrafos=[f"{_html.escape(saudacao)} {_html.escape(corpo)}"],
+        nota=f"<strong>Não foi você?</strong> {_html.escape(acao)}",
+    )
+    return assunto, pagina, texto

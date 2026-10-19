@@ -350,6 +350,12 @@ class _Senha(_Corpo):
     senha: str = ""
 
 
+class _SenhaECodigo(_Corpo):
+    senha: str = ""
+    # com o 2FA ativo: código do aplicativo atual ou um de recuperação
+    codigo: str = ""
+
+
 class _Codigo(_Corpo):
     codigo: str = ""
 
@@ -360,12 +366,16 @@ class _NovoUsuario(_Corpo):
     is_admin: bool = False
     modulos: "list[str] | None" = None
     enviar_convite: bool = True
+    # a senha DE QUEM CRIA, só exigida para criar um administrador
+    senha: str = ""
 
 
 class _EditarUsuario(_Corpo):
     nome: "str | None" = None
     is_admin: "bool | None" = None
     ativo: "bool | None" = None
+    # a senha DE QUEM EDITA, exigida para mudar o papel de admin e para desativar um admin
+    senha: str = ""
 
 
 class _Modulos(_Corpo):
@@ -432,11 +442,27 @@ def pagina_recuperar(request: Request):
     return _pagina("recuperar.html")
 
 
+# O token do link (convite/redefinição) sai da URL logo na chegada (decisão do usuário): o
+# servidor o guarda num cookie HttpOnly, SameSite=Strict, que só vai para a rota que troca a
+# senha, e redireciona para a página SEM o token. Antes, o `replaceState` do JS tirava o token
+# da barra, mas a visita original (com ?token=) ficava no histórico e no autocompletar do
+# navegador — num computador compartilhado, outra pessoa reabria o link.
+COOKIE_LINK = "wt_link"
+_COOKIE_LINK_PATH = "/api/auth/redefinir"
+_COOKIE_LINK_MAX_S = 2 * 3600
+
+
 @router.get("/redefinir-senha", response_class=HTMLResponse)
 def pagina_redefinir(request: Request):
-    # O token vem na URL (é assim que chega por e-mail). `no-referrer` impede
-    # que qualquer recurso externo carregado por engano leve o endereço — com o
-    # token — no cabeçalho Referer. O JS ainda o tira da barra de endereço.
+    # `no-referrer`: nenhum recurso externo carregado por engano leva o endereço no Referer.
+    token = (request.query_params.get("token") or "").strip()
+    if token and len(token) <= tokens._TOKEN_MAX:
+        destino = "/redefinir-senha?link=1" + ("&convite=1" if request.query_params.get("convite") == "1" else "")
+        resp = Response(status_code=303, headers={"Location": destino, "Referrer-Policy": "no-referrer",
+                                                  "Cache-Control": "no-store"})
+        resp.set_cookie(COOKIE_LINK, token, max_age=_COOKIE_LINK_MAX_S, path=_COOKIE_LINK_PATH,
+                        httponly=True, samesite="strict", secure=cookie_seguro(request))
+        return resp
     return _pagina("redefinir.html", **{"Referrer-Policy": "no-referrer"})
 
 
@@ -579,7 +605,6 @@ _ESQUECI_TOTAL = 30
 _ESQUECI_JANELA_S = 3600
 _ESQUECI_EM_VOO_MAX = 8
 _esqueci_trava = threading.Lock()
-_esqueci_total: "deque[float]" = deque()
 _esqueci_por_email: "dict[int, deque]" = {}
 _esqueci_avisado: "dict[object, float]" = {}
 _esqueci_banco: "str | None" = None
@@ -597,7 +622,6 @@ def _esqueci_mesmo_banco() -> None:
     caminho = db.db_path()
     if caminho != _esqueci_banco:
         _esqueci_banco = caminho
-        _esqueci_total.clear()
         _esqueci_por_email.clear()
         _esqueci_avisado.clear()
         _esqueci_em_voo = 0
@@ -630,8 +654,6 @@ def _esqueci_pode(usuario_id: int) -> "str | None":
     with _esqueci_trava:
         _esqueci_mesmo_banco()
         limite = agora - _ESQUECI_JANELA_S
-        while _esqueci_total and _esqueci_total[0] <= limite:
-            _esqueci_total.popleft()
         for chave in list(_esqueci_por_email):
             fila = _esqueci_por_email[chave]
             while fila and fila[0] <= limite:
@@ -641,9 +663,11 @@ def _esqueci_pode(usuario_id: int) -> "str | None":
         fila = _esqueci_por_email.get(int(usuario_id))
         if fila is not None and len(fila) >= _ESQUECI_POR_EMAIL:
             return "por_conta"
-        if len(_esqueci_total) >= _ESQUECI_TOTAL:
+        # Teto global em CONTAS DIFERENTES na janela (decisão do usuário), não em envios: com
+        # envios, quem sabia 5 e-mails reais esgotava o teto (5 × 6) e ninguém mais recebia
+        # link. Conta que já recebeu nesta janela não pesa de novo — o teto dela é o de cima.
+        if fila is None and len(_esqueci_por_email) >= _ESQUECI_TOTAL:
             return "global"
-        _esqueci_total.append(agora)
         _esqueci_por_email.setdefault(int(usuario_id), deque()).append(agora)
         return None
 
@@ -658,6 +682,17 @@ def _esqueci_avisar(chave, texto: str, *args) -> None:
             return
         _esqueci_avisado[chave] = agora
     log.warning(texto, *args)
+
+
+def _esqueci_marcar_auditoria(chave) -> bool:
+    """True no máximo uma vez por janela para a mesma chave (linha de auditoria)."""
+    agora = db.agora()
+    with _esqueci_trava:
+        ultimo = _esqueci_avisado.get(("auditoria", chave))
+        if ultimo is not None and agora - ultimo < _ESQUECI_JANELA_S:
+            return False
+        _esqueci_avisado[("auditoria", chave)] = agora
+    return True
 
 
 def _esqueci_em_segundo_plano(email: str, ip: "str | None", ua: "str | None") -> None:
@@ -680,9 +715,16 @@ def _esqueci_em_segundo_plano(email: str, ip: "str | None", ua: "str | None") ->
             else:
                 _esqueci_avisar("global",
                                 "Recuperação de senha pedida por %s NÃO foi enviada: o teto "
-                                "global de %d envios por hora foi atingido. Se ninguém da "
+                                "global de %d contas por hora foi atingido. Se ninguém da "
                                 "equipe pediu tantos links, alguém está pedindo em nome de "
                                 "várias contas.", mascarado, _ESQUECI_TOTAL)
+                # E uma linha na auditoria por janela (decisão do usuário): o log do servidor
+                # ninguém lê, e a equipe sem link de recuperação precisa de um motivo visível.
+                if _esqueci_marcar_auditoria("global-auditoria"):
+                    auditoria.registrar(
+                        "Acesso", f"Recuperação de senha suspensa por uma hora: {_ESQUECI_TOTAL} "
+                        "contas diferentes já pediram link nesta janela (possível pedido em massa "
+                        "em nome de várias contas)", ip=ip, user_agent=ua)
             return
         # O pedido antes do resultado do envio (que `enviar_recuperacao`
         # registra), para a auditoria ler na ordem em que aconteceu.
@@ -704,7 +746,8 @@ def _esqueci_em_segundo_plano(email: str, ip: "str | None", ua: "str | None") ->
                 log.info("Recuperação de senha pedida por %s, que tem um convite válido "
                          "pendente; o e-mail não está configurado: nada enviado.", mascarado)
                 return
-            envio = convites.enviar(usuario, por=convites.POR_ESQUECI, manter_anteriores=True)
+            # convite reenviado pelo "esqueci": o novo, se sair, mata os anteriores (decisão)
+            envio = convites.enviar(usuario, por=convites.POR_ESQUECI, manter_anteriores=False)
             if envio.barrado:
                 log.info("Recuperação de senha pedida por %s, que tem um convite válido "
                          "pendente: o teto de convites da hora foi atingido; nada enviado.",
@@ -789,11 +832,15 @@ def api_redefinir(request: Request, corpo: "_Redefinir | None" = None):
     # custar o link), e a troca derruba todas as sessões — se o pedido veio de
     # um acesso indevido, sessões antigas vivas não adiantariam nada. Não loga
     # sozinho: entrar continua exigindo e-mail, senha e o segundo fator.
-    usuario_id = tokens.redefinir_com_token(corpo.token, corpo.senha,
+    # o token vem do cookie que a página de chegada gravou (ou, links antigos e a CLI, no corpo)
+    token = corpo.token or request.cookies.get(COOKIE_LINK) or ""
+    usuario_id = tokens.redefinir_com_token(token, corpo.senha,
                                             ip=ip_de(request), user_agent=_ua(request))
     if not usuario_id:
         raise ContaErro("Link inválido ou expirado. Peça um novo.", 400)
-    return JSONResponse({"ok": True})
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE_LINK, path=_COOKIE_LINK_PATH)      # link gasto: o cookie sai junto
+    return resp
 
 
 # ── 7.3 API com sessão ──────────────────────────────────────────────────
@@ -921,18 +968,22 @@ def api_conta_encerrar(request: Request, corpo: "_EncerrarSessoes | None" = None
 # pior, cadastrar o aplicativo do atacante e trancar o dono do lado de fora.
 
 @router.post("/api/conta/2fa/iniciar")
-def api_2fa_iniciar(request: Request, corpo: "_Senha | None" = None):
+def api_2fa_iniciar(request: Request, corpo: "_SenhaECodigo | None" = None):
     """Gera o segredo e devolve o QR. Ainda NÃO liga o 2FA.
 
     Pede a senha também na primeira ativação (lição do GC): sem isso, um cookie
     roubado chamava iniciar + confirmar, cadastrava o PRÓPRIO aplicativo, e a
     confirmação derrubava as outras sessões — inclusive a do dono.
     """
-    corpo = corpo or _Senha()
+    corpo = corpo or _SenhaECodigo()
     usuario, _sessao = _logado(request)
     acesso.conferir_senha_atual(usuario, corpo.senha,
                                 acao="o cadastro da verificação em duas etapas",
                                 ip=ip_de(request), user_agent=_ua(request))
+    # "Trocar de aparelho" (2FA já ativo): também um código do aparelho atual/recuperação
+    acesso.conferir_segundo_fator(usuario, corpo.codigo,
+                                  acao="a troca de aparelho da verificação em duas etapas",
+                                  ip=ip_de(request), user_agent=_ua(request))
     segredo = dois_fatores.iniciar(usuario.id)
     uri = totp.uri_para_aplicativo(segredo, usuario.email,
                                    contas.config().emissor_totp)
@@ -1003,12 +1054,15 @@ def api_2fa_cancelar(request: Request):
 
 
 @router.post("/api/conta/2fa/desligar")
-def api_2fa_desligar(request: Request, corpo: "_Senha | None" = None):
-    corpo = corpo or _Senha()
+def api_2fa_desligar(request: Request, corpo: "_SenhaECodigo | None" = None):
+    corpo = corpo or _SenhaECodigo()
     usuario, _sessao = _logado(request)
     acesso.conferir_senha_atual(usuario, corpo.senha,
                                 acao="o desligamento da verificação em duas etapas",
                                 ip=ip_de(request), user_agent=_ua(request))
+    acesso.conferir_segundo_fator(usuario, corpo.codigo,
+                                  acao="o desligamento da verificação em duas etapas",
+                                  ip=ip_de(request), user_agent=_ua(request))
     dois_fatores.desligar(usuario.id)
     auditoria.registrar("Conta", "Desativou a verificação em duas etapas",
                         ator=usuario, ip=ip_de(request), user_agent=_ua(request))
@@ -1073,6 +1127,7 @@ def api_admin_listar(request: Request):
         item["sessoes_ativas"] = sessoes.contar_ativas(u.id)
         # D1: o aviso antes de rebaixar/desativar diz quantas chaves vão ser revogadas
         item["chaves_api_ativas"] = usuarios.chaves_api_ativas(u.id) if u.is_admin else 0
+        item["ex_admin_recente"] = (not u.is_admin) and usuarios.foi_admin_ha_pouco(u.id)
         saida.append(item)
     return JSONResponse({"usuarios": saida,
                          "modulos": modulos.catalogo_publico(),
@@ -1087,6 +1142,12 @@ def api_admin_criar(request: Request, corpo: "_NovoUsuario | None" = None):
     admin, _sessao = _admin(request)
     # Conta nasce SEM senha: quem define é a própria pessoa, pelo link do
     # convite. O admin nunca conhece a senha de ninguém.
+    if corpo.is_admin:
+        # Decisão do usuário: criar um administrador pede a senha de quem cria (um cookie de
+        # admin roubado não pode, sozinho, criar um admin para o próprio invasor).
+        acesso.conferir_senha_atual(admin, corpo.senha,
+                                    acao=f"a criação do administrador {corpo.email[:120]}",
+                                    ip=ip_de(request), user_agent=_ua(request))
     novo = usuarios.criar(usuarios.normaliza_email(corpo.email), " ".join(corpo.nome.split()),
                           is_admin=bool(corpo.is_admin),
                           modulos=corpo.modulos, por=admin.id)
@@ -1103,6 +1164,16 @@ def api_admin_editar(request: Request, usuario_id: int,
     corpo = corpo or _EditarUsuario()
     admin, _sessao = _admin(request)
     nome = None if corpo.nome is None else " ".join(corpo.nome.split())
+    alvo = _alvo(usuario_id)
+    muda_papel = corpo.is_admin is not None and bool(corpo.is_admin) != alvo.is_admin
+    desativa_admin = corpo.ativo is False and alvo.is_admin and alvo.ativo
+    if muda_papel or desativa_admin:
+        # Decisão do usuário: mudar quem é administrador ou desativar um administrador pede a
+        # senha de quem faz (derrubar os outros admins num clique não pode bastar um cookie).
+        acao = ("a desativação do administrador " if desativa_admin and not muda_papel
+                else "a mudança de papel de ") + alvo.email
+        acesso.conferir_senha_atual(admin, corpo.senha, acao=acao,
+                                    ip=ip_de(request), user_agent=_ua(request))
     # As auto-proteções (último admin, tirar o próprio acesso) e a queda das
     # sessões ao desativar moram em `usuarios.atualizar`, para valerem também
     # na CLI.
@@ -1150,7 +1221,8 @@ def api_admin_encerrar(request: Request, usuario_id: int):
     return JSONResponse({"ok": True, "encerradas": n})
 
 
-_MSG_2FA_DE_ADMIN = ("A verificação em duas etapas de um administrador não sai por esta tela. "
+_MSG_2FA_DE_ADMIN = ("A verificação em duas etapas de um administrador (ou de quem deixou de ser "
+                     "há menos de 30 dias) não sai por esta tela. "
                      "A própria pessoa desliga em Minha conta; se ela perdeu o telefone, use o "
                      "terminal: ./venv/bin/python -m contas.cli desligar-2fa {email}")
 
@@ -1161,7 +1233,9 @@ def api_admin_2fa_desligar(request: Request, usuario_id: int,
     corpo = corpo or _Senha()
     admin, _sessao = _admin(request)
     alvo = _alvo(usuario_id)
-    if alvo.is_admin:
+    # Quem deixou de ser admin há pouco conta como admin: senão rebaixar → desligar → promover
+    # de novo tirava o 2FA de outro administrador em três cliques.
+    if alvo.is_admin or usuarios.foi_admin_ha_pouco(alvo.id):
         # Como no GC, ninguém mexe no 2FA de um administrador pela tela: uma
         # sessão de admin comprometida (com a senha) tiraria o segundo fator
         # dos OUTROS admins num clique. O próprio desliga em Minha conta; o

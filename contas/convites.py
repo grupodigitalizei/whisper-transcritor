@@ -456,6 +456,9 @@ def _enviar_com_token_e_hash(usuario, tipo: str, tag: str, montar, *,
         assunto, html, texto = montar(tokens.link(token, convite=(tipo == "convite")))
         r = email_resend.enviar(usuario.email, assunto, html, texto,
                                 tags=[{"name": "tipo", "value": tag}])
+    except tokens.JaTemSenha as e:
+        # Criou a senha entre a conferência de quem chamou e o token: nenhum link nasce.
+        return email_resend.Resultado(False, motivo=str(e)), None
     except tokens.ContaInativa:
         # Desativada entre a conferência de quem chamou e o token: nenhum
         # link nasceu, nenhum e-mail sai.
@@ -480,7 +483,7 @@ def _enviar_com_token_e_hash(usuario, tipo: str, tag: str, montar, *,
     return r, (sessoes.sha(token) if token is not None else None)
 
 
-def enviar_recuperacao(usuario, *, manter_anteriores: bool = True) -> None:
+def enviar_recuperacao(usuario, *, manter_anteriores: bool = False) -> None:
     """Cria o token de recuperação, manda o e-mail e REGISTRA o resultado. Nunca levanta.
 
     Roda fora da requisição (`disparar`): a resposta de `/api/auth/esqueci` é a mesma
@@ -494,8 +497,10 @@ def enviar_recuperacao(usuario, *, manter_anteriores: bool = True) -> None:
 
     Sem e-mail configurado, nenhum token nasce (criar mataria o link que o
     administrador pode ter gerado no terminal, sem que ninguém recebesse outro).
-    Com e-mail, os links anteriores continuam valendo (`manter_anteriores`,
-    ver `_enviar_com_token`): este envio é pedido por qualquer anônimo.
+    Com e-mail, os links anteriores morrem quando ESTE sai (como no GC e no plano, decisão
+    do usuário): dois links vivos dobravam a janela de exposição, e pedir um novo é o jeito
+    de matar um que vazou. Quem pede é anônimo, mas o link novo vai para a caixa da dona —
+    derrubar o anterior não tira o acesso dela. Se o envio falha, os anteriores ficam.
     """
     try:
         if not configurado():
@@ -525,6 +530,34 @@ def enviar_recuperacao(usuario, *, manter_anteriores: bool = True) -> None:
         _auditar("Acesso", frase, ator=usuario, alvo_id=usuario.id)
     except Exception as exc:                                     # noqa: BLE001
         log.error("recuperação de senha: falha ao registrar (%s)", type(exc).__name__)
+
+
+# Aviso de código do 2FA errado depois da senha certa: no máximo 1 por conta por hora.
+_avisos_codigo: dict = {}
+_avisos_codigo_lock = threading.Lock()
+AVISO_CODIGO_INTERVALO_S = 3600
+
+
+def avisar_codigo_errado(usuario) -> bool:
+    """Manda (em segundo plano) o alerta para a dona da conta. False = não mandou (sem
+    e-mail configurado ou já avisou na última hora). Nunca levanta."""
+    try:
+        if not configurado():
+            return False
+        import time as _t
+        agora = _t.time()
+        with _avisos_codigo_lock:
+            if agora - _avisos_codigo.get(usuario.id, 0) < AVISO_CODIGO_INTERVALO_S:
+                return False
+            _avisos_codigo[usuario.id] = agora
+        quando = _t.strftime("%d/%m/%Y às %H:%M", _t.localtime(agora))
+        assunto, html, texto = email_modelos.alerta_codigo_errado(usuario.nome, quando)
+        disparar(lambda: email_resend.enviar(usuario.email, assunto, html, texto,
+                                             tags=[{"name": "tipo", "value": "alerta_2fa"}]))
+        return True
+    except Exception as exc:                                     # noqa: BLE001
+        log.error("alerta de código errado: %s", type(exc).__name__)
+        return False
 
 
 def disparar(tarefa: Callable[[], None]) -> None:

@@ -605,6 +605,10 @@ def desafio_resolver_para_sessao(token: str, codigo: str, *, ip: str | None = No
         # senha, e passado o limite o próprio login para de abrir desafio novo.
         auditoria.registrar("Acesso", "Código de verificação incorreto", ator=usuario,
                             alvo_id=usuario.id, ip=ip, user_agent=user_agent)
+        # Decisão do usuário: quem chegou aqui ACERTOU a senha — avisa a dona por e-mail
+        # (1 por hora), sinal de que a senha vazou. Sem e-mail configurado, só a auditoria.
+        from . import convites            # tardio: convites importa este módulo
+        convites.avisar_codigo_errado(usuario)
         raise ContaErro(_GENERICO, 401)
 
     # Acertou: a falha provisória sai, e o desafio é consumido — condicional:

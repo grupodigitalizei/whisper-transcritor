@@ -57,13 +57,17 @@ def get_conversa(cid: int) -> dict | None:
         return _conv(c.execute("SELECT * FROM conversas WHERE id = ?", (cid,)).fetchone())
 
 
-def list_conversas(owner: str | None) -> list[dict]:
-    """owner=None: todas (admin)."""
+def list_conversas(owner: "str | tuple | None") -> list[dict]:
+    """owner=None: todas (admin). Uma tupla lista os de vários donos (a pessoa e os antigos
+    "public", da época da senha compartilhada)."""
     sql = ("SELECT c.id, c.owner, c.title, c.model, c.effort, c.web, c.state, c.error, "
            "c.created_at, c.updated_at, (SELECT COUNT(*) FROM mensagens m WHERE m.conversa_id = c.id) "
            "AS n_msgs FROM conversas c")
     args: tuple = ()
-    if owner is not None:
+    if isinstance(owner, tuple):
+        sql += " WHERE c.owner IN (" + ",".join("?" * len(owner)) + ")"
+        args = owner
+    elif owner is not None:
         sql += " WHERE c.owner = ?"
         args = (owner,)
     sql += " ORDER BY c.updated_at DESC, c.id DESC"

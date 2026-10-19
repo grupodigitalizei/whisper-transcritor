@@ -57,10 +57,12 @@ def test_migracao_cria_todas_as_tabelas_indices_e_triggers():
 
 
 def test_versao_do_esquema():
-    assert db.SCHEMA_VERSION == len(db.MIGRATIONS) == 1
-    assert db.schema_version() == 1
+    assert db.SCHEMA_VERSION == len(db.MIGRATIONS) == 2
+    assert db.schema_version() == 2
     with db.read() as c:
-        assert c.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert c.execute("PRAGMA user_version").fetchone()[0] == 2
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(usuarios)")}
+    assert "admin_removido_em" in cols
 
 
 def test_permissoes_arquivo_0600_e_pasta_0700():

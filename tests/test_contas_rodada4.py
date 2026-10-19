@@ -86,7 +86,7 @@ def test_migracao_que_reconstroi_usuarios_nao_apaga_em_cascata(monkeypatch):
     monkeypatch.setattr(db, "MIGRATIONS", db.MIGRATIONS + [rebuild])
     monkeypatch.setattr(db, "SCHEMA_VERSION", len(db.MIGRATIONS))
     db._ready.clear()
-    assert db.schema_version() == 2
+    assert db.schema_version() == len(db.MIGRATIONS)
     with db.read() as c:
         depois = {t: c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
                   for t in ("sessoes", "usuario_modulos", "tokens_senha")}
@@ -99,13 +99,14 @@ def test_migracao_que_quebra_referencia_e_recusada(monkeypatch):
     u = usuarios.criar("ref-mig@teste.local")
     sessoes.abrir(u.id)
     # Com FK desligado na migração, quem garante a integridade é o foreign_key_check.
-    monkeypatch.setattr(db, "MIGRATIONS", db.MIGRATIONS + ["DELETE FROM usuarios"])
+    originais = list(db.MIGRATIONS)
+    monkeypatch.setattr(db, "MIGRATIONS", originais + ["DELETE FROM usuarios"])
     monkeypatch.setattr(db, "SCHEMA_VERSION", len(db.MIGRATIONS))
     db._ready.clear()
     with pytest.raises(RuntimeError, match="referências quebradas"):
         db.schema_version()
-    monkeypatch.setattr(db, "MIGRATIONS", db.MIGRATIONS[:1])
-    monkeypatch.setattr(db, "SCHEMA_VERSION", 1)
+    monkeypatch.setattr(db, "MIGRATIONS", originais)
+    monkeypatch.setattr(db, "SCHEMA_VERSION", len(originais))
     db._ready.clear()
     assert usuarios.obter(u.id) is not None               # o ROLLBACK desfez tudo
 

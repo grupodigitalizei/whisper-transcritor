@@ -113,6 +113,14 @@
             <input type="checkbox" id="usr-novo-admin" onchange="alternarAdminNovoUsuario()" />
             <span><strong>Administrador</strong> — vê e administra tudo, inclusive esta tela.</span>
           </label>
+          <!-- criar um administrador pede a SUA senha (decisão: um cookie de admin roubado não
+               pode, sozinho, criar um admin para o invasor) -->
+          <div class="field" id="usr-novo-senha-wrap" hidden>
+            <input type="email" class="usr-usuario-oculto" autocomplete="username" tabindex="-1" aria-hidden="true" style="display:none" />
+            <label class="field-label" for="usr-novo-senha">A sua senha (de administrador)</label>
+            <input type="password" id="usr-novo-senha" class="input" autocomplete="current-password"
+                   autocapitalize="off" spellcheck="false" maxlength="1024" aria-describedby="usr-novo-msg" />
+          </div>
           <fieldset class="usr-modulos" id="usr-novo-modulos">
             <legend class="field-label">Módulos que a pessoa vê</legend>
             <div class="usr-modulos-lista" id="usr-novo-modulos-lista"></div>
@@ -166,7 +174,7 @@
     <div class="overlay" id="usr-senha-overlay" role="alertdialog" aria-modal="true" aria-labelledby="usr-senha-titulo"
          aria-describedby="usr-senha-texto"
          onclick="if (event.target === this) fecharModalUsuarios('usr-senha-overlay')" onkeydown="teclaModalUsuarios(event, 'usr-senha-overlay')">
-      <form method="post" class="modal usr-modal" onsubmit="confirmarDesligar2faUsuario(event)" novalidate>
+      <form method="post" class="modal usr-modal" onsubmit="confirmarSenhaUsuarios(event)" novalidate>
         <div class="modal-head">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--red)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
           <h2 class="modal-title" id="usr-senha-titulo">Desligar a verificação em duas etapas</h2>

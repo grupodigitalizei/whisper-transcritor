@@ -269,7 +269,7 @@ def test_definir_senha_pela_cli_mata_links_e_desafios_pendentes(monkeypatch):
     # Revisão, achados 1 e 13: o link de convite/recuperação entregue antes e o
     # desafio de 2FA aberto com a senha antiga não sobrevivem à troca.
     u = usuarios.criar("pendentes@teste.local", senha=SENHA)
-    tok = tokens.criar(u.id, "convite")
+    tok = tokens.criar(u.id, "recuperacao")      # quem tem senha só tem link de recuperação
     desafio = dois_fatores.desafio_criar(u.id)
     _stdin(monkeypatch, "senha-nova-da-cli-123\n")
     _rodar(["definir-senha", "pendentes@teste.local", "--senha-stdin"])
@@ -543,3 +543,14 @@ def test_link_recuperacao_de_convidado_manda_para_o_convite(monkeypatch, enviar)
     assert tokens.contar_links_vivos(u.id, "convite") == 1          # o convite segue vivo
     assert tokens.contar_links_vivos(u.id, "recuperacao") == 0
     assert tokens.redefinir_com_token(convite, "senha-nova-123456") == u.id
+
+
+def test_desativar_admin_pela_cli_revoga_as_chaves_de_api_dele(monkeypatch):
+    """Revisão (Bearer, D1): a CLI é o caminho de resgate; desativar por ela também revoga."""
+    import apikeys
+    a = usuarios.criar("cli-chaves@teste.local", senha=SENHA, is_admin=True)
+    usuarios.criar("outro-admin-cli@teste.local", senha=SENHA, is_admin=True)
+    _r, chave = apikeys.create_key("do admin", created_by=a.id)
+    _r2, outra = apikeys.create_key("de ninguém")
+    _rodar(["desativar", "cli-chaves@teste.local"])
+    assert apikeys.verify(chave) is None and apikeys.verify(outra) is not None

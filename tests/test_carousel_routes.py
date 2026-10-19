@@ -851,3 +851,14 @@ def test_storage_conhece_a_categoria_carrosseis():
     import storage
     cat = storage.CATEGORIAS["carousels"]
     assert cat["regeneravel"] is False and cat["pasta"].endswith(os.path.join(".whisper_data", "carousels"))
+
+
+def test_carrossel_da_equipe_nao_le_transcricao_que_virou_privada(monkeypatch):
+    """Revisão (itens privados): o job lê depois do pedido; o item pode ter virado privado."""
+    monkeypatch.setattr(app, "_load_result_files", lambda f: {"text": "texto da aula"})
+    monkeypatch.setattr(app, "_visibility_for_file", lambda f, *a, **k: app.VIS_PRIVATE)
+    with pytest.raises(ValueError):
+        app._carousel_load_transcript("aula.mp4", user=app.auth.ROLE_PUBLIC)
+    assert app._carousel_load_transcript("aula.mp4", user=app.auth.ROLE_ADMIN) == "texto da aula"
+    monkeypatch.setattr(app, "_visibility_for_file", lambda f, *a, **k: app.VIS_PUBLIC)
+    assert app._carousel_load_transcript("aula.mp4", user=app.auth.ROLE_PUBLIC) == "texto da aula"

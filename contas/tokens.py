@@ -65,6 +65,10 @@ class ContaInativa(contas.ContaErro):
         super().__init__(mensagem, 400)
 
 
+class JaTemSenha(ContaInativa):
+    """Convite pedido para quem já criou a senha (corrida com o convite anterior)."""
+
+
 def criar(usuario_id: int, tipo: str = "recuperacao", minutos: int | None = None,
           *, invalidar_anteriores: bool = True) -> str:
     """Cria um token de uso único e devolve o token EM CLARO (só quem chama o vê).
@@ -107,11 +111,19 @@ def criar(usuario_id: int, tipo: str = "recuperacao", minutos: int | None = None
         # pode cair a desativação de outro admin; a limpeza dela (os links
         # pendentes morrem) rodava ANTES de este token existir, e ele ficava
         # vivo esperando a reativação para trocar a senha.
+        # Convite só para quem ainda NÃO tem senha, conferido aqui dentro: quem chama leu
+        # `tem_senha` antes, e a pessoa podia criar a senha com o convite anterior nesse meio
+        # tempo — o link novo nascia vivo, trocando a senha sem pedir a atual por 72 h.
+        so_sem_senha = " AND senha_hash IS NULL" if tipo == "convite" else ""
         n = c.execute("INSERT INTO tokens_senha (token_hash, usuario_id, tipo, criado_em, expira_em) "
-                      "SELECT ?, id, ?, ?, ? FROM usuarios WHERE id = ? AND ativo = 1",
+                      "SELECT ?, id, ?, ?, ? FROM usuarios WHERE id = ? AND ativo = 1" + so_sem_senha,
                       (sessoes.sha(token), tipo, agora, agora + minutos * 60,
                        int(usuario_id))).rowcount
         if not n:
+            if so_sem_senha and c.execute("SELECT 1 FROM usuarios WHERE id = ? AND ativo = 1",
+                                          (int(usuario_id),)).fetchone():
+                raise JaTemSenha("A conta já tem senha: o convite não vale mais. Para trocar a "
+                                 "senha, use a recuperação.")
             raise ContaInativa("A conta está desativada (ou não existe): nenhum link foi criado.")
         if invalidar_anteriores:
             c.execute("UPDATE tokens_senha SET usado_em = ? "

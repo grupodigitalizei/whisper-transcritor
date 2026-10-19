@@ -236,6 +236,22 @@ No dia da troca, ninguém consegue entrar até você criar a sua conta:
    `.env.senhas` ou outro arquivo `.env.*` na pasta do app (fica fora do git, então
    não aparece no `git status`), uma nota, o gerenciador de senhas. Elas não abrem
    mais o app, mas continuam valendo onde tiverem sido reaproveitadas.
+   `WHISPER_ADMIN_PASSWORD` e `WHISPER_PUBLIC_PASSWORD` agora são **ignoradas**:
+   tire as duas do `.env` e de qualquer script de inicialização (ficariam lá com a
+   senha antiga em texto puro). Prefira apagar `sessions.json` **no dia da troca**:
+   se um dia voltar para a versão antiga, ela aceitaria os cookies de até 30 dias.
+6. **Chaves de API antigas.** As chaves criadas antes das contas não guardam quem as
+   criou, então não são revogadas sozinhas quando alguém deixa de ser admin (as novas
+   são). Revise a lista em *Configurações e Integrações → API e webhooks* e revogue as
+   que não reconhece; recrie as que ainda usa.
+7. **Roteiros da época da senha compartilhada:** os que a equipe fez continuam visíveis
+   (e editáveis) para toda conta com o módulo Roteiros, marcados "Equipe (antes das
+   contas)"; os do admin antigo só o administrador vê. Os roteiros novos são por pessoa.
+
+> **Voltar para a versão antiga (rollback).** A versão antiga não conhece a pasta
+> `.whisper_data/contas` e a mostra em *Armazenamento → Sobras* como apagável — **não
+> apague**: ali estão todas as contas, o 2FA e a auditoria. A volta também reativa a
+> senha compartilhada antiga (`auth.json`).
 
 ### E-mail (convite e "esqueci minha senha")
 
@@ -323,11 +339,13 @@ ele, a senha é pedida duas vezes sem aparecer na tela.
 ### Módulos (abas por pessoa)
 
 Em *Admin → Usuários* você escolhe, para cada conta da equipe, quais destes
-módulos ela vê: **Transcrições**, **Vídeos salvos**, **Biblioteca de Mídia**,
-**Download Avançado** e **Carrosséis** (conta nova já vem com os cinco — é o
-acesso que a equipe tinha). As abas de administração (Enviar, Transcrições
-Públicas, Assinaturas, Redes Sociais, Armazenamento, Comprimir, API e
-Integrações, Configurações de IA, Usuários) continuam só do administrador.
+módulos ela vê: **Transcrições**, **Biblioteca de conhecimento**, **Repositório de
+Mídia**, **Download Avançado**, **Carrosséis** e **Roteiros** (conta nova já vem
+com os seis — é o acesso que a equipe tinha). Em Roteiros cada pessoa vê só os
+próprios roteiros; o administrador vê todos, com o nome de quem criou. As abas de
+administração (Enviar, Transcrições Públicas, Assinaturas, Redes Sociais,
+Armazenamento, Comprimir, Configurações e Integrações — Geral, IA, Roteiros, API e
+webhooks —, Usuários) continuam só do administrador.
 *Minha conta* (`/conta`) é de todo mundo.
 
 Sem o módulo, a aba some do menu, a página leva para a primeira tela liberada
@@ -345,18 +363,25 @@ e a API do módulo responde `403`.
 > Biblioteca** (as duas telas fazem isso). Renomear e apagar pasta são **só do
 > administrador**, com ou sem módulo.
 >
-> **Biblioteca e Download** barram as APIs que só a aba deles usa (Biblioteca:
-> listar, apagar um item por vez, baixar com extras e baixar em ZIP — apagar em
-> lote e "Excluir o post inteiro" são só do administrador; Download: o download
-> avançado e a leitura de playlist). Ficam abertas, para quem tem acesso ao
-> item, as rotas que outras abas dividem com elas: baixar o arquivo original
-> (`/api/download-media/`) e abrir os extras (`/api/media-extra/`), que a aba
-> Transcrições também usa, e os downloads do botão do topo, que todas as
-> contas veem: o simples (`/api/yt-download-only`) e o **"Apenas baixar" em
-> lote** (`POST /api/transcribe-batch` com `transcribe=false`, até 150 links,
-> com tipo de mídia e qualidade). Tirar o Download Avançado de alguém tira a
-> tela de Download e a leitura de playlist, **não** o download em lote do
-> topo. Vídeos salvos e Carrosséis têm API própria e são barrados por inteiro.
+> **Repositório de Mídia e Download** barram as APIs que só a aba deles usa
+> (Repositório: listar, apagar um item por vez, baixar com extras e baixar em ZIP —
+> apagar em lote e "Excluir o post inteiro" são só do administrador; Download: o
+> download avançado e a leitura de playlist).
+>
+> **Rotas divididas entre abas — basta ter UM dos módulos que as usam** (quem não
+> tem nenhum recebe `403`): baixar o arquivo original (`/api/download-media/`), abrir
+> os extras (`/api/media-extra/`) e o ZIP com o original
+> (`/api/download-with-original/`) exigem **Transcrições ou Repositório de Mídia**;
+> os downloads do botão do topo — o simples (`/api/yt-download-only`) e o **"Apenas
+> baixar" em lote** (`POST /api/transcribe-batch` com `transcribe=false`, até 150
+> links) — exigem **Repositório de Mídia, Transcrições ou Download Avançado**. Criar
+> uma pasta nova pelo campo "pasta" das rotas de transcrever também exige
+> Transcrições ou Repositório (pasta que já existe vale para todos). Biblioteca de
+> conhecimento, Carrosséis e Roteiros têm API própria e são barrados por inteiro.
+>
+> **Chaves de API (D1):** cada chave guarda quem a criou. Quando essa conta deixa de
+> ser administradora ou é desativada (pela tela ou pela CLI), as chaves dela são
+> revogadas na hora — a tela avisa quantas antes de confirmar.
 
 ### Como um item vai para a Área Pública
 

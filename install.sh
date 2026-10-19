@@ -113,6 +113,11 @@ if [ ! -d venv ]; then
   log "Criando o ambiente virtual (venv/)..."
   "$PYTHON_BIN" -m venv venv || die "Falha ao criar o venv."
 fi
+# O venv reaproveitado pode ter sido criado com OUTRO Python: a conferência de cima olhou
+# o $PYTHON_BIN. O que roda o app é o do venv — confere nele o SQLite 3.35+ e o scrypt.
+./venv/bin/python -c 'import sqlite3, hashlib, sys; sys.exit(0 if sqlite3.sqlite_version_info >= (3, 35, 0) and hasattr(hashlib, "scrypt") else 1)' \
+  || die "O Python do venv/ não serve para o login por contas (precisa de SQLite 3.35+ e hashlib.scrypt).
+Apague a pasta venv/ e rode o instalador de novo (ou use PYTHON_BIN=... com um Python mais novo)."
 
 log "Instalando dependências Python (pode demorar alguns minutos)..."
 ./venv/bin/python -m pip install --quiet --upgrade pip \

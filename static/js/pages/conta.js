@@ -367,6 +367,10 @@ function pedirSenha2faConta(acao) {
   btn.textContent = p.botao;
   btn.className = acao === 'desligar' ? 'btn ct-btn-perigo' : 'btn btn-primary';
   _contaEl('ct-2fa-senha-campo').value = '';
+  // com o 2FA ativo, trocar de aparelho e desligar pedem também um código
+  const pedeCodigo = acao === 'recadastrar' || acao === 'desligar';
+  _contaEl('ct-2fa-codigo-campo-wrap').hidden = !pedeCodigo;
+  _contaEl('ct-2fa-codigo-campo').value = '';
   _contaMsg('ct-2fa-senha-msg', '', '');
   _contaMsg('ct-2fa-msg', '', '');
   _contaFecharCodigos();
@@ -378,6 +382,7 @@ function pedirSenha2faConta(acao) {
 function fecharSenha2faConta() {
   _contaPedido = null;
   _contaEl('ct-2fa-senha-campo').value = '';
+  _contaEl('ct-2fa-codigo-campo').value = '';
   _contaOcultarSenhas(_contaEl('ct-2fa-senha'));
   _contaEl('ct-2fa-senha').hidden = true;
   _contaRender2fa();
@@ -392,6 +397,13 @@ async function confirmarSenha2faConta(ev) {
   const senha = campo.value;
   if (!senha) { _contaMsg('ct-2fa-senha-msg', 'Digite sua senha para confirmar.', 'error'); campo.focus(); return; }
   const acao = _contaPedido;
+  const campoCodigo = _contaEl('ct-2fa-codigo-campo');
+  const pedeCodigo = acao === 'recadastrar' || acao === 'desligar';
+  const codigo = pedeCodigo ? campoCodigo.value.trim() : '';
+  if (pedeCodigo && !codigo) {
+    _contaMsg('ct-2fa-senha-msg', 'Digite o código do aplicativo (ou um código de recuperação).', 'error');
+    campoCodigo.focus(); return;
+  }
   const btn = _contaEl('ct-2fa-senha-btn');
   const rotulo = btn.textContent;
   _contaOcupado = true; btn.disabled = true; btn.textContent = 'Confirmando…';
@@ -399,9 +411,10 @@ async function confirmarSenha2faConta(ev) {
   // Ativar e trocar de aparelho são o mesmo "iniciar" com a senha junto.
   const url = acao === 'ativar' || acao === 'recadastrar' ? '/api/conta/2fa/iniciar'
     : acao === 'novos' ? '/api/conta/2fa/recuperacao' : '/api/conta/2fa/desligar';
-  const r = await _contaApi(url, { senha });
+  const r = await _contaApi(url, pedeCodigo ? { senha, codigo } : { senha });
   _contaOcupado = false; btn.disabled = false; btn.textContent = rotulo;
   campo.value = '';
+  campoCodigo.value = '';
   if (!r.ok) {
     _contaMsg('ct-2fa-senha-msg', _contaErro(r, 'Não foi possível concluir a ação.'), 'error');
     campo.focus();

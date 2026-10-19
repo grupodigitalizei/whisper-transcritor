@@ -188,9 +188,16 @@ def transcribe_media(path: str, model: str, language: str, job=None, user: str =
     return transcribe_full(path, model, language, job, user)["text"]
 
 
-def load_library_transcript(filename: str) -> str:
+def load_library_transcript(filename: str, user: str | None = None) -> str:
+    """`user` é o papel de quem pediu o carrossel: o app confere de novo, na hora de ler, se a
+    transcrição ainda é visível para ele (pode ter virado privada desde o pedido)."""
     fn = _need("load_transcript", "A biblioteca de transcrições não está disponível nesta instalação.")
-    return (fn(filename) or "").strip()
+    if user is None:
+        return (fn(filename) or "").strip()
+    try:
+        return (fn(filename, user=user) or "").strip()
+    except TypeError:            # adaptador antigo, sem o papel (testes, instalações sem acervo)
+        return (fn(filename) or "").strip()
 
 
 # ── Fotos ──────────────────────────────────────────────────────────────────

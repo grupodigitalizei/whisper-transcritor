@@ -310,3 +310,15 @@ def test_purgar_nao_solta_trava_que_ainda_vale(relogio):
     # Nem quase um dia depois a linha sai (a poda é de mais de 1 dia).
     relogio.ir(86400 - 60)
     assert tentativas.purgar() == 0 and len(_linhas()) == 8
+
+
+def test_tentativa_barrada_deixa_uma_linha_por_janela_so_para_conta_que_existe():
+    """Decisão: ataque que continua depois da trava aparece na auditoria (sem encher)."""
+    from contas import auditoria, usuarios
+    u = usuarios.criar("trancada-aud@teste.local", senha="senha-boa-12345")
+    for _ in range(3):
+        tentativas.registrar_barrada(u.email)
+    tentativas.registrar_barrada("nao-existe@teste.local")
+    textos = [a["texto"] for a in auditoria.listar(50)]
+    assert sum("seguem chegando" in t and u.email in t for t in textos) == 1
+    assert not any("nao-existe@teste.local" in t for t in textos)

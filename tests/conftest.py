@@ -155,3 +155,23 @@ def _dados_reais_intocados():
     assert not mudou, f"a suíte mexeu nas pastas reais do acervo (folders.json): {sorted(mudou)}"
     mudou = _assinatura(_REAL_ROTEIROS) ^ antes_roteiros
     assert not mudou, f"a suíte mexeu na pasta real de Roteiros: {sorted(mudou)[:5]}"
+
+
+@pytest.fixture(autouse=True)
+def _chaves_api_isoladas(tmp_path, monkeypatch):
+    """O arquivo de chaves de API de cada teste é temporário. A CLI (contas.cli) e o app
+    registram a revogação das chaves de quem deixa de ser admin (D1), e um teste que desativa
+    um admin não pode ler nem gravar o api_keys.json real."""
+    try:
+        import apikeys
+    except ImportError:
+        yield
+        return
+    from collections import deque
+    monkeypatch.setattr(apikeys, "KEYS_FILE", str(tmp_path / "api_keys.json"))
+    monkeypatch.setattr(apikeys, "_keys", {})
+    monkeypatch.setattr(apikeys, "_loaded", False)
+    monkeypatch.setattr(apikeys, "_file_mtime", 0.0)
+    monkeypatch.setattr(apikeys, "_dirty", False)
+    monkeypatch.setattr(apikeys, "_usage", deque(maxlen=200))
+    yield

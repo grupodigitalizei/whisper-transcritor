@@ -269,6 +269,8 @@ _ACOES_DO_ACERVO: tuple[tuple[frozenset, "re.Pattern[str]", tuple[str, ...]], ..
     # também baixam por ele.
     (_LEITURA_E_ESCRITA, re.compile(r"^/api/download-media/"), ("transcricoes", "biblioteca")),
     (_LEITURA_E_ESCRITA, re.compile(r"^/api/media-extra/"), ("transcricoes", "biblioteca")),
+    # o ZIP com o original e os extras: mesmo conteúdo das duas rotas acima, num pacote só
+    (_LEITURA_E_ESCRITA, re.compile(r"^/api/download-with-original/"), ("transcricoes", "biblioteca")),
     (frozenset({"POST"}), re.compile(r"^/api/yt-download-only$"), ("biblioteca", "transcricoes", "download")),
 )
 

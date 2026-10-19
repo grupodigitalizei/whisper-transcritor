@@ -305,16 +305,15 @@ def test_recuperacao_que_nao_sai_nao_mata_o_link_entregue_a_mao(correio):
     assert tokens.redefinir_com_token(entregue, "senha-nova-12345") == u.id
 
 
-def test_recuperacao_que_sai_nao_mata_o_link_anterior_mas_usar_um_mata_o_outro(correio):
-    # Rodada 3, achado 6: a recuperação é pedida por qualquer anônimo pelo
-    # "esqueci"; mesmo saindo, ela não derruba o link que o admin gerou na CLI
-    # e entregou à mão. Usado qualquer um, os outros morrem.
+def test_recuperacao_que_sai_mata_os_links_anteriores(correio):
+    # Decisão do usuário (como no GC e no plano): quando o e-mail novo sai, os links
+    # anteriores morrem — dois vivos dobravam a janela de exposição.
     u = usuarios.criar("comsenha2@teste.local", "Com Senha", senha="senha-antiga-1234")
     antigo = tokens.criar(u.id, "recuperacao")
     convites.enviar_recuperacao(u)
     (novo,) = correio.tokens()
-    assert tokens.redefinir_com_token(antigo, "senha-nova-12345") == u.id
-    assert tokens.redefinir_com_token(novo, "senha-nova-67890") is None
+    assert tokens.redefinir_com_token(antigo, "senha-nova-12345") is None
+    assert tokens.redefinir_com_token(novo, "senha-nova-67890") == u.id
 
 
 def test_redefinir_mata_qualquer_outro_link_pendente(correio):

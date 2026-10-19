@@ -207,3 +207,11 @@ def test_definir_e_criar_nao_mexem_nos_modulos_de_outra_conta():
     usuarios.criar("mod-e@teste.local", modulos=["biblioteca"])
     assert modulos.do_usuario(b.id, False) == esperado_b
     assert modulos.do_usuario(c.id, False) == esperado_c
+
+
+def test_bloqueio_barra_modulo_so_admin_mesmo_gravado_para_a_pessoa():
+    """Mutação: a checagem `so_admin` de `bloqueio` é uma camada própria (não só a interseção
+    de `do_usuario`): um módulo de admin no conjunto de um não-admin continua barrado."""
+    assert modulos.bloqueio("/enviar", frozenset({"enviar"}), False) == "enviar"
+    assert modulos.bloqueio("/configuracoes", frozenset({"configuracoes"}), False) == "configuracoes"
+    assert modulos.bloqueio("/enviar", frozenset({"enviar"}), True) is None

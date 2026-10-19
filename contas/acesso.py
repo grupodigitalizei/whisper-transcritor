@@ -187,6 +187,39 @@ def conferir_senha_atual(usuario: Usuario, senha: str, *, acao: str = "",
             raise ContaErro("Senha incorreta.", 403)
 
 
+def conferir_segundo_fator(usuario: Usuario, codigo: str, *, acao: str = "",
+                           ip: str | None = None, user_agent: str | None = None) -> None:
+    """Com o 2FA ATIVO, pede também um código do aparelho atual ou um de recuperação
+    (decisão do usuário): trocar de aparelho e desligar o 2FA só com a senha deixavam quem
+    tem a sessão e a senha da vítima cadastrar o próprio aplicativo e trancar a dona para
+    fora. Erro conta na mesma trava do login. Sem 2FA ativo, não pede nada.
+
+    O código do aplicativo usado aqui queima a janela (anti-reuso); o de recuperação é
+    gasto, como no login."""
+    from . import dois_fatores
+    fresco = usuarios.obter(usuario.id) or usuario
+    if not fresco.totp_ativo:
+        return
+    if not isinstance(codigo, str) or not codigo.strip():
+        raise ContaErro("Digite o código do aplicativo (ou um código de recuperação) para "
+                        "confirmar.", 400)
+    email = usuario.email
+    with _na_vez():
+        if tentativas.travado(email):
+            tentativas.registrar_barrada(email)
+            raise _erro_trava(email)
+        cod = codigo.strip()
+        if dois_fatores.confere(usuario.id, cod) or dois_fatores.usar_codigo(usuario.id, cod):
+            return
+        texto = "Código incorreto ao confirmar " + (acao or "uma operação da conta")
+        with db.write():
+            tentativas.registrar_falha(email)
+            auditoria.registrar("Acesso", texto, ator=usuario, alvo_id=usuario.id,
+                                ip=ip, user_agent=user_agent)
+        tentativas.purgar_se_preciso()
+        raise ContaErro("Código incorreto.", 403)
+
+
 def _falhou_confirmacao(usuario: Usuario, acao: str, ip, user_agent) -> None:
     """Falha na trava + linha de auditoria, num COMMIT só (como `_falhou`)."""
     texto = "Senha incorreta ao confirmar " + (acao or "uma operação da conta")

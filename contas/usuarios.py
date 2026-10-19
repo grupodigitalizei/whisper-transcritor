@@ -85,6 +85,19 @@ class Usuario:
 _CHAVES_API: dict = {"contar": None, "revogar": None}
 
 
+# D3: o admin desliga pela tela o 2FA de quem NÃO é admin. Quem deixou de ser admin há
+# menos que isto continua tratado como admin para esse fim (resgate só pela CLI).
+JANELA_EX_ADMIN_S = 30 * 86400
+
+
+def foi_admin_ha_pouco(usuario_id: int) -> bool:
+    with db.read() as c:
+        linha = c.execute("SELECT admin_removido_em FROM usuarios WHERE id = ?",
+                          (int(usuario_id),)).fetchone()
+    em = linha["admin_removido_em"] if linha is not None else None
+    return em is not None and db.agora() - float(em) < JANELA_EX_ADMIN_S
+
+
 def registrar_chaves_api(contar, revogar) -> None:
     _CHAVES_API["contar"], _CHAVES_API["revogar"] = contar, revogar
 
@@ -305,6 +318,9 @@ def atualizar(usuario_id: int, *, nome: str | None = None, is_admin: bool | None
         if novo_admin != era_admin:
             campos.append("is_admin = ?")
             args.append(int(novo_admin))
+            if perde_admin:
+                campos.append("admin_removido_em = ?")
+                args.append(agora)
             textos.append(f"Tornou {linha['email']} administrador" if novo_admin
                           else f"Tirou o acesso de administrador de {linha['email']}")
         if novo_ativo != era_ativo:

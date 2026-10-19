@@ -125,6 +125,14 @@
                   </button>
                 </div>
               </div>
+              <!-- Trocar de aparelho e desligar o 2FA pedem também um código (do aplicativo
+                   atual ou de recuperação): só a senha deixava quem a tem trancar a dona fora. -->
+              <div class="field" id="ct-2fa-codigo-campo-wrap" hidden>
+                <label class="field-label" for="ct-2fa-codigo-campo">Código do aplicativo (ou de recuperação)</label>
+                <input type="text" id="ct-2fa-codigo-campo" class="input" autocomplete="one-time-code"
+                       inputmode="text" autocapitalize="off" spellcheck="false" maxlength="32"
+                       aria-describedby="ct-2fa-senha-msg" />
+              </div>
               <div class="pub-msg" id="ct-2fa-senha-msg" role="status" aria-live="polite"></div>
               <div class="ct-acoes" style="margin-top:0">
                 <button type="submit" class="btn btn-primary" id="ct-2fa-senha-btn">Continuar</button>

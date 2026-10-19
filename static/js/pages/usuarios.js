@@ -338,7 +338,7 @@ async function acoesUsuario(btn) {
       description: `${u.sessoes_ativas} ${Number(u.sessoes_ativas) === 1 ? 'sessão ativa' : 'sessões ativas'}` });
   }
   // De administrador, não: o servidor recusa (o resgate de admin é pelo terminal).
-  if (u.totp_ativo && !ehEu && !u.is_admin) {
+  if (u.totp_ativo && !ehEu && !u.is_admin && !u.ex_admin_recente) {
     opcoes.push({ value: 'dois', label: 'Desligar verificação em duas etapas', icon: _USR_ICONES.dois, danger: true,
       description: 'Para quem perdeu o telefone e os códigos' });
   }
@@ -436,8 +436,16 @@ async function _usrAlternarAdmin(u) {
     danger: !tornar,
   });
   if (!ok) return;
-  await _usrDepois(await _usrPatch(u, { is_admin: tornar }),
-    tornar ? `${_usrRotulo(u)} agora é administrador.` : `${_usrRotulo(u)} agora é da equipe.`, u.id);
+  _usrPedirSenha({
+    titulo: tornar ? 'Tornar administrador' : 'Remover administrador',
+    texto: tornar ? `${_usrRotulo(u)} passa a administrar tudo.` : `${_usrRotulo(u)} deixa de ser administrador.`,
+    botao: tornar ? 'Tornar administrador' : 'Remover administrador',
+    perigo: !tornar,
+    erroPadrao: 'Não foi possível mudar o papel.',
+    executar: (senha) => _usrPatch(u, { is_admin: tornar, senha }),
+    aoConcluir: () => _usrDepois({ ok: true },
+      tornar ? `${_usrRotulo(u)} agora é administrador.` : `${_usrRotulo(u)} agora é da equipe.`, u.id),
+  });
 }
 
 async function _usrAlternarAtivo(u) {
@@ -456,6 +464,17 @@ async function _usrAlternarAtivo(u) {
     danger: desativar,
   });
   if (!ok) return;
+  if (desativar && u.is_admin) {
+    _usrPedirSenha({
+      titulo: 'Desativar administrador',
+      texto: `${_usrRotulo(u)} não entra mais e as sessões caem agora.`,
+      botao: 'Desativar',
+      erroPadrao: 'Não foi possível desativar.',
+      executar: (senha) => _usrPatch(u, { ativo: false, senha }),
+      aoConcluir: () => _usrDepois({ ok: true }, 'Conta desativada. As sessões dela foram encerradas.', u.id),
+    });
+    return;
+  }
   await _usrDepois(await _usrPatch(u, { ativo: !desativar }),
     desativar ? 'Conta desativada. As sessões dela foram encerradas.'
       : (u.tem_senha ? 'Conta reativada.' : 'Conta reativada. Reenvie o convite pelo menu Ações.'), u.id);
@@ -596,12 +615,19 @@ async function salvarModulosUsuario(ev) {
   await carregarUsuarios(u.id);
 }
 
-// ── desligar o 2FA de outra pessoa ─────────────────────────────
-function _usrAbrirDesligar2fa(u) {
-  _usrAlvo = u;
-  _usrEl('usr-senha-texto').textContent = `${_usrRotulo(u)} volta a entrar só com a senha, e os códigos de `
-    + 'recuperação dela deixam de valer. Use quando a pessoa perdeu o telefone e os códigos. '
-    + 'Confirme com a SUA senha: uma sessão de administrador aberta e esquecida não pode bastar para isso.';
+// ── confirmar com a SUA senha (modal genérico) ─────────────────
+// Desligar o 2FA de alguém, tornar/remover administrador e desativar um administrador
+// pedem a senha de quem faz: uma sessão de administrador esquecida aberta não pode bastar.
+let _usrSenhaPedido = null;   // {executar(senha) -> resposta da API, aoConcluir(), erroPadrao}
+
+function _usrPedirSenha({ titulo, texto, botao, perigo = true, executar, aoConcluir, erroPadrao }) {
+  _usrSenhaPedido = { executar, aoConcluir, erroPadrao };
+  _usrEl('usr-senha-titulo').textContent = titulo;
+  _usrEl('usr-senha-texto').textContent = texto
+    + ' Confirme com a SUA senha: uma sessão de administrador aberta e esquecida não pode bastar para isso.';
+  const btn = _usrEl('usr-senha-salvar');
+  btn.textContent = botao;
+  btn.className = perigo ? 'btn btn-danger-lg' : 'btn btn-primary-lg';
   const me = (typeof _me === 'object' && _me && _me.usuario) ? _me.usuario.email : '';
   document.querySelectorAll('.usr-usuario-oculto').forEach(c => { c.value = me || ''; });
   _usrEl('usr-senha-campo').value = '';
@@ -609,28 +635,47 @@ function _usrAbrirDesligar2fa(u) {
   _usrAbrirModal('usr-senha-overlay', 'usr-senha-campo');
 }
 
-async function confirmarDesligar2faUsuario(ev) {
+async function confirmarSenhaUsuarios(ev) {
   if (ev) ev.preventDefault();
-  const u = _usrAlvo;
-  if (!u || _usrOcupado) return;
+  const pedido = _usrSenhaPedido;
+  if (!pedido || _usrOcupado) return;
   const campo = _usrEl('usr-senha-campo');
   if (!campo.value) { _usrMsg('usr-senha-msg', 'Digite sua senha para confirmar.', 'error'); campo.focus(); return; }
   const btn = _usrEl('usr-senha-salvar');
   _usrOcupado = true; btn.disabled = true;
-  const r = await _usrApi('POST', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/2fa/desligar`, { senha: campo.value });
+  const r = await pedido.executar(campo.value);
   _usrOcupado = false; btn.disabled = false;
   campo.value = '';
   if (!r.ok) {
     // 403 aqui é senha errada (não "sem acesso"): fica no modal.
     if (r.status === 409 && _usrTratarBloqueio(r)) return;
-    _usrMsg('usr-senha-msg', _usrErro(r, 'Não foi possível desligar a verificação.'), 'error');
+    _usrMsg('usr-senha-msg', _usrErro(r, pedido.erroPadrao || 'Não foi possível concluir.'), 'error');
     campo.focus();
     return;
   }
-  const nome = _usrRotulo(u);
+  _usrSenhaPedido = null;
   fecharModalUsuarios('usr-senha-overlay');
-  showToast(`Verificação em duas etapas de ${nome} desligada.`, 'success');
-  await carregarUsuarios(u.id);
+  if (pedido.aoConcluir) await pedido.aoConcluir(r);
+}
+
+// nome antigo, para quem ainda chama
+const confirmarDesligar2faUsuario = confirmarSenhaUsuarios;
+
+// ── desligar o 2FA de outra pessoa ─────────────────────────────
+function _usrAbrirDesligar2fa(u) {
+  _usrAlvo = u;
+  _usrPedirSenha({
+    titulo: 'Desligar a verificação em duas etapas',
+    texto: `${_usrRotulo(u)} volta a entrar só com a senha, e os códigos de recuperação dela deixam de `
+      + 'valer. Use quando a pessoa perdeu o telefone e os códigos.',
+    botao: 'Desligar',
+    erroPadrao: 'Não foi possível desligar a verificação.',
+    executar: (senha) => _usrApi('POST', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/2fa/desligar`, { senha }),
+    aoConcluir: async () => {
+      showToast(`Verificação em duas etapas de ${_usrRotulo(u)} desligada.`, 'success');
+      await carregarUsuarios(u.id);
+    },
+  });
 }
 
 // ── remover ────────────────────────────────────────────────────
@@ -709,6 +754,8 @@ function abrirNovoUsuario() {
 
 function alternarAdminNovoUsuario() {
   const admin = _usrEl('usr-novo-admin').checked;
+  _usrEl('usr-novo-senha-wrap').hidden = !admin;
+  if (!admin) _usrEl('usr-novo-senha').value = '';
   const fs = _usrEl('usr-novo-modulos');
   fs.disabled = admin;
   _usrEl('usr-novo-modulos-hint').textContent = admin
@@ -740,12 +787,20 @@ async function criarUsuario(ev) {
   if (!is_admin) {
     corpo.modulos = _usrModulosMarcados('usr-novo-modulos-lista');
     if (_usrFaltaDependencia(corpo.modulos, 'usr-novo-msg')) return;
+  } else {
+    corpo.senha = _usrEl('usr-novo-senha').value;
+    if (!corpo.senha) {
+      _usrMsg('usr-novo-msg', 'Para criar um administrador, confirme com a sua senha.', 'error');
+      _usrEl('usr-novo-senha').focus();
+      return;
+    }
   }
 
   const btn = _usrEl('usr-novo-salvar');
   _usrOcupado = true; btn.disabled = true; btn.textContent = 'Criando…';
   const r = await _usrApi('POST', '/api/contas/admin/usuarios', corpo);
   _usrOcupado = false; btn.disabled = false; btn.textContent = 'Criar conta';
+  _usrEl('usr-novo-senha').value = '';
   if (!r.ok) {
     if (_usrTratarBloqueio(r)) return;
     _usrMsg('usr-novo-msg', _usrErro(r, 'Não foi possível criar a conta.'), 'error');

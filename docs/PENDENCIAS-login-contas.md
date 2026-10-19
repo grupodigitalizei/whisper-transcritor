@@ -1,5 +1,23 @@
 # Pendências do login por contas — briefing para continuar
 
+> **Atualização 2026-10-19 (sessão de integração).** Feito nesta branch:
+> - **Seção 2 (merge com a main): concluída.** Roteiros por pessoa e como módulo; Configurações
+>   e Integrações só admin; nomes novos dos módulos; `test_roteiros` com contas reais.
+> - **Decisões da seção 3:** D1 (revogar chaves de API de quem deixa de ser admin, com aviso),
+>   D2 (`WHISPER_TRUST_PROXY`, desligada), D3 (mantido), D4 (mantido), D5 (regra "qualquer um"),
+>   D6 (CSP fechada em `default-src 'self'`, medida em 22 telas), D9 (contas de teste apagadas).
+> - **Revisão volta 1 (12 aspectos):** 27 achados; corrigidos com teste os que não dependiam de
+>   decisão. Decisões novas do usuário, aplicadas: 2FA pede código para trocar de aparelho e
+>   desligar; senha do admin para criar/rebaixar/promover/desativar admin; "esqueci" invalida
+>   os links anteriores; roteiros antigos da equipe seguem visíveis para a equipe; tentativa
+>   barrada vira 1 linha de auditoria por janela; alerta por e-mail de código errado depois da
+>   senha certa; teto global do "esqueci" por contas diferentes + auditoria; token do link sai
+>   da URL (cookie HttpOnly só da rota de troca de senha). Migração 2 (`admin_removido_em`).
+> - **Seção 4:** guarda do conftest ignora o `-shm` (feito). **5.3** `segno` e **5.6** werkzeug
+>   conferidos (teste real com o werkzeug, pulado sem o pacote).
+> - Ver o `git log` da branch para o detalhe; o que segue abaixo é o briefing original.
+
+
 Documento para outra sessão do Claude terminar o trabalho. Leia inteiro antes de mexer.
 
 ## 1. Onde está o trabalho

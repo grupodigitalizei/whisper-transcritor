@@ -151,9 +151,10 @@ def _bruto(metodo, path, dados=None, headers=None, cookies=None):
         hdrs["cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
     if body:
         hdrs["content-length"] = str(len(body))
+    path, _sep, consulta = path.partition("?")
     scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
              "method": metodo, "scheme": "http", "path": path, "raw_path": path.encode(),
-             "query_string": b"", "root_path": "",
+             "query_string": consulta.encode(), "root_path": "",
              "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in hdrs.items()],
              "client": ("127.0.0.1", 50000), "server": ("testserver", 80)}
     saida = {"status": None, "headers": [], "body": b""}
@@ -222,7 +223,9 @@ def _post_girando(path, dados, cookies):
 
 
 def _admin_pronto(**kw):
-    """Admin com 2FA ligado (sem isso as rotas de Usuários respondem 409)."""
+    """Admin com 2FA ligado (sem isso as rotas de Usuários respondem 409) e com a senha
+    SENHA (mudar o papel de admin e desativar admin pedem a senha de quem faz)."""
+    kw.setdefault("senha", SENHA)
     u = criar_usuario("admin", totp=True, **kw)
     return u, sessao_de(u)
 
@@ -695,10 +698,15 @@ def test_conta_2fa_fluxo_completo(caplog):
     assert s == 200
     novos = json_de(b)["codigos_recuperacao"]
     assert len(novos) == 8 and not set(novos) & set(primeiros)
-    # desligar (pede senha)
+    # desligar (pede senha E, com o 2FA ativo, um código — decisão do usuário)
     assert post("/api/conta/2fa/desligar", {"senha": "senha-errada-1"}, cookies=atual)[0] == 403
     s, _, b = post("/api/conta/2fa/desligar", {"senha": SENHA}, cookies=atual)
-    assert s == 200 and json_de(b)["seguranca"]["totp_ativo"] is False
+    assert s == 400 and "código" in json_de(b)["detail"]
+    s, _, b = post("/api/conta/2fa/desligar", {"senha": SENHA, "codigo": "000000"
+                   if totp.codigo_atual(seg) != "000000" else "111111"}, cookies=atual)
+    assert s == 403 and json_de(b)["detail"] == "Código incorreto."
+    s, _, b = post("/api/conta/2fa/desligar", {"senha": SENHA, "codigo": novos[0]}, cookies=atual)
+    assert s == 200 and json_de(b)["seguranca"]["totp_ativo"] is False      # código de recuperação vale
     s, _, b = post("/api/conta/2fa/recuperacao", {"senha": SENHA}, cookies=atual)
     assert s == 400
     assert json_de(b)["detail"] == "Ative a verificação em duas etapas antes de gerar códigos de recuperação."
@@ -787,7 +795,7 @@ def test_admin_criar_com_convite_por_email_nao_devolve_o_link(correio):
 
 def test_admin_patch_protecoes():
     adm, ck = _admin_pronto()
-    s, _, b = enviar("PATCH", f"/api/contas/admin/usuarios/{adm.id}", {"is_admin": False}, cookies=ck)
+    s, _, b = enviar("PATCH", f"/api/contas/admin/usuarios/{adm.id}", {"is_admin": False, "senha": SENHA}, cookies=ck)
     assert s == 400
     alvo = criar_usuario()
     ck_alvo = sessao_de(alvo)
@@ -857,7 +865,7 @@ def test_admin_delete():
 def test_admin_unico_nao_se_rebaixa_pela_tela():
     adm, ck = _admin_pronto()
     assert usuarios.contar_admins() == 1
-    assert enviar("PATCH", f"/api/contas/admin/usuarios/{adm.id}", {"ativo": False}, cookies=ck)[0] == 400
+    assert enviar("PATCH", f"/api/contas/admin/usuarios/{adm.id}", {"ativo": False, "senha": SENHA}, cookies=ck)[0] == 400
     assert usuarios.obter(adm.id).ativo is True
 
 
@@ -1118,11 +1126,11 @@ def test_esqueci_nao_derruba_convite_valido(correio):
     assert all("convite=1" in (e.get("text") or "") for e in correio.enviados)
     assert all(e["tags"] == [{"name": "tipo", "value": "convite"}] for e in correio.enviados)
     assert convites.estado(u.id)["estado"] == "enviado"
-    novos = correio.tokens()[1:]
     assert len(set(correio.tokens())) == 1 + convites.LIMITE_ESQUECI_POR_HORA
-    assert tokens.redefinir_com_token(link_convite, "senha-do-convidado-1") == u.id
-    # usou um: os outros morrem junto (redefinir_com_token)
-    assert all(tokens.redefinir_com_token(t, "senha-do-convidado-2") is None for t in novos)
+    # decisão: cada convite que sai mata os anteriores; vale só o último
+    *velhos, ultimo = correio.tokens()
+    assert all(tokens.redefinir_com_token(t, "senha-do-convidado-1") is None for t in velhos)
+    assert tokens.redefinir_com_token(ultimo, "senha-do-convidado-2") == u.id
 
 
 def test_esqueci_de_convidado_com_convite_vencido_manda_recuperacao(correio, monkeypatch):
@@ -1819,7 +1827,8 @@ def test_minha_conta_e_usuarios_saem_com_csp_e_referrer_policy():
     for trecho in ("connect-src 'self'", "form-action 'self'", "object-src 'none'",
                    "base-uri 'none'", "frame-ancestors 'self'"):
         assert trecho in csp, trecho
-    assert "script-src" not in csp                         # onclick do layout segue valendo
+    # D6: default-src fechado, mas o onclick/style inline do layout segue valendo
+    assert "default-src 'self'" in csp and "script-src 'self' 'unsafe-inline'" in csp
     assert h.get("referrer-policy") == "same-origin" and h.get("x-frame-options") == "SAMEORIGIN"
     # e as respostas da API e do porteiro também
     for path, cookies in (("/api/history", ck), ("/api/history", None)):
@@ -1847,7 +1856,7 @@ def test_rebaixar_admin_vale_na_hora_para_a_sessao_aberta():
     outro = criar_usuario("admin", totp=True)
     ck = sessao_de(outro)
     assert get("/api/integracoes/chaves", cookies=ck)[0] == 200
-    s, _, b = enviar("PATCH", f"/api/contas/admin/usuarios/{outro.id}", {"is_admin": False},
+    s, _, b = enviar("PATCH", f"/api/contas/admin/usuarios/{outro.id}", {"is_admin": False, "senha": SENHA},
                      cookies=ck_adm)
     assert s == 200, b
     s, _, b = get("/api/integracoes/chaves", cookies=ck)   # o MESMO cookie
@@ -1995,16 +2004,18 @@ def test_conexao_que_nem_abriu_continua_sendo_falha_certa(correio, monkeypatch):
 
 
 # ── achado 6: o "esqueci" não derruba o link entregue à mão ────────────────
-def test_esqueci_com_envio_ok_nao_mata_o_link_que_o_admin_entregou(correio):
+def test_esqueci_com_envio_ok_mata_os_links_anteriores_inclusive_o_da_cli(correio):
+    # decisão do usuário: o e-mail novo que sai mata os anteriores (o link da CLI também)
     u = criar_usuario(email="manual@teste.local", senha=SENHA)
     manual = tokens.criar(u.id, "recuperacao")                 # o que `cli link-recuperacao` faz
     for _ in range(2):
         s, _, _b = post("/api/auth/esqueci", {"email": "manual@teste.local"})
         assert s == 200
     assert len(correio.enviados) == 2
-    assert tokens.redefinir_com_token(manual, "senha-nova-manual-1") == u.id
-    # usado um, os do e-mail morrem junto
-    assert all(tokens.redefinir_com_token(t, "senha-nova-manual-2") is None for t in correio.tokens())
+    primeiro, segundo = correio.tokens()
+    assert tokens.redefinir_com_token(manual, "senha-nova-manual-1") is None
+    assert tokens.redefinir_com_token(primeiro, "senha-nova-manual-1") is None
+    assert tokens.redefinir_com_token(segundo, "senha-nova-manual-2") == u.id
 
 
 def test_reenvio_do_admin_continua_matando_os_links_mais_velhos(correio):
@@ -2152,7 +2163,9 @@ def test_link_de_convite_abre_mesmo_quando_o_sorteio_comecaria_por_wt(correio, m
     assert convites.enviar(u).ok
     (tok,) = correio.tokens()
     assert not tok.startswith("wt_")
-    s, _, b = get(f"/redefinir-senha?token={tok}&convite=1")
+    s, h, _b = get(f"/redefinir-senha?token={tok}&convite=1")
+    assert s == 303 and h.get("location") == "/redefinir-senha?link=1&convite=1"   # token vai p/ cookie
+    s, _, b = get("/redefinir-senha?link=1&convite=1")
     assert s == 200 and b"<html" in b.lower()
 
 
@@ -2404,11 +2417,11 @@ def test_convite_incerto_volta_incerto_e_nao_diz_que_nao_saiu(correio, monkeypat
 # ── achado 10: rebaixar um admin sem módulos guardados ─────────────────────
 def test_rebaixar_admin_criado_pela_tela_recebe_o_padrao_da_equipe():
     _adm, ck = _admin_pronto()
-    s, _, b = post("/api/contas/admin/usuarios", {"email": "vira-equipe@teste.local", "is_admin": True,
+    s, _, b = post("/api/contas/admin/usuarios", {"email": "vira-equipe@teste.local", "is_admin": True, "senha": SENHA,
                                                   "enviar_convite": False}, cookies=ck)
     assert s == 201, b
     uid = json_de(b)["usuario"]["id"]
-    s, _, b = enviar("PATCH", f"/api/contas/admin/usuarios/{uid}", {"is_admin": False}, cookies=ck)
+    s, _, b = enviar("PATCH", f"/api/contas/admin/usuarios/{uid}", {"is_admin": False, "senha": SENHA}, cookies=ck)
     assert s == 200, b
     assert contas.modulos.do_usuario(uid, False) == frozenset(contas.modulos.PADRAO_NOVO_USUARIO)
     assert any("módulos padrão" in i["texto"] for i in auditoria.listar())
@@ -2430,7 +2443,7 @@ def test_acoes_de_admin_pela_tela_gravam_ip_e_navegador():
     uid = json_de(b)["usuario"]["id"]
     assert enviar("PUT", f"/api/contas/admin/usuarios/{uid}/modulos", {"modulos": ["transcricoes"]},
                   cookies=ck, headers=ua)[0] == 200
-    assert enviar("PATCH", f"/api/contas/admin/usuarios/{uid}", {"ativo": False}, cookies=ck,
+    assert enviar("PATCH", f"/api/contas/admin/usuarios/{uid}", {"ativo": False, "senha": SENHA}, cookies=ck,
                   headers=ua)[0] == 200
     assert enviar("DELETE", f"/api/contas/admin/usuarios/{uid}", cookies=ck, headers=ua)[0] == 200
     with db.read() as c:
@@ -2475,7 +2488,7 @@ def test_toda_rota_de_escrita_exige_o_cabecalho_csrf():
 
 
 # ── achado 20: formulários de senha por POST ────────────────────────────────
-@pytest.mark.parametrize("pagina", ["/login", "/recuperar-senha", "/redefinir-senha?token=x"])
+@pytest.mark.parametrize("pagina", ["/login", "/recuperar-senha", "/redefinir-senha?link=1"])
 def test_formularios_das_telas_de_entrada_sao_post(pagina):
     s, _, b = get(pagina)
     assert s == 200
@@ -2998,7 +3011,7 @@ def test_telas_sabem_se_o_2fa_de_admin_e_exigido(monkeypatch, valor, esperado):
 
 # ── D1: chave de API de quem deixa de ser admin é revogada ────────────────
 def _admin_com_2fa():
-    return criar_usuario("admin", totp=True)
+    return criar_usuario("admin", totp=True, senha=SENHA)
 
 
 def test_rebaixar_admin_revoga_as_chaves_que_ele_criou_e_avisa_antes():
@@ -3012,7 +3025,7 @@ def test_rebaixar_admin_revoga_as_chaves_que_ele_criou_e_avisa_antes():
     assert s == 200
     por_id = {u["id"]: u for u in json_de(b)["usuarios"]}
     assert por_id[dono.id]["chaves_api_ativas"] == 1 and por_id[outro.id]["chaves_api_ativas"] == 1
-    s, _h, _b = enviar("PATCH", f"/api/contas/admin/usuarios/{dono.id}", {"is_admin": False}, cookies=ck)
+    s, _h, _b = enviar("PATCH", f"/api/contas/admin/usuarios/{dono.id}", {"is_admin": False, "senha": SENHA}, cookies=ck)
     assert s == 200
     bear = lambda c: get("/api/me", headers={"Authorization": f"Bearer {c}"})[0]
     assert bear(ch1) == 401                       # a do rebaixado parou
@@ -3032,7 +3045,7 @@ def test_desativar_admin_tambem_revoga_e_criar_pela_tela_grava_o_criador():
     rec = json_de(corpo)["record"]
     assert rec["created_by"] == a.id and rec["created_by_label"] == (a.nome or a.email)
     chave = json_de(corpo)["key"]
-    s, _h, _b = enviar("PATCH", f"/api/contas/admin/usuarios/{a.id}", {"ativo": False}, cookies=sessao_de(b))
+    s, _h, _b = enviar("PATCH", f"/api/contas/admin/usuarios/{a.id}", {"ativo": False, "senha": SENHA}, cookies=sessao_de(b))
     assert s == 200
     assert get("/api/me", headers={"Authorization": f"Bearer {chave}"})[0] == 401
 
@@ -3060,3 +3073,233 @@ def test_rota_dividida_exige_algum_dos_modulos(metodo, path):
         com = sessao("public", modulos=mods)
         s, _h, _b = enviar(metodo, path, {}, cookies=com) if metodo == "POST" else get(path, cookies=com)
         assert s != 403 or "módulo" not in str(_b), (mods, s, _b)
+
+
+def test_zip_com_original_e_extras_tambem_exige_algum_dos_modulos():
+    sem = sessao("public", modulos=["carrosseis"])
+    s, _h, b = get("/api/download-with-original/nada.mp4", cookies=sem)
+    assert s == 403 and "módulo" in json_de(b)["detail"]
+    com = sessao("public", modulos=["biblioteca"])
+    s, _h, b = get("/api/download-with-original/nada.mp4", cookies=com)
+    assert not (s == 403 and b"m\xc3\xb3dulo" in b)
+
+
+def test_csp_global_fecha_default_e_imagens_no_proprio_servidor():
+    csp = wa._CSP_GLOBAL
+    for d in ("default-src 'self'", "img-src 'self' data: blob:", "media-src 'self' blob:",
+              "connect-src 'self'", "object-src 'none'", "base-uri 'none'", "form-action 'self'"):
+        assert d in csp, d
+    assert "https:" not in csp and "*" not in csp
+
+
+def test_so_a_sessao_de_origem_derrubada_no_meio_da_troca_de_senha_derruba_as_outras(monkeypatch):
+    """Revisão (sessões): o invasor (sessão B) encerra a sessão da dona (A) entre a gravação
+    da senha nova e o giro. Antes, o giro recusava e B sobrevivia 30 dias com a senha trocada."""
+    u = criar_usuario(email="so-a-origem@teste.local", senha=SENHA)
+    ck_a = sessao_de(u)
+    ck_b = sessao_de(u)
+    hash_a = sessoes.sha(ck_a[contas.COOKIE_SESSAO])
+    orig = usuarios.definir_senha
+
+    def definir(uid, senha, **k):
+        orig(uid, senha, **k)
+        with db.write() as c:      # o "encerrar" de B na sessão A, no meio do pedido
+            c.execute("UPDATE sessoes SET revogado_em = ? WHERE token_hash = ?", (db.agora(), hash_a))
+    monkeypatch.setattr(usuarios, "definir_senha", definir)
+    s, novos, b = _post_girando("/api/conta/senha",
+                                {"senha_atual": SENHA, "senha_nova": "nova-senha-12345"}, ck_a)
+    assert s == 401 and novos is None, b
+    assert get("/api/conta", cookies=ck_b)[0] == 401           # a sessão do invasor caiu junto
+    assert sessoes.listar(u.id) == []
+
+
+def test_chave_criada_por_quem_foi_rebaixado_no_meio_do_pedido_nao_vale(monkeypatch):
+    a = _admin_com_2fa()
+    b = _admin_com_2fa()
+    ck_a = sessao_de(a)
+    orig = apikeys.create_key
+
+    def cria_e_rebaixa(*args, **kw):
+        out = orig(*args, **kw)
+        usuarios.atualizar(a.id, is_admin=False, por=b.id)       # o outro admin, no mesmo instante
+        return out
+    monkeypatch.setattr(apikeys, "create_key", cria_e_rebaixa)
+    s, _h, corpo = chamar(wa.app, "POST", "/api/integracoes/chaves", body=b"name=n8n",
+                          headers={"content-type": "application/x-www-form-urlencoded",
+                                   "origin": "http://testserver"}, cookies=ck_a)
+    assert s == 403, corpo
+    assert all(k.get("revoked_at") for k in apikeys.list_keys())
+
+
+def test_entrega_de_webhook_recusa_nome_que_passa_a_resolver_para_ip_interno(monkeypatch):
+    """Revisão (webhooks): DNS rebinding — validado como público, resolve 127.0.0.1 na conexão."""
+    import socket as _s
+    monkeypatch.delenv("WHISPER_WEBHOOK_ALLOW_INSECURE_LOCAL", raising=False)
+    vistos = []
+
+    def falso(host, *a, **k):
+        vistos.append(host)
+        return [(_s.AF_INET, _s.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+    monkeypatch.setattr(wa, "_orig_getaddrinfo", falso)
+    import requests as _rq
+    monkeypatch.setattr(_rq, "post", lambda url, **k: (_s.getaddrinfo("rebind.exemplo.com", 443), None)[1])
+    with pytest.raises(OSError, match="anti-SSRF"):
+        wa._webhook_post_sem_rebinding("https://rebind.exemplo.com/x", b"{}", {}, 5)
+    assert vistos == ["rebind.exemplo.com"]
+    # o app liga a entrega protegida (cada arquivo de teste carrega o app de novo: compara o nome)
+    assert getattr(wa.webhooks.post_fn, "__name__", "") == "_webhook_post_sem_rebinding"
+
+
+def _form_url(path, campos, cookies):
+    from urllib.parse import urlencode
+    return chamar(wa.app, "POST", path, body=urlencode(campos).encode(),
+                  headers={"content-type": "application/x-www-form-urlencoded",
+                           "origin": "http://testserver"}, cookies=cookies)
+
+
+def test_lote_so_baixar_segue_a_regra_do_download_simples(monkeypatch):
+    """Revisão (módulos): transcribe-batch com transcribe=false é o yt-download-only em lote."""
+    monkeypatch.setattr(wa, "_kickoff_download_only", lambda *a, **k: {"task_id": "t"})
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    sem = sessao("public", modulos=["carrosseis"])
+    s, _h, b = _form_url("/api/transcribe-batch", {"urls": "https://example.com/a", "transcribe": "false"}, sem)
+    assert s == 403 and "módulo" in json_de(b)["detail"], b
+    com = sessao("public", modulos=["download"])
+    s, _h, b = _form_url("/api/transcribe-batch", {"urls": "https://example.com/a", "transcribe": "false"}, com)
+    assert s != 403, b
+
+
+def test_pasta_nova_pelas_rotas_de_transcrever_exige_transcricoes_ou_repositorio(monkeypatch):
+    monkeypatch.setattr(wa, "_kickoff_url_transcription", lambda *a, **k: {"task_id": "t"})
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_validate_media_url", lambda u: u)
+    sem = sessao("public", modulos=["carrosseis"])
+    s, _h, b = _form_url("/api/transcribe-url", {"url": "https://example.com/v", "folder": "Nova/Sub"}, sem)
+    assert s == 403 and "pasta" in json_de(b)["detail"], b
+    assert "Nova" not in wa._load_folders_paths()
+    s, _h, b = _form_url("/api/transcribe-url", {"url": "https://example.com/v"}, sem)        # raiz vale
+    assert s != 403, b
+    com = sessao("public", modulos=["transcricoes"])
+    s, _h, b = _form_url("/api/transcribe-url", {"url": "https://example.com/v", "folder": "Nova"}, com)
+    assert s != 403, b
+
+
+def test_rebaixar_desligar_2fa_e_promover_de_novo_nao_passa():
+    """Revisão (2FA): o caminho rebaixar → desligar o 2FA pela tela → promover tirava o
+    segundo fator de outro admin em três cliques."""
+    a = _admin_com_2fa()
+    b = _admin_com_2fa()
+    ck = sessao_de(a)
+    assert enviar("PATCH", f"/api/contas/admin/usuarios/{b.id}", {"is_admin": False, "senha": SENHA}, cookies=ck)[0] == 200
+    s, _h, corpo = post(f"/api/contas/admin/usuarios/{b.id}/2fa/desligar", {"senha": SENHA}, cookies=ck)
+    assert s == 400 and "30 dias" in json_de(corpo)["detail"], corpo
+    assert usuarios.obter(b.id).totp_ativo is True
+    _s, _h, lista = get("/api/contas/admin/usuarios", cookies=ck)
+    assert {u["id"]: u for u in json_de(lista)["usuarios"]}[b.id]["ex_admin_recente"] is True
+
+
+def test_csrf_errado_ou_ausente_com_sessao_valida_da_403():
+    """Mutação M01: a comparação do token CSRF tem teste direto (não só o de renovação)."""
+    ck = sessao("public")
+    base = {"Origin": "http://testserver"}
+    s, _h, _b = post("/api/conta/nome", {"nome": "x"}, cookies=ck, headers=base, csrf=False)
+    assert s == 403
+    s, _h, _b = post("/api/conta/nome", {"nome": "x"}, cookies=ck,
+                     headers={**base, "X-WT-CSRF": "token-errado-" + "a" * 20}, csrf=False)
+    assert s == 403
+    assert post("/api/conta/nome", {"nome": "x"}, cookies=ck, headers=base)[0] == 200
+
+
+
+def test_trocar_de_aparelho_pede_codigo_do_aparelho_atual():
+    """Decisão: com o 2FA ativo, trocar de aparelho (iniciar) pede senha + código."""
+    u = criar_usuario(email="troca-aparelho@teste.local", senha=SENHA, totp=True)
+    ck = sessao_de(u)
+    seg = usuario_totp_segredo(u.id)
+    s, _, b = post("/api/conta/2fa/iniciar", {"senha": SENHA}, cookies=ck)
+    assert s == 400 and "código" in json_de(b)["detail"]
+    assert usuarios.obter(u.id).totp_pendente is False
+    s, _, b = post("/api/conta/2fa/iniciar", {"senha": SENHA, "codigo": codigo_totp(seg)}, cookies=ck)
+    assert s == 200 and json_de(b)["segredo"]
+    # sem 2FA ativo, o primeiro cadastro continua só com a senha
+    v = criar_usuario(email="primeiro-cadastro@teste.local", senha=SENHA)
+    assert post("/api/conta/2fa/iniciar", {"senha": SENHA}, cookies=sessao_de(v))[0] == 200
+
+
+def test_mudar_papel_de_admin_ou_desativar_admin_pede_a_senha_de_quem_faz():
+    """Decisão: criar admin, tornar/remover admin e desativar admin pedem a senha."""
+    a, ck = _admin_pronto()
+    b = _admin_com_2fa()
+    eq = criar_usuario("public")
+    for alvo, corpo in ((b.id, {"is_admin": False}), (b.id, {"ativo": False}), (eq.id, {"is_admin": True})):
+        s, _h, r = enviar("PATCH", f"/api/contas/admin/usuarios/{alvo}", corpo, cookies=ck)
+        assert s == 400 and "senha" in json_de(r)["detail"].lower(), (corpo, r)
+        s, _h, r = enviar("PATCH", f"/api/contas/admin/usuarios/{alvo}", {**corpo, "senha": "errada-123456"}, cookies=ck)
+        assert s == 403, (corpo, r)
+    assert usuarios.obter(b.id).is_admin and usuarios.obter(b.id).ativo and not usuarios.obter(eq.id).is_admin
+    # desativar quem NÃO é admin e renomear seguem sem senha
+    assert enviar("PATCH", f"/api/contas/admin/usuarios/{eq.id}", {"ativo": False}, cookies=ck)[0] == 200
+    assert enviar("PATCH", f"/api/contas/admin/usuarios/{b.id}", {"nome": "Outro"}, cookies=ck)[0] == 200
+    s, _h, r = post("/api/contas/admin/usuarios", {"email": "novo-adm@teste.local", "is_admin": True,
+                                                   "enviar_convite": False}, cookies=ck)
+    assert s == 400
+    s, _h, r = post("/api/contas/admin/usuarios", {"email": "novo-adm@teste.local", "is_admin": True,
+                                                   "enviar_convite": False, "senha": SENHA}, cookies=ck)
+    assert s == 201, r
+
+
+def test_codigo_errado_depois_da_senha_certa_avisa_a_dona_uma_vez_por_hora(correio):
+    """Decisão: o alerta por e-mail é o sinal de que a senha vazou."""
+    u = criar_usuario(email="alerta-2fa@teste.local", nome="Dona", senha=SENHA, totp=True)
+    seg = usuario_totp_segredo(u.id)
+    errado = "000000" if codigo_totp(seg) != "000000" else "111111"
+    for _ in range(2):
+        s, _h, b = _login("alerta-2fa@teste.local")
+        desafio = json_de(b)["desafio"]
+        assert post("/api/auth/2fa", {"desafio": desafio, "codigo": errado})[0] == 401
+    alertas = [e for e in correio.enviados if e.get("tags") == [{"name": "tipo", "value": "alerta_2fa"}]]
+    assert len(alertas) == 1 and alertas[0]["to"] in (["alerta-2fa@teste.local"], "alerta-2fa@teste.local")
+    assert "senha" in alertas[0]["text"].lower() and "http" not in alertas[0]["text"]
+
+
+def test_teto_global_do_esqueci_conta_contas_diferentes_e_avisa_na_auditoria(correio, monkeypatch):
+    """Decisão: 5 e-mails conhecidos não esgotam mais a recuperação de todo mundo."""
+    monkeypatch.setattr(rotas, "_ESQUECI_TOTAL", 3)
+    contas_ = [criar_usuario(email=f"teto-{i}@teste.local", senha=SENHA) for i in range(4)]
+    for u in contas_[:2]:                         # 2 contas, vários pedidos cada: não chega a 3
+        for _ in range(3):
+            post("/api/auth/esqueci", {"email": u.email})
+    post("/api/auth/esqueci", {"email": contas_[2].email})        # 3ª conta: ainda cabe
+    antes = len(correio.enviados)
+    post("/api/auth/esqueci", {"email": contas_[3].email})        # 4ª conta diferente: barrada
+    assert len(correio.enviados) == antes
+    textos = [a["texto"] for a in auditoria.listar(50)]
+    assert sum("Recuperação de senha suspensa" in t for t in textos) == 1
+    post("/api/auth/esqueci", {"email": contas_[3].email})
+    assert sum("Recuperação de senha suspensa" in t for t in [a["texto"] for a in auditoria.listar(50)]) == 1
+    post("/api/auth/esqueci", {"email": contas_[0].email})        # quem já recebeu ainda recebe
+    assert len(correio.enviados) == antes + 1
+
+
+def test_token_do_link_sai_da_url_e_vai_num_cookie_so_da_rota_que_troca_a_senha():
+    """Decisão: a visita com ?token= não fica no histórico do navegador."""
+    u = criar_usuario(email="link-cookie@teste.local")
+    tok = tokens.criar(u.id, "convite")
+    s, h, _b = _bruto("GET", f"/redefinir-senha?token={tok}&convite=1")
+    cab = {}
+    for k, v in h:
+        cab.setdefault(k.lower(), []).append(v)
+    assert s == 303 and cab["location"] == ["/redefinir-senha?link=1&convite=1"]
+    ck = next(v for v in cab["set-cookie"] if v.startswith("wt_link="))
+    for trecho in ("HttpOnly", "Path=/api/auth/redefinir", "SameSite=strict"):
+        assert trecho.lower() in ck.lower(), (trecho, ck)
+    assert tok not in cab["location"][0]
+    # a página de destino, sem token, abre normalmente
+    assert get("/redefinir-senha?link=1&convite=1")[0] == 200
+    # o POST sem token no corpo usa o cookie
+    s, h2, b = _bruto("POST", "/api/auth/redefinir", {"senha": "senha-nova-do-cookie-1"},
+                      headers={"Origin": "http://testserver"}, cookies={"wt_link": tok})
+    assert s == 200, b
+    assert any(v.startswith("wt_link=") and ("Max-Age=0" in v or "expires" in v.lower())
+               for k, v in h2 if k.lower() == "set-cookie")
+    assert usuarios.obter(u.id).tem_senha is True

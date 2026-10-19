@@ -403,8 +403,14 @@ def test_sem_metodo_ou_sem_chave_responde_503(monkeypatch):
 
 def test_sem_sessao_ou_com_chave_de_api_nao_entra():
     assert req(None, "GET", "/api/roteiros")[0] == 401
-    st, _, _ = req(None, "GET", "/api/roteiros", headers={"authorization": "Bearer wt_live_x"})
-    assert st in (401, 403)
+    # chave de API VÁLIDA (vale como admin): barrada pelo prefixo, não por ser inválida
+    import apikeys
+    _rec, chave = apikeys.create_key("teste")
+    b = {"authorization": f"Bearer {chave}"}
+    for metodo, path in (("GET", "/api/roteiros"), ("POST", "/api/roteiros"),
+                         ("GET", "/api/roteiros/admin/config")):
+        st, _, _ = req(None, metodo, path, js={} if metodo == "POST" else None, headers=b)
+        assert st == 403, (metodo, path, st)
 
 
 def test_limite_de_geracoes_por_papel(monkeypatch):
@@ -790,9 +796,17 @@ def test_cada_pessoa_ve_so_os_seus_e_o_admin_ve_de_quem_e():
     assert repo.get_conversa(a["id"])["owner"].startswith("u:")
 
 
-def test_roteiro_antigo_da_senha_compartilhada_so_o_admin_ve():
+def test_roteiro_antigo_da_equipe_continua_visivel_para_a_equipe():
+    """Decisão: os roteiros da época da senha compartilhada ("public") seguem da equipe;
+    os do admin antigo ("admin") só o admin vê."""
     cid = repo.create_conversa("public", "Antigo", {}, "claude-opus-5-5", "high", False)
-    assert req("public", "GET", f"/api/roteiros/{cid}")[0] == 404
+    cid_admin = repo.create_conversa("admin", "Do admin antigo", {}, "claude-opus-5-5", "high", False)
+    for papel in ("public", "public2"):
+        assert req(papel, "GET", f"/api/roteiros/{cid}")[0] == 200
+        assert req(papel, "GET", f"/api/roteiros/{cid_admin}")[0] == 404
+        _, lista, _ = req(papel, "GET", "/api/roteiros")
+        rot = {c["id"]: c["owner_label"] for c in lista["conversas"]}
+        assert rot.get(cid) == "Equipe (antes das contas)" and cid_admin not in rot
     _, tudo, _ = req("admin", "GET", "/api/roteiros")
     assert {c["id"]: c["owner_label"] for c in tudo["conversas"]}[cid] == "Equipe (antes das contas)"
 

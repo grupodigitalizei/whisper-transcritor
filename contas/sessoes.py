@@ -318,23 +318,31 @@ def girar(usuario_id: int, *, motivo: str, ip: str | None = None,
         if c.execute("SELECT 1 FROM usuarios WHERE id = ? AND ativo = 1",
                      (usuario_id,)).fetchone() is None:
             raise ContaErro(SESSAO_CAIU, 401)
-        if token_atual_hash and c.execute(
+        origem_morta = bool(token_atual_hash) and c.execute(
                 "SELECT 1 FROM sessoes WHERE token_hash = ? AND usuario_id = ?"
                 " AND expira_em > ? AND " + _VIVA,
-                (token_atual_hash, usuario_id, agora, agora)).fetchone() is None:
-            raise ContaErro(SESSAO_CAIU, 401)
+                (token_atual_hash, usuario_id, agora, agora)).fetchone() is None
         c.execute("UPDATE sessoes SET revogado_em = ?, motivo_revogacao = ?"
                   " WHERE usuario_id = ? AND " + _VIVA, (agora, motivo, usuario_id, agora))
-        if token_atual_hash:
+        # Sessão de origem derrubada no meio (outra sessão chamou "encerrar" nela entre a
+        # gravação da senha/2FA e este giro): a senha nova ou o 2FA JÁ valem, então as outras
+        # sessões caem mesmo assim (UPDATE acima, gravado no commit) e só não nasce sessão
+        # nova. Recusar antes do UPDATE deixava viva justamente a sessão do invasor.
+        if origem_morta:
+            token = None
+        elif token_atual_hash:
             c.execute("UPDATE sessoes SET revogado_em = ? WHERE token_hash = ? AND usuario_id = ?"
                       " AND revogado_em = ?",
                       (agora + FOLGA_GIRAR_S, token_atual_hash, usuario_id, agora))
-        c.execute(
-            "INSERT INTO sessoes (token_hash, usuario_id, csrf_hash, criado_em, expira_em, visto_em,"
-            " ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (th, usuario_id, sha(csrf), agora, expira, agora,
-             (str(ip)[:_IP_MAX] if ip else None),
-             (str(user_agent)[:_UA_MAX] if user_agent else None)))
+        if token:
+            c.execute(
+                "INSERT INTO sessoes (token_hash, usuario_id, csrf_hash, criado_em, expira_em,"
+                " visto_em, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (th, usuario_id, sha(csrf), agora, expira, agora,
+                 (str(ip)[:_IP_MAX] if ip else None),
+                 (str(user_agent)[:_UA_MAX] if user_agent else None)))
+    if token is None:
+        raise ContaErro(SESSAO_CAIU, 401)
     return token, csrf
 
 
