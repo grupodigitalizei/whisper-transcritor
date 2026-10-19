@@ -263,3 +263,233 @@ def test_desligar_2fa():
     _rodar(["desligar-2fa", "perdeu-celular@teste.local"])
     assert usuarios.obter(u.id).totp_ativo is False
     assert dois_fatores.codigos_restantes(u.id) == 0
+
+
+def test_definir_senha_pela_cli_mata_links_e_desafios_pendentes(monkeypatch):
+    # Revisão, achados 1 e 13: o link de convite/recuperação entregue antes e o
+    # desafio de 2FA aberto com a senha antiga não sobrevivem à troca.
+    u = usuarios.criar("pendentes@teste.local", senha=SENHA)
+    tok = tokens.criar(u.id, "convite")
+    desafio = dois_fatores.desafio_criar(u.id)
+    _stdin(monkeypatch, "senha-nova-da-cli-123\n")
+    _rodar(["definir-senha", "pendentes@teste.local", "--senha-stdin"])
+    assert tokens.redefinir_com_token(tok, "senha-do-atacante-1") is None
+    with db.read() as c:
+        assert c.execute("SELECT usado_em FROM desafios_2fa WHERE token_hash = ?",
+                         (sessoes.sha(desafio),)).fetchone()[0] is not None
+
+
+def test_link_recuperacao_enviar_que_falha_nao_mata_o_link_anterior(monkeypatch):
+    # Revisão, achado 14: com o Resend recusando, o link já entregue continua.
+    monkeypatch.setenv("RESEND_API_KEY", "re_chave_da_cli")
+    monkeypatch.setenv("EMAIL_FROM", "Transcritor <nao-responda@dominio.org>")
+    monkeypatch.setenv("PUBLIC_URL", "https://mac.tailnet.ts.net")
+    from contas import email_resend
+    monkeypatch.setattr(email_resend, "_pausa", lambda s: None)
+
+    class R:
+        status_code = 401
+
+        @staticmethod
+        def json():
+            return {"name": "validation_error", "message": "API key is invalid"}
+    monkeypatch.setattr(requests, "post", lambda *a, **k: R())
+    u = usuarios.criar("falha-cli@teste.local", senha=SENHA)
+    entregue = tokens.criar(u.id, "recuperacao")
+    with pytest.raises(SystemExit) as e:
+        cli.main(["link-recuperacao", "falha-cli@teste.local", "--enviar"])
+    assert "continuam valendo" in str(e.value)
+    assert tokens.redefinir_com_token(entregue, "senha-nova-123456") == u.id
+
+
+def test_podar_aplica_as_retencoes(capsys):
+    import time as _t
+    u = usuarios.criar("podar@teste.local")
+    tokens.criar(u.id)
+    with db.write() as c:
+        c.execute("UPDATE tokens_senha SET usado_em = 1.0, expira_em = 2.0")
+        c.execute("INSERT INTO auditoria (em, tipo, texto) VALUES (?, 'Acesso', 'muito velha')",
+                  (_t.time() - 120 * 86400,))
+    _rodar(["podar"])
+    out = capsys.readouterr().out
+    assert "1 links de senha" in out and "1 linhas de auditoria" in out
+    with db.read() as c:
+        assert c.execute("SELECT COUNT(*) FROM tokens_senha").fetchone()[0] == 0
+
+
+# ── rodada 2 da auditoria ─────────────────────────────────────────────────
+def test_convite_sem_enviar_marca_o_convite_como_entregue(capsys):
+    # Achado 7: o link impresso no terminal não mudava o estado da tela de
+    # Usuários ("Sem senha ainda", ou "falhou" com o motivo de um envio antigo).
+    u = usuarios.criar("manual@teste.local")
+    convites.reservar(u.id, "1")
+    with db.write() as c:
+        c.execute("UPDATE convites SET ultimo_erro = 'O Resend está fora do ar neste momento.' "
+                  "WHERE usuario_id = ?", (u.id,))
+    assert convites.estado(u.id)["estado"] == "falhou"
+    _rodar(["convite", "manual@teste.local"])
+    est = convites.estado(u.id)
+    assert est["estado"] == "enviado" and est["ultimo_erro"] is None and est["enviado_em"]
+    # conta nova pelo terminal também nasce "enviado", não "nenhum"
+    _rodar(["convite", "nova-manual@teste.local"])
+    assert convites.estado(usuarios.por_email("nova-manual@teste.local").id)["estado"] == "enviado"
+
+
+def test_comandos_sugeridos_usam_o_python_do_venv():
+    # Achado 15: "python" puro não existe em todo Mac, e o python3 do sistema
+    # não tem hashlib.scrypt. As frases mandam o mesmo comando do README.
+    import re as _re
+    fontes = [cli, convites]
+    from contas import rotas
+    fontes.append(rotas)
+    for mod in fontes:
+        texto = open(mod.__file__, encoding="utf-8").read()
+        soltos = _re.findall(r"(?<!bin/)python -m contas\.cli", texto)
+        assert not soltos, (mod.__name__, soltos)
+    assert cli._parser().prog == "./venv/bin/python -m contas.cli"
+
+
+def test_python_sem_scrypt_explica_em_vez_de_estourar(monkeypatch):
+    import hashlib
+    monkeypatch.delattr(hashlib, "scrypt")
+    msg = _falha(["listar"])
+    assert "hashlib.scrypt" in msg and "./venv/bin/python -m contas.cli" in msg
+
+
+def test_admin_convidado_sem_senha_aponta_definir_senha(monkeypatch, capsys):
+    # Achado 16: convite --admin sem --enviar cria um admin sem senha; criar-admin
+    # mandava para `promover`, que dizia "já é administrador" e não fazia nada.
+    _rodar(["convite", "dono@teste.local", "--admin"])
+    capsys.readouterr()
+    assert usuarios.contar_admins() == 1 and usuarios.contar_admins_que_entram() == 0
+    _stdin(monkeypatch, "senha-forte-do-dono-1\n")
+    msg = _falha(["criar-admin", "dono@teste.local", "--senha-stdin"])
+    assert "definir-senha dono@teste.local" in msg and "promover" not in msg
+    _rodar(["promover", "dono@teste.local"])
+    out = capsys.readouterr().out
+    assert "não tem senha" in out and "definir-senha dono@teste.local" in out
+    _rodar(["listar"])
+    out = capsys.readouterr().out
+    assert "senha" in out.splitlines()[0] and "convite pendente" in out
+    _stdin(monkeypatch, "senha-forte-do-dono-1\n")
+    _rodar(["definir-senha", "dono@teste.local", "--senha-stdin"])
+    assert usuarios.contar_admins_que_entram() == 1
+
+
+def test_link_recuperacao_enviar_incerto_nao_descarta_o_link(monkeypatch):
+    # Achado 6, pela CLI: timeout depois de mandar + 409 da segunda tentativa.
+    monkeypatch.setenv("RESEND_API_KEY", "re_chave_da_cli")
+    monkeypatch.setenv("EMAIL_FROM", "Transcritor <nao-responda@dominio.org>")
+    monkeypatch.setenv("PUBLIC_URL", "https://mac.tailnet.ts.net")
+    from contas import email_resend
+    monkeypatch.setattr(email_resend, "_pausa", lambda s: None)
+    corpos = []
+
+    class R409:
+        status_code = 409
+
+        @staticmethod
+        def json():
+            return {"name": "concurrent_idempotent_requests",
+                    "message": "another request in progress with the same idempotency key"}
+
+    def post(url, json=None, **k):
+        corpos.append(json)
+        if len(corpos) == 1:
+            raise requests.ReadTimeout("lento")
+        return R409()
+    monkeypatch.setattr(requests, "post", post)
+    u = usuarios.criar("incerto-cli@teste.local", senha=SENHA)
+    entregue = tokens.criar(u.id, "recuperacao")
+    msg = _falha(["link-recuperacao", "incerto-cli@teste.local", "--enviar"])
+    assert "NÃO confirmado" in msg
+    novo = re.search(r"token=([A-Za-z0-9_\-]+)", corpos[0]["text"]).group(1)
+    # o link do e-mail que pode ter chegado vale, e o anterior também
+    assert tokens.redefinir_com_token(novo, "senha-nova-123456") == u.id
+
+
+# ── rodada 3, achado 14: admin convidado sem senha não é "o outro admin" ───
+def test_desativar_nao_tira_o_ultimo_admin_que_entra_mesmo_com_admin_convidado():
+    c = usuarios.criar("c-entra@teste.local", is_admin=True, senha=SENHA)
+    usuarios.criar("b-convidado@teste.local", is_admin=True)          # sem senha
+    msg = _falha(["desativar", "c-entra@teste.local"])
+    assert "único administrador" in msg
+    assert usuarios.obter(c.id).ativo is True
+    assert usuarios.contar_admins_que_entram() == 1
+
+
+# ══ rodada 4 ══════════════════════════════════════════════════════════════
+def _email_configurado(monkeypatch, public_url="https://mac.tailnet.ts.net"):
+    monkeypatch.setenv("RESEND_API_KEY", "re_chave_da_cli")
+    monkeypatch.setenv("EMAIL_FROM", "Transcritor <nao-responda@dominio.org>")
+    monkeypatch.setenv("PUBLIC_URL", public_url)
+    from contas import email_resend
+    monkeypatch.setattr(email_resend, "_pausa", lambda s: None)
+
+
+# ── achado 5: convite --enviar incerto não diz "NÃO enviado" ───────────────
+def test_convite_enviar_incerto_diz_nao_confirmado(monkeypatch):
+    _email_configurado(monkeypatch)
+    n = {"i": 0}
+
+    def post(url, json=None, **k):
+        n["i"] += 1
+        raise requests.ReadTimeout("lento")
+    monkeypatch.setattr(requests, "post", post)
+    msg = _falha(["convite", "incerto-conv@teste.local", "--enviar"])
+    assert msg.startswith("Envio NÃO confirmado") and "NÃO enviado" not in msg, msg
+    u = usuarios.por_email("incerto-conv@teste.local")
+    assert convites.estado(u.id)["estado"] == "enviado"
+
+
+# ── achado 6: PUBLIC_URL que o porteiro recusa é avisado na CLI ────────────
+def test_email_teste_e_convite_avisam_public_url_fora_do_porteiro(monkeypatch, capsys):
+    _email_configurado(monkeypatch, "https://transcritor.minhaempresa.com")
+    monkeypatch.delenv("WHISPER_ALLOWED_HOSTS", raising=False)
+
+    class R200:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"id": "msg_1"}
+    monkeypatch.setattr(requests, "post", lambda *a, **k: R200())
+    _rodar(["email-teste", "eu@teste.local"])
+    err = capsys.readouterr().err
+    assert "WHISPER_ALLOWED_HOSTS=transcritor.minhaempresa.com" in err, err
+    _rodar(["convite", "pessoa-url@teste.local"])
+    assert "WHISPER_ALLOWED_HOSTS" in capsys.readouterr().err
+    monkeypatch.setenv("WHISPER_ALLOWED_HOSTS", "transcritor.minhaempresa.com")
+    _rodar(["email-teste", "eu@teste.local"])
+    assert "WHISPER_ALLOWED_HOSTS" not in capsys.readouterr().err
+
+
+# ── achado 15: definir-senha em conta desativada não manda para /login ──────
+def test_definir_senha_em_conta_desativada_diz_para_ativar(monkeypatch, capsys):
+    usuarios.criar("a-ativo@teste.local", is_admin=True, senha=SENHA)
+    b = usuarios.criar("b-desat@teste.local", is_admin=True, senha=SENHA)
+    usuarios.atualizar(b.id, ativo=False)
+    capsys.readouterr()
+    _stdin(monkeypatch, "outra-senha-forte-77\n")
+    _rodar(["definir-senha", "b-desat@teste.local", "--senha-stdin"])
+    out = capsys.readouterr().out
+    assert "DESATIVADA" in out and "contas.cli ativar b-desat@teste.local" in out, out
+    assert "Entre em" not in out
+
+
+# ── achado 19: e-mail com metacaractere vai entre aspas no comando sugerido ─
+def test_comandos_sugeridos_poem_o_email_entre_aspas(monkeypatch, tmp_path):
+    import subprocess
+    perigoso = "a@b.co;touch${x}pwn"
+    assert usuarios.email_valido(usuarios.normaliza_email(perigoso))
+    u = usuarios.criar(perigoso)
+    usuarios.criar("dono-q@teste.local", is_admin=True, senha=SENHA)
+    usuarios.atualizar(u.id, ativo=False)
+    msg = _falha(["convite", perigoso])
+    assert "'a@b.co;touch${x}pwn'" in msg, msg
+    comando = msg[msg.index("./venv/bin/python"):]
+    # colado no shell, o e-mail chega inteiro como argumento e nada roda
+    r = subprocess.run(["/bin/sh", "-c", "printf '%s\\n' " + comando.split("contas.cli ", 1)[1]],
+                       cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert r.stdout.strip().splitlines()[-1] == perigoso, r.stdout
+    assert not (tmp_path / "pwn").exists()

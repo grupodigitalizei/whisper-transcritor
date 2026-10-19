@@ -693,7 +693,7 @@ Todas com `Cache-Control: no-store`. O arquivo é lido a cada request (sem cache
 
 | Método | Caminho | Corpo | 200 | Erros |
 |---|---|---|---|---|
-| POST | `/api/auth/login` | `{email, senha}` | sem 2FA: `{ok:true, usuario:{publico}, pagina_inicial}` + cookies; com 2FA: `{precisa_2fa:true, desafio:"<token>"}` sem cookies e sem nada sobre a pessoa | 400 "Informe um e-mail válido." / "Digite sua senha para entrar."; 401 "E-mail ou senha incorretos."; 429 + `Retry-After` |
+| POST | `/api/auth/login` | `{email, senha}` | sem 2FA: `{ok:true, usuario:{publico}, pagina_inicial}` + cookies; com 2FA: `{precisa_2fa:true, desafio:"<token>", minutos:<validade do desafio>}` sem cookies e sem nada sobre a pessoa | 400 "Informe um e-mail válido." / "Digite sua senha para entrar."; 401 "E-mail ou senha incorretos."; 429 + `Retry-After` |
 | POST | `/api/auth/2fa` | `{desafio, codigo}` | `{ok:true, usuario, pagina_inicial}` + cookies; por código de recuperação acrescenta `usou_recuperacao:true, codigos_restantes:N` | 401 "Código inválido ou expirado."; 429 |
 | POST | `/api/auth/esqueci` | `{email}` | **sempre** `{ok:true, minutos:<reset_minutos>}` (existente, inexistente, limitado) | 400 "Informe um e-mail válido." |
 | POST | `/api/auth/redefinir` | `{token, senha}` | `{ok:true}` (não loga sozinho; revoga as sessões) | 400 senha curta/longa (link continua valendo); 400 "Link inválido ou expirado. Peça um novo." |
@@ -713,13 +713,13 @@ auditoria "Entrou no sistema", `sessoes.purgar()`, `dois_fatores.desafios_purgar
 | Método | Caminho | Corpo | 200 | Erros |
 |---|---|---|---|---|
 | POST | `/api/auth/logout` | — | `{ok:true}`; encerra a sessão e apaga os 3 cookies | 401 |
-| GET | `/api/auth/csrf` | — | `{ok:true}` + novo cookie `wt_csrf` (renova o hash na sessão) | 401 |
+| GET | `/api/auth/csrf` | — | `{ok:true}` + novo cookie `wt_csrf` (renova o hash na sessão); só com `Sec-Fetch-Site` ausente ou `same-origin` | 401; 403 (pedido de outra origem) |
 | GET | `/api/conta` | — | `{usuario, seguranca:{estado 6.10}, sessoes:[{id,criado_em,visto_em,expira_em,ip,user_agent,atual}]}` | 401 |
 | POST | `/api/conta/nome` | `{nome}` | `{ok:true, usuario}` | 400 (> 120) |
-| POST | `/api/conta/senha` | `{senha_atual, senha_nova}` | `{ok:true}`; derruba as OUTRAS sessões | 400 validação; 403 "Senha incorreta."; 429 |
+| POST | `/api/conta/senha` | `{senha_atual, senha_nova}` | `{ok:true}` + cookies NOVOS; derruba todas as sessões (inclusive o token atual) e abre outra para quem pediu (`sessoes.girar`); mata links de senha e desafios de 2FA pendentes | 400 validação; 403 "Senha incorreta." (auditado); 429 |
 | POST | `/api/conta/sessoes/encerrar` | `{id}` ou `{todas:true}` (todas menos a atual) | `{ok:true, encerradas:N}` | 404 "Sessão não encontrada." |
 | POST | `/api/conta/2fa/iniciar` | `{senha}` | `{segredo, uri, qr: "<data:image/svg+xml...>" \| null}` | 400/403/429 de `conferir_senha_atual` |
-| POST | `/api/conta/2fa/confirmar` | `{codigo}` | `{ok:true, codigos_recuperacao:[8], seguranca}`; derruba as OUTRAS sessões (motivo '2fa') | 400 "Código inválido. Confira o horário do telefone e tente o próximo código." |
+| POST | `/api/conta/2fa/confirmar` | `{codigo}` | `{ok:true, codigos_recuperacao:[8], seguranca}` + cookies NOVOS; derruba todas as sessões, inclusive o token atual (motivo '2fa'), e abre outra | 400 "Código inválido. Confira o horário do telefone e tente o próximo código." (conta na trava por e-mail e é auditado); 429 trava |
 | POST | `/api/conta/2fa/cancelar` | — | `{ok:true, seguranca}` (sem senha, de propósito) | — |
 | POST | `/api/conta/2fa/desligar` | `{senha}` | `{ok:true, seguranca}` | 400/403/429 |
 | POST | `/api/conta/2fa/recuperacao` | `{senha}` | `{ok:true, codigos_recuperacao:[8], seguranca}` | 400 "Ative a verificação em duas etapas antes de gerar códigos de recuperação."; 403/429 |
@@ -817,6 +817,7 @@ Fluxo do cookie, nesta ordem:
    se houver: `/api/*` → 403 `{"detail": "Você não tem acesso ao módulo <rótulo>."}`;
    página → 303 para `contas_modulos.pagina_inicial(modulos, False)`.
 7. `_page_redirect_for` (como hoje) e o 413 antecipado da v1.
+   (Por fora do porteiro, `_TetoDeCorpo` recusa com 413 corpo acima de 64 KiB em `/api/auth/*`, `/api/conta*`, `/api/contas/*` e nas telas abertas.)
 
 Bearer: `request.state.role = "admin"`, `usuario = None`, `sessao = None`,
 `modulos = frozenset(contas_modulos.chaves())`. `_BEARER_FORBIDDEN_PREFIXES`

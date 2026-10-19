@@ -29,7 +29,7 @@ from fastapi import HTTPException
 
 
 def _req(papel):
-    return types.SimpleNamespace(state=types.SimpleNamespace(role=papel))
+    return types.SimpleNamespace(state=types.SimpleNamespace(role=papel), headers={})
 
 
 ADMIN = lambda: _req(app.auth.ROLE_ADMIN)      # noqa: E731

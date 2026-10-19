@@ -22,6 +22,12 @@
 // Se a resposta for 403 de CSRF (token velho: outra aba renovou, ou a sessão
 // foi reaberta), pede um token novo em /api/auth/csrf e repete UMA vez — e só
 // quando o corpo pode ser reenviado (um stream já foi consumido na primeira ida).
+//
+// E o 401: qualquer resposta 401 de uma rota /api/ da MESMA origem (menos as de
+// /api/auth/, onde 401 é "código errado" do login) quer dizer que a sessão
+// caiu — encerrada em outro aparelho, conta desativada pelo admin, senha
+// trocada. A tela vai para o login em vez de congelar com dados velhos e um
+// toast genérico a cada clique. Vale também para GET (o auto-sync é GET).
 // Tudo dentro de uma IIFE: nenhum nome de topo novo (tests/test_paginas.py
 // barra nome repetido entre common.js e pages/*.js).
 (function () {
@@ -93,11 +99,28 @@
     } catch { return false; }
   }
 
+  // Sessão caiu? Só para /api/ da mesma origem, fora de /api/auth/.
+  let saindo = false;
+  function sessaoCaiu(resp, url) {
+    if (!resp || resp.status !== 401 || saindo) return false;
+    let caminho = '';
+    try { caminho = new URL(url, window.location.href).pathname; } catch { return false; }
+    return caminho.startsWith('/api/') && !caminho.startsWith('/api/auth/');
+  }
+  function irParaLogin(resp, url) {
+    if (sessaoCaiu(resp, url)) {
+      saindo = true;
+      try { window.location.replace('/login'); } catch { /* sem location: só devolve */ }
+    }
+    return resp;
+  }
+
   const embrulho = async function (input, init) {
     const ehRequest = typeof Request !== 'undefined' && input instanceof Request;
     const metodo = String((init && init.method) || (ehRequest ? input.method : 'GET')).toUpperCase();
     const url = ehRequest ? input.url : (input instanceof URL ? input.href : String(input));
-    if (SEGUROS.has(metodo) || !mesmaOrigem(url)) return fetchOriginal(input, init);
+    if (!mesmaOrigem(url)) return fetchOriginal(input, init);
+    if (SEGUROS.has(metodo)) return irParaLogin(await fetchOriginal(input, init), url);
 
     // Request com corpo: guarda uma cópia ANTES de mandar, senão a repetição
     // encontraria o corpo já consumido.
@@ -108,7 +131,7 @@
     const enviado = lerCookie();
     const [i1, o1] = comToken(input, init);
     const resp = await fetchOriginal(i1, o1);
-    if (!podeRepetir || !(await ehRecusaCsrf(resp))) return resp;
+    if (!podeRepetir || !(await ehRecusaCsrf(resp))) return irParaLogin(resp, url);
     // Outra requisição já renovou enquanto esta estava no ar: o cookie mudou e
     // basta repetir. Renovar de novo trocaria o token que ELA acabou de usar.
     const atual = lerCookie();
@@ -116,7 +139,7 @@
       if (!(await renovar())) return resp;        // sem sessão: devolve o 403 original
     }
     const [i2, o2] = comToken(reserva || input, init);
-    return fetchOriginal(i2, o2);
+    return irParaLogin(await fetchOriginal(i2, o2), url);
   };
   embrulho.__wtCsrf = true;
   window.fetch = embrulho;
@@ -180,6 +203,7 @@ async function doLogout() {
     confirmText: 'Sair',
   });
   if (!ok) return;
+  _esquecerLinkDeSenha();
   try { await fetch('/api/auth/logout', { method: 'POST' }); } catch { /* segue pro login */ }
   window.location.replace('/login');
 }
@@ -211,9 +235,48 @@ const PAGE_URLS = {
 window.PAGE_INIT = null;
 
 // Navega para outra página. params vira query string (valores vazios saem).
+// Página -> módulo que a abre (contas.modulos). As outras são do admin ou de todos.
+const _PAGINA_MODULO = {
+  'transcricoes': 'transcricoes', 'biblioteca': 'biblioteca', 'download': 'download',
+  'carrosseis': 'carrosseis', 'videos-salvos': 'videos-salvos',
+};
+const _ROTULO_MODULO = {
+  'transcricoes': 'Transcrições', 'biblioteca': 'Biblioteca de Mídia', 'download': 'Download Avançado',
+  'carrosseis': 'Carrosséis', 'videos-salvos': 'Vídeos salvos',
+};
+
+// A conta tem o módulo? O servidor é quem decide (e recusa); isto só evita a
+// interface mandar a pessoa para uma tela que devolve 303 para a inicial. Admin
+// tem todos; sem a lista (falha no /api/me), não esconde nada.
+function temModulo(chave) {
+  if (_me.is_admin || !chave) return true;
+  if (!Array.isArray(_me.modulos)) return true;
+  return _me.modulos.includes(chave);
+}
+function podeAbrirPagina(id) { return temModulo(_PAGINA_MODULO[id]); }
+
+// Navega para a página com o toast que sobrevive à navegação; se a conta não
+// tem o módulo dela, fica aqui e mostra o toast já com o aviso de onde a coisa foi parar.
+function irParaPaginaComAviso(id, msg, tipo = '', params) {
+  if (podeAbrirPagina(id)) {
+    if (msg) flashToast(msg, tipo);
+    goToPage(id, params);
+    return true;
+  }
+  const rot = _ROTULO_MODULO[_PAGINA_MODULO[id]] || id;
+  showToast(`${msg ? msg + ' ' : ''}O resultado fica em ${rot}, que não está liberada para a sua conta — peça acesso ao administrador.`,
+            tipo === 'success' ? '' : tipo);
+  return false;
+}
+
 function goToPage(id, params) {
   const base = PAGE_URLS[id];
   if (!base) return;
+  if (!podeAbrirPagina(id)) {
+    const rot = _ROTULO_MODULO[_PAGINA_MODULO[id]] || id;
+    showToast(`${rot} não está liberada para a sua conta.`, 'error');
+    return;
+  }
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params || {})) {
     if (v !== undefined && v !== null && v !== '') qs.set(k, v);
@@ -248,7 +311,15 @@ window.addEventListener('beforeunload', (e) => {
   }
 });
 
+// O passe de convite/recuperação que a tela de senha nova guarda na aba
+// (auth.js, chave 'wt:redefinir'). Entrou no app ou saiu da conta: ele não tem
+// mais o que fazer aqui, e deixá-lo reabria o formulário num Voltar.
+function _esquecerLinkDeSenha() {
+  try { sessionStorage.removeItem('wt:redefinir'); } catch { /* sem storage */ }
+}
+
 async function bootCommon() {
+  _esquecerLinkDeSenha();
   await loadSession();   // define o papel ANTES do primeiro render
   // Lê busca/filtros/ordenação da URL antes de qualquer render, senão a tela
   // pisca o estado padrão e só depois aplica o que o link pedia.
@@ -1350,7 +1421,7 @@ function _syncPublicBanner(mode) {
   if (mode === 'none') { box.style.display = 'none'; return; }
   box.style.display = 'flex';
   txt.innerHTML = mode === 'public-only'
-    ? 'Você está no <strong>acervo compartilhado da equipe</strong>. Tudo que você enviar aqui fica visível para os outros que têm a senha de acesso.'
+    ? 'Você está no <strong>acervo compartilhado da equipe</strong>. Tudo que você enviar aqui fica visível para as outras contas da equipe que têm acesso a esta aba.'
     : 'Estes são os itens <strong>visíveis para os funcionários</strong>. O resto do seu acervo continua privado. Para publicar, selecione itens na aba <strong>Transcrições</strong> e clique em <strong>Publicar</strong>.';
 }
 
@@ -2543,8 +2614,7 @@ async function dispatchBatch(urls, model, language, taskType, filterFillers, fol
       if (PAGE_ID === 'biblioteca') {
         if (typeof loadMedia === 'function') loadMedia();
       } else {
-        flashToast(`${data.submitted}/${data.total} ${verb} enfileirad${verb.endsWith('s') ? 'as' : 'os'}!`, 'success');
-        irBibliotecaDepois = true;
+        irBibliotecaDepois = `${data.submitted}/${data.total} ${verb} enfileirad${verb.endsWith('s') ? 'as' : 'os'}!`;
       }
     } else {
       await loadHistory();
@@ -2559,7 +2629,7 @@ async function dispatchBatch(urls, model, language, taskType, filterFillers, fol
     showToast('Erro de rede ao enfileirar lote.', 'error');
   } finally {
     _uploadEnd();
-    if (irBibliotecaDepois) goToPage('biblioteca');
+    if (irBibliotecaDepois) irParaPaginaComAviso('biblioteca', irBibliotecaDepois, 'success');
   }
 }
 
@@ -3389,8 +3459,7 @@ document.addEventListener('scroll', e => {
             if (PAGE_ID !== 'biblioteca') {
                 // Fora da Biblioteca: o toast sobrevive à navegação e a lista de
                 // lá acompanha o progresso (_ensureMediaProgressPolling).
-                flashToast('Mídia adicionada na fila de downloads!', 'success');
-                goToPage('biblioteca');
+                irParaPaginaComAviso('biblioteca', 'Mídia adicionada na fila de downloads!', 'success');
                 return;
             }
             // NOTE: this is a download-only task — its row lives in the Media tbody,

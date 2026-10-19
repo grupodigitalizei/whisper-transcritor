@@ -16,6 +16,7 @@ _ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+import contas  # noqa: E402
 from contas import ContaErro, auditoria, convites, db, senhas, sessoes, tokens, usuarios  # noqa: E402
 
 NOVA = "senha-nova-pelo-link"
@@ -231,3 +232,89 @@ def test_purgar(relogio):
     assert tokens.purgar() >= 1
     with db.read() as c:
         assert c.execute("SELECT COUNT(*) FROM tokens_senha").fetchone()[0] == 0
+
+
+# ── rodada 3: isolamento entre contas e o resgate da trava ─────────────────
+def _vizinha(email="vizinha@teste.local"):
+    """Conta B com tudo o que uma escrita sem `usuario_id = ?` estragaria:
+    sessão, link pendente, desafio de 2FA e falhas de login."""
+    from contas import dois_fatores, tentativas
+    b = _u(email, senha="senha-da-vizinha-1")
+    sessao_b, _ = sessoes.abrir(b.id)
+    link_b = tokens.criar(b.id, "convite")
+    desafio_b = dois_fatores.desafio_criar(b.id)
+    for _ in range(3):
+        tentativas.registrar_falha(b.email)
+    return b, sessao_b, link_b, desafio_b
+
+
+def _vizinha_intacta(b, sessao_b, link_b, desafio_b):
+    from contas import tentativas
+    assert sessoes.validar(sessao_b) is not None, "sessão da outra conta caiu"
+    with db.read() as c:
+        vivos = c.execute("SELECT COUNT(*) FROM tokens_senha WHERE usuario_id = ? AND usado_em IS NULL",
+                          (b.id,)).fetchone()[0]
+        desafios = c.execute("SELECT COUNT(*) FROM desafios_2fa WHERE usuario_id = ? AND usado_em IS NULL",
+                             (b.id,)).fetchone()[0]
+        falhas = c.execute("SELECT COUNT(*) FROM tentativas_login WHERE email = ?",
+                           (tentativas.chave_email(b.email),)).fetchone()[0]
+    assert vivos == 1, "o link pendente da outra conta morreu"
+    assert desafios == 1, "o desafio de 2FA da outra conta morreu"
+    assert falhas == 3, "as falhas de login da outra conta sumiram (trava destrancada)"
+    assert tokens.redefinir_com_token(link_b, "senha-nova-da-vizinha-2") == b.id
+
+
+def test_redefinir_pelo_link_nao_mexe_em_nada_da_outra_conta():
+    """Achado 23: destrancar a trava, derrubar sessões, matar links e desafios
+    só da pessoa que redefiniu."""
+    a = _u("redefine-a@teste.local", senha="senha-antiga-de-a-1")
+    viz = _vizinha()
+    tokens.redefinir_com_token(tokens.criar(a.id), NOVA)
+    _vizinha_intacta(*viz)
+
+
+def test_efetivar_so_mata_os_links_mais_velhos_da_mesma_conta():
+    """Achado 25 (1): o e-mail da pessoa A saiu; o convite de B continua."""
+    a = _u("efetiva-a@teste.local")
+    viz = _vizinha("efetiva-b@teste.local")
+    velho_a = tokens.criar(a.id, invalidar_anteriores=False)
+    novo_a = tokens.criar(a.id, invalidar_anteriores=False)
+    tokens.efetivar(a.id, novo_a)
+    assert tokens.redefinir_com_token(velho_a, NOVA) is None
+    _vizinha_intacta(*viz)
+    assert tokens.redefinir_com_token(novo_a, NOVA) == a.id
+
+
+def test_desativar_e_definir_senha_nao_mexem_nos_links_nem_desafios_de_outra_conta():
+    """Achado 25 (2, 3, 4)."""
+    a = _u("desativa-a@teste.local")
+    viz = _vizinha("desativa-b@teste.local")
+    usuarios.atualizar(a.id, ativo=False)
+    c = _u("troca-c@teste.local")
+    usuarios.definir_senha(c.id, "senha-nova-de-c-123")
+    _vizinha_intacta(*viz)
+
+
+def test_link_de_recuperacao_destranca_a_trava_do_email():
+    """Achado 26: o resgate documentado de quem foi trancado por chutes alheios."""
+    from contas import ContaErro as Erro, acesso, tentativas
+    u = _u("trancada@teste.local", senha="senha-antiga-trancada-1")
+    for _ in range(contas.config().login_max_tentativas):
+        tentativas.registrar_falha(u.email)
+    assert tentativas.travado(u.email)
+    with pytest.raises(Erro) as e:
+        acesso.autenticar(u.email, "senha-antiga-trancada-1")
+    assert e.value.status == 429
+    assert tokens.redefinir_com_token(tokens.criar(u.id), NOVA) == u.id
+    assert not tentativas.travado(u.email)
+    assert acesso.autenticar(u.email, NOVA).id == u.id
+
+
+def test_token_do_link_nunca_comeca_com_o_prefixo_das_chaves_de_api(monkeypatch):
+    """Achado 13: `?token=wt_…` é barrado pelo porteiro como chave de API na URL."""
+    sorteios = iter(["wt_Abc123xyz-primeiro", "wt_outro", "Xt_vale-este-token"])
+    monkeypatch.setattr(tokens.secrets, "token_urlsafe", lambda n: next(sorteios))
+    u = _u("prefixo@teste.local")
+    tok = tokens.criar(u.id)
+    assert tok == "Xt_vale-este-token"
+    assert tokens.redefinir_com_token(tok, NOVA) == u.id

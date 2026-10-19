@@ -2,7 +2,7 @@
 
 Não há cadastro público: toda conta nasce pelas mãos de um admin (tela de
 Usuários ou CLI). A primeira conta admin nasce no terminal
-(`python -m contas.cli criar-admin`).
+(`./venv/bin/python -m contas.cli criar-admin`).
 
 Duas proteções que valem em todo caminho (tela e CLI), por isso moram aqui e
 não nas rotas:
@@ -169,8 +169,39 @@ def contar_admins(ativos: bool = True) -> int:
         return int(c.execute(sql).fetchone()[0])
 
 
-def _contar_admins_ativos(c) -> int:
-    return int(c.execute("SELECT COUNT(*) FROM usuarios WHERE is_admin = 1 AND ativo = 1").fetchone()[0])
+def contar_admins_que_entram() -> int:
+    """Admins ativos E com senha: quem de fato consegue entrar agora.
+
+    Para o aviso de boot. Um admin convidado que ainda não criou a senha conta
+    em `contar_admins`, mas não entra; com só ele, o aviso "nenhum admin"
+    sumia e ninguém conseguia entrar."""
+    with db.read() as c:
+        return int(c.execute("SELECT COUNT(*) FROM usuarios WHERE is_admin = 1 AND ativo = 1"
+                             " AND senha_hash IS NOT NULL").fetchone()[0])
+
+
+def _seria_o_ultimo_admin_que_entra(c, linha) -> bool:
+    """Tirar esta conta (rebaixar, desativar, remover) deixa o app sem nenhum
+    administrador que CONSIGA ENTRAR?
+
+    Conta só admins ativos COM senha. Contar também o convidado que ainda não
+    criou a senha (como era) deixava passar a saída do último admin de verdade
+    sempre que havia um convite de admin pendente — e o app ficava sem ninguém
+    que entrasse (só o terminal resolvia).
+
+    O admin convidado sem senha continua protegido só quando é o ÚNICO admin
+    ativo (a regra de antes): tirá-lo não muda quantos entram, mas também não
+    deve deixar a base sem admin nenhum.
+    """
+    if not (linha["is_admin"] and linha["ativo"]):
+        return False
+    outros = c.execute("SELECT COUNT(*) AS todos,"
+                       " COALESCE(SUM(senha_hash IS NOT NULL), 0) AS entram"
+                       " FROM usuarios WHERE is_admin = 1 AND ativo = 1 AND id <> ?",
+                       (linha["id"],)).fetchone()
+    if linha["senha_hash"]:
+        return int(outros["entram"]) == 0
+    return int(outros["todos"]) == 0
 
 
 def criar(email: str, nome: str = "", *, is_admin: bool = False, senha: str | None = None,
@@ -239,7 +270,10 @@ def atualizar(usuario_id: int, *, nome: str | None = None, is_admin: bool | None
             raise ContaErro("Você não pode tirar o seu próprio acesso de administrador.", 400)
         # Conta dentro da transação: duas telas rebaixando os dois últimos
         # admins ao mesmo tempo não passam juntas (BEGIN IMMEDIATE serializa).
-        if era_admin and era_ativo and (perde_admin or desativa) and _contar_admins_ativos(c) <= 1:
+        # Conta os que ENTRAM (ativos com senha), fora este: dois pedidos que
+        # se cruzam (A rebaixa C, C rebaixa A) não passam os dois, porque o
+        # segundo já enxerga o primeiro gravado.
+        if (perde_admin or desativa) and _seria_o_ultimo_admin_que_entra(c, linha):
             raise ContaErro(_UNICO_ADMIN, 400)
 
         agora = db.agora()
@@ -262,17 +296,40 @@ def atualizar(usuario_id: int, *, nome: str | None = None, is_admin: bool | None
             campos.append("atualizado_em = ?")
             args.append(agora)
             c.execute(f"UPDATE usuarios SET {', '.join(campos)} WHERE id = ?", (*args, usuario_id))
+        if perde_admin and c.execute("SELECT 1 FROM usuario_modulos WHERE usuario_id = ? LIMIT 1",
+                                     (usuario_id,)).fetchone() is None:
+            # Admin criado pela tela ou por `criar-admin` não tem linha de
+            # módulo (admin vê tudo). Rebaixado assim, ficava com NENHUM módulo
+            # — só Minha conta —, sem aviso. Recebe o padrão de uma conta nova
+            # da equipe, na mesma transação; o admin ajusta em Editar módulos.
+            _mod._gravar(c, usuario_id, list(_mod.PADRAO_NOVO_USUARIO), por)
+            rotulos = ", ".join(_mod._POR_CHAVE[ch].rotulo for ch in _mod.PADRAO_NOVO_USUARIO) or "nenhum"
+            textos.append(f"Liberou para {linha['email']} os módulos padrão da equipe "
+                          f"(não tinha nenhum guardado): {rotulos}")
         if desativa:
             # Conta desativada sai de todos os aparelhos AGORA, não quando o
             # cookie expirar. (`sessoes.validar` também confere `ativo`; isto
             # deixa o motivo registrado na própria sessão.)
             c.execute("UPDATE sessoes SET revogado_em = ?, motivo_revogacao = 'desativado'"
-                      " WHERE usuario_id = ? AND revogado_em IS NULL", (agora, usuario_id))
+                      " WHERE usuario_id = ? AND (revogado_em IS NULL OR revogado_em > ?)",
+                      (agora, usuario_id, agora))
             # E os links de convite/recuperação ainda na validade morrem junto.
             # Desativar quase sempre é desconfiança (e-mail invadido, pessoa que
             # saiu): um link vivo deixaria quem o tem escolher a senha que vai
-            # valer quando a conta for reativada. Reativou, o admin manda outro.
+            # valer quando a conta for reativada. Reativou, o admin manda outro (a tela
+            # avisa no diálogo de reativar quem ainda não tem senha).
             c.execute("UPDATE tokens_senha SET usado_em = ?"
+                      " WHERE usuario_id = ? AND usado_em IS NULL", (agora, usuario_id))
+            # O convite que não foi aceito volta a "nenhum": o link dele acabou
+            # de morrer, e a coluna Convite seguia dizendo "Enviado <data>"
+            # depois de reativar — o admin não sabia que precisava reenviar.
+            # O teto (`envios`) fica como está: ele conta e-mails que saíram.
+            c.execute("UPDATE convites SET enviado_em = NULL, ultimo_erro = NULL, atualizado_em = ?"
+                      " WHERE usuario_id = ? AND aceito_em IS NULL", (agora, usuario_id))
+            # E o meio-login de 2FA aberto antes de desativar: sem isto,
+            # reativar dentro do prazo do desafio deixava terminar a entrada
+            # começada por quem a conta desativada queria barrar.
+            c.execute("UPDATE desafios_2fa SET usado_em = ?"
                       " WHERE usuario_id = ? AND usado_em IS NULL", (agora, usuario_id))
         linha = c.execute("SELECT * FROM usuarios WHERE id = ?", (usuario_id,)).fetchone()
     usuario = de_linha(linha)
@@ -285,13 +342,26 @@ def atualizar(usuario_id: int, *, nome: str | None = None, is_admin: bool | None
 
 def definir_senha(usuario_id: int, senha: str) -> None:
     """Grava a senha nova. NÃO revoga sessões: quem chama decide quais caem
-    (a troca pela própria tela poupa a sessão atual; a CLI derruba todas)."""
+    (a troca pela própria tela gira a sessão atual; a CLI derruba todas).
+
+    Na MESMA transação, morre o que foi aberto com a senha antiga ou que
+    trocaria a nova por outra: os links de convite/recuperação pendentes (um
+    link entregue antes da troca deixaria quem o tem escolher outra senha — e
+    ainda apagaria a trava de login do e-mail) e os desafios de 2FA pendentes
+    (o meio-login de quem passou pela senha antiga). Trocar a senha é, quase
+    sempre, reação a "alguém sabe a minha senha".
+    """
     senhas.valida(senha)
     senha_hash = senhas.gerar_hash(senha)
     agora = db.agora()
     with db.write() as c:
         n = c.execute("UPDATE usuarios SET senha_hash = ?, senha_trocada_em = ?, atualizado_em = ?"
                       " WHERE id = ?", (senha_hash, agora, agora, usuario_id)).rowcount
+        if n:
+            c.execute("UPDATE tokens_senha SET usado_em = ?"
+                      " WHERE usuario_id = ? AND usado_em IS NULL", (agora, usuario_id))
+            c.execute("UPDATE desafios_2fa SET usado_em = ?"
+                      " WHERE usuario_id = ? AND usado_em IS NULL", (agora, usuario_id))
     if not n:
         raise ContaErro(_NAO_ENCONTRADA, 404)
 
@@ -309,7 +379,7 @@ def remover(usuario_id: int, *, por: int | None = None) -> None:
             raise ContaErro(_NAO_ENCONTRADA, 404)
         if por is not None and int(por) == int(usuario_id):
             raise ContaErro("Você não pode remover a sua própria conta.", 400)
-        if linha["is_admin"] and linha["ativo"] and _contar_admins_ativos(c) <= 1:
+        if _seria_o_ultimo_admin_que_entra(c, linha):
             raise ContaErro(_UNICO_ADMIN, 400)
         email = linha["email"]
         c.execute("DELETE FROM usuarios WHERE id = ?", (usuario_id,))

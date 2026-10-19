@@ -1,15 +1,16 @@
 """Comandos de terminal das contas. Rodar da raiz do repositório:
 
-    python -m contas.cli criar-admin <e-mail> [--nome N] [--senha-stdin]
-    python -m contas.cli promover <e-mail>
-    python -m contas.cli definir-senha <e-mail> [--senha-stdin]
-    python -m contas.cli link-recuperacao <e-mail> [--enviar]
-    python -m contas.cli convite <e-mail> [--nome N] [--admin] [--enviar]
-    python -m contas.cli listar
-    python -m contas.cli desligar-2fa <e-mail>
-    python -m contas.cli desativar <e-mail>
-    python -m contas.cli ativar <e-mail>
-    python -m contas.cli email-teste <destino>
+    ./venv/bin/python -m contas.cli criar-admin <e-mail> [--nome N] [--senha-stdin]
+    ./venv/bin/python -m contas.cli promover <e-mail>
+    ./venv/bin/python -m contas.cli definir-senha <e-mail> [--senha-stdin]
+    ./venv/bin/python -m contas.cli link-recuperacao <e-mail> [--enviar]
+    ./venv/bin/python -m contas.cli convite <e-mail> [--nome N] [--admin] [--enviar]
+    ./venv/bin/python -m contas.cli listar
+    ./venv/bin/python -m contas.cli desligar-2fa <e-mail>
+    ./venv/bin/python -m contas.cli desativar <e-mail>
+    ./venv/bin/python -m contas.cli ativar <e-mail>
+    ./venv/bin/python -m contas.cli email-teste <destino>
+    ./venv/bin/python -m contas.cli podar
 
 Por que existe um terminal além da tela de Admin:
 
@@ -37,6 +38,7 @@ import argparse
 import getpass
 import logging
 import os
+import shlex
 import sys
 import time
 
@@ -94,6 +96,23 @@ def _conta(email: str):
     return u
 
 
+def _q(texto: str) -> str:
+    """O e-mail como argumento de shell, entre aspas quando precisa.
+
+    As frases daqui são comandos para COLAR no terminal, e o e-mail é dado da
+    conta: `email_valido` aceita `;`, `$`, `<`… (só barra espaço). Colado cru,
+    `a@b.co;sh<<<...` executaria o que vem depois do `;`."""
+    return shlex.quote(str(texto))
+
+
+def _avisar_public_url() -> None:
+    """Avisa (stderr) quando o host do PUBLIC_URL é recusado pelo porteiro do
+    app: o e-mail sai, mas o link abre em 421 (ver `contas.aviso_public_url`)."""
+    aviso = contas.aviso_public_url()
+    if aviso:
+        print(f"ATENÇÃO: {aviso}", file=sys.stderr, flush=True)
+
+
 def _base_url() -> str:
     return contas.config().public_url or URL_LOCAL
 
@@ -116,11 +135,20 @@ def criar_admin(args) -> None:
     email = usuarios.normaliza_email(args.email)
     if not usuarios.email_valido(email):
         raise SystemExit("Informe um e-mail válido.")
-    if usuarios.por_email(email) is not None:
+    existente = usuarios.por_email(email)
+    if existente is not None:
         # Promover é outro comando de propósito: "criar" que vira "promover"
         # sem avisar transforma um erro de digitação em admin novo.
+        if existente.is_admin and not existente.tem_senha:
+            # Admin convidado que não criou a senha (link perdido ou vencido):
+            # `promover` responderia "já é administrador" e não resolveria nada.
+            raise SystemExit(f"A conta {email} já é de administrador, mas ainda não tem "
+                             "senha (convite pendente). Defina a senha: "
+                             f"./venv/bin/python -m contas.cli definir-senha {_q(email)}  "
+                             "(ou gere um convite novo: "
+                             f"./venv/bin/python -m contas.cli convite {_q(email)})")
         raise SystemExit(f"Já existe uma conta com o e-mail {email!r}. Para "
-                         f"torná-la administradora: python -m contas.cli promover {email}")
+                         f"torná-la administradora: ./venv/bin/python -m contas.cli promover {_q(email)}")
     senha = _ler_senha(args)
     u = usuarios.criar(email, args.nome or "", is_admin=True, senha=senha)
     print(f"Conta de administrador criada para {u.email}. Entre em "
@@ -131,6 +159,11 @@ def promover(args) -> None:
     from contas import usuarios
     u = _conta(args.email)
     if u.is_admin and u.ativo:
+        if not u.tem_senha:
+            print(f"{u.email} já é administrador, mas ainda não tem senha (convite "
+                  "pendente) e por isso não entra. Defina a senha: "
+                  f"./venv/bin/python -m contas.cli definir-senha {_q(u.email)}")
+            return
         print(f"{u.email} já é administrador.")
         return
     # Caminho de resgate: promove E reativa. Um admin desativado não entra, e
@@ -151,6 +184,14 @@ def definir_senha(args) -> None:
     n = sessoes.encerrar_todas(u.id, motivo="senha")
     auditoria.registrar("Admin", f"Definiu a senha de {u.email} pelo terminal",
                         alvo_id=u.id)
+    if not u.ativo:
+        # O login recusa conta desativada com a frase genérica ("E-mail ou
+        # senha incorretos."): dizer "Entre em /login" aqui mandava a pessoa
+        # para uma porta fechada sem pista do que falta.
+        reativar = f"./venv/bin/python -m contas.cli ativar {_q(u.email)}"
+        print(f"Senha definida. {n} sessão(ões) encerrada(s). A conta está DESATIVADA e "
+              f"não entra até ser reativada: {reativar}")
+        return
     print(f"Senha definida. {n} sessão(ões) encerrada(s). Entre em "
           f"{_base_url()}/login com {u.email}.")
 
@@ -170,19 +211,28 @@ def link_recuperacao(args) -> None:
     u = _conta(args.email)
     if not u.ativo:
         raise SystemExit(f"A conta {u.email} está desativada. Ative antes: "
-                         f"python -m contas.cli ativar {u.email}")
+                         f"./venv/bin/python -m contas.cli ativar {_q(u.email)}")
     minutos = contas.config().reset_minutos
+    _avisar_public_url()
 
     if args.enviar:
         if not email_resend.configurado():
             raise SystemExit(f"{email_resend.NAO_CONFIGURADO} {_faltas_email()} "
                              "Nenhum link foi criado.")
-        token = tokens.criar(u.id, "recuperacao")
-        assunto, html, texto = email_modelos.recuperacao_de_senha(
-            u.nome, tokens.link(token), minutos)
-        r = email_resend.enviar(u.email, assunto, html, texto,
-                                tags=[{"name": "tipo", "value": "recuperacao_de_senha"}])
+        # O token novo só mata os anteriores se o e-mail sair (ver
+        # `tokens.criar(..., invalidar_anteriores=False)`): com o Resend
+        # recusando, o link que a pessoa já tinha continua valendo.
+        token = tokens.criar(u.id, "recuperacao", invalidar_anteriores=False)
+        try:
+            assunto, html, texto = email_modelos.recuperacao_de_senha(
+                u.nome, tokens.link(token), minutos)
+            r = email_resend.enviar(u.email, assunto, html, texto,
+                                    tags=[{"name": "tipo", "value": "recuperacao_de_senha"}])
+        except BaseException:
+            tokens.descartar(token)
+            raise
         if r.ok:
+            tokens.efetivar(u.id, token)
             auditoria.registrar("Acesso",
                                 "Link de recuperação enviado por e-mail (terminal)",
                                 ator=u)
@@ -190,11 +240,20 @@ def link_recuperacao(args) -> None:
                   f"Vale {minutos} minutos e serve UMA vez; os links anteriores "
                   "desta pessoa deixaram de valer.")
             return
+        if getattr(r, "incerto", False):
+            # Pode ter saído (timeout depois de mandar, 409): o link fica valendo,
+            # junto com os anteriores, até vencer.
+            auditoria.registrar("Acesso",
+                                "Link de recuperação pode não ter saído por e-mail "
+                                f"(terminal): {r.motivo}", ator=u)
+            raise SystemExit(f"Envio NÃO confirmado: {r.motivo} Se a pessoa recebeu, o "
+                             "link funciona; os links anteriores continuam valendo.")
+        tokens.descartar(token)
         auditoria.registrar("Acesso",
                             f"Link de recuperação NÃO saiu por e-mail (terminal): {r.motivo}",
                             ator=u)
         raise SystemExit(f"NÃO enviado: {r.motivo} Os links anteriores desta pessoa "
-                         "deixaram de valer; rode sem --enviar para gerar um e "
+                         "continuam valendo; rode sem --enviar para gerar um e "
                          "entregar à mão.")
 
     token = tokens.criar(u.id, "recuperacao")
@@ -237,13 +296,19 @@ def convite(args) -> None:
             raise SystemExit("Esta pessoa já tem senha; use link-recuperacao.")
         if not u.ativo:
             raise SystemExit(f"A conta {u.email} está desativada. Ative antes: "
-                             f"python -m contas.cli ativar {u.email}")
+                             f"./venv/bin/python -m contas.cli ativar {_q(u.email)}")
         if args.admin and not u.is_admin:
             print("A conta já existia: --admin ignorado (use `promover`).")
 
     horas = contas.config().convite_horas
+    _avisar_public_url()
     if args.enviar:
         envio = convites.enviar(u, por="terminal", por_nome=None)
+        if getattr(envio, "incerto", False):
+            # Nem "enviado" nem "NÃO enviado": o Resend não respondeu a tempo.
+            # O link vale e o estado foi para "enviado"; sai com erro para quem
+            # roda em script saber que precisa conferir (como no link-recuperacao).
+            raise SystemExit(f"Envio NÃO confirmado: {envio.mensagem}")
         if not envio.ok:
             raise SystemExit(f"NÃO enviado: {envio.mensagem}")
         print(f"enviado (id {envio.id}). {envio.mensagem} Vale {horas} horas e "
@@ -251,6 +316,7 @@ def convite(args) -> None:
         return
 
     token = tokens.criar(u.id, "convite")
+    convites.registrar_entrega_manual(u.id)
     link = tokens.link(token, convite=True)
     print(f"\nLink de convite para {u.nome or u.email} <{u.email}>:\n")
     print(f"    {link}\n")
@@ -267,9 +333,10 @@ def listar(_args) -> None:
     from contas import modulos, usuarios
     lista = usuarios.listar()
     if not lista:
-        print("Nenhuma conta. Crie a primeira: python -m contas.cli criar-admin seu@email")
+        print("Nenhuma conta. Crie a primeira: ./venv/bin/python -m contas.cli criar-admin seu@email")
         return
-    linhas = [("id", "e-mail", "nome", "admin", "ativo", "2FA", "último login", "módulos")]
+    linhas = [("id", "e-mail", "nome", "admin", "ativo", "senha", "2FA", "último login",
+               "módulos")]
     for u in lista:
         if u.is_admin:
             mods = "todos"
@@ -279,6 +346,7 @@ def listar(_args) -> None:
         linhas.append((str(u.id), u.email, u.nome or "—",
                        "sim" if u.is_admin else "não",
                        "sim" if u.ativo else "não",
+                       "sim" if u.tem_senha else "convite pendente",
                        "sim" if u.totp_ativo else ("pendente" if u.totp_pendente else "não"),
                        _data(u.ultimo_login_em), mods))
     larguras = [max(len(l[i]) for l in linhas) for i in range(len(linhas[0]))]
@@ -343,6 +411,7 @@ def email_teste(args) -> None:
     if not email_resend.configurado():
         raise SystemExit(f"{email_resend.NAO_CONFIGURADO} {_faltas_email()} "
                          "Nada foi enviado.")
+    _avisar_public_url()
     assunto, html, texto = email_modelos.teste_de_configuracao()
     r = email_resend.enviar(destino, assunto, html, texto,
                             tags=[{"name": "tipo", "value": "teste"}])
@@ -352,11 +421,27 @@ def email_teste(args) -> None:
           "Confira a caixa de entrada e o spam.")
 
 
+def podar(_args) -> None:
+    """Aplica as retenções: auditoria (90 dias), links usados/vencidos (7 dias),
+    sessões e desafios encerrados, tentativas de login antigas.
+
+    O login já poda sessões, desafios, tentativas, links e auditoria de forma
+    oportunista; este comando é para rodar à mão (ou num cron) num servidor em
+    que ninguém entra há tempo.
+    """
+    from contas import auditoria, dois_fatores, sessoes, tentativas, tokens
+    feitos = (("sessões", sessoes.purgar), ("desafios de 2FA", dois_fatores.desafios_purgar),
+              ("tentativas de login", tentativas.purgar), ("links de senha", tokens.purgar),
+              ("linhas de auditoria", auditoria.purgar))
+    partes = [f"{fn()} {nome}" for nome, fn in feitos]
+    print("Removidos: " + ", ".join(partes) + ".")
+
+
 # ── entrada ─────────────────────────────────────────────────────────────
 
 def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="python -m contas.cli",
+        prog="./venv/bin/python -m contas.cli",
         description="Contas do Transcritor: administradores, senhas, convites e 2FA.")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="<comando>")
 
@@ -409,10 +494,27 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("email-teste", help="manda um e-mail de teste (confere o Resend)")
     p.add_argument("destino")
     p.set_defaults(fn=email_teste)
+
+    sub.add_parser("podar", help="aplica as retenções (auditoria 90 dias, links, sessões)"
+                   ).set_defaults(fn=podar)
     return ap
 
 
+def _python_serve() -> None:
+    """Para na hora, com o comando certo, quando o Python não serve.
+
+    O python3 do sistema no macOS é ligado ao LibreSSL e não tem
+    hashlib.scrypt: o import de contas.senhas estourava com AttributeError,
+    e quem seguia o aviso do boot no dia da migração não entrava."""
+    import hashlib
+    if not hasattr(hashlib, "scrypt"):
+        raise SystemExit(f"Este Python ({sys.executable}) não tem hashlib.scrypt. Rode com o "
+                         f"Python do venv, da raiz do repositório ({_RAIZ}): "
+                         "./venv/bin/python -m contas.cli <comando>")
+
+
 def main(argv: "list[str] | None" = None) -> int:
+    _python_serve()
     args = _parser().parse_args(argv)
     _carregar_env()
     if not logging.getLogger().handlers:

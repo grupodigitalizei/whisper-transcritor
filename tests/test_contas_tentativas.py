@@ -102,7 +102,8 @@ def test_barrada_nao_conta_nem_empurra_a_soltura(relogio):
     for minuto in (9, 10, 11, 12, 13, 14):
         relogio.ir(minuto * 60)
         tentativas.registrar_barrada(EMAIL)
-    assert [c for (c,) in _linhas()].count(0) == 6
+    # a barrada não é gravada: nenhuma linha nova, só as 8 falhas
+    assert [c for (c,) in _linhas()] == [1] * 8
     relogio.ir(14 * 60)
     assert tentativas.minutos_restantes(EMAIL) == 1
     relogio.ir(15 * 60 + 5)
@@ -201,8 +202,8 @@ def test_senha_certa_durante_a_trava_da_429(conta, relogio):
     assert e.value.mensagem.startswith("Muitas tentativas.")
     assert "administrador" in e.value.mensagem
     assert int(e.value.extra["retry_after"]) > 0
-    # a barrada ficou registrada sem contar
-    assert _linhas()[-1] == (0,)
+    # a barrada não conta nem é gravada: só as 8 falhas na tabela
+    assert _linhas() == [(1,)] * 8
     # soltou: a senha certa entra
     relogio.ir(15 * 60 + 5)
     assert acesso.autenticar(EMAIL, SENHA).id == conta.id

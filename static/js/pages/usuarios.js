@@ -29,7 +29,7 @@ const _USR_CONVITE = {
 };
 
 const _USR_SEM_EMAIL = 'O e-mail não está configurado neste servidor: gere o link no terminal: '
-  + 'python -m contas.cli convite <e-mail>';
+  + './venv/bin/python -m contas.cli convite <e-mail>';
 
 // Ícones do menu de ações (miolo de SVG 24x24, como _DIALOG_ICONS do common.js).
 const _USR_ICONES = {
@@ -45,6 +45,20 @@ const _USR_ICONES = {
 
 // ── utilidades ─────────────────────────────────────────────────
 function _usrEl(id) { return document.getElementById(id); }
+// O e-mail como argumento de shell, igual ao shlex.quote do Python: o texto vira
+// comando para COLAR no terminal do servidor, e o servidor aceita ';', '$', '<'
+// no e-mail (só barra espaço). Cru, `a@b.co;sh<<<...` rodaria o que vem depois.
+function _usrShellArg(s) {
+  const t = String(s == null ? '' : s);
+  if (t && /^[\w@%+=:,.\/-]+$/.test(t)) return t;
+  return "'" + t.replace(/'/g, "'\"'\"'") + "'";
+}
+function _usrCmdConvite(email) {
+  return './venv/bin/python -m contas.cli convite ' + _usrShellArg(email);
+}
+// Tamanho do nome como o servidor conta (contas/usuarios._limpa_nome): pontos de
+// código, com os espaços colapsados. `.length` conta UTF-16 — um emoji valia 2.
+const _usrTamNome = (s) => Array.from(String(s || '').split(/\s+/).filter(Boolean).join(' ')).length;
 
 function _usrMsg(id, texto, tipo) {
   const el = _usrEl(id);
@@ -185,7 +199,12 @@ function teclaAbaUsuarios(ev) {
 }
 
 // ── lista ──────────────────────────────────────────────────────
-async function carregarUsuarios() {
+// `focoUid`: a linha em que a ação aconteceu. Redesenhar a tabela destrói o
+// botão "Ações" que abriu o fluxo — e para onde o diálogo devolveu o foco —,
+// então o foco caía no <body> e quem usa teclado ou leitor de tela voltava ao
+// topo da página a cada ação. Com `focoUid`, o foco vai para o "Ações" da
+// mesma linha; se ela sumiu (conta removida), para o título "Contas".
+async function carregarUsuarios(focoUid) {
   const r = await _usrApi('GET', '/api/contas/admin/usuarios');
   if (r.status === 401) return;
   if (!r.ok) {
@@ -195,12 +214,25 @@ async function carregarUsuarios() {
     return;
   }
   _usrDados = r.data || {};
+  // Toda ação da lista termina aqui: a auditoria já lida ficou velha (sem a
+  // linha do que acabou de ser feito) e é relida ao abrir a aba de novo.
+  _usrAud.carregada = false;
   _usrEl('usr-bloqueio').hidden = true;
   _usrEl('usr-topo').hidden = false;
   if (_usrEl('usr-tab-lista').getAttribute('aria-selected') === 'true') _usrEl('usr-painel-lista').hidden = false;
   _usrEl('usr-novo-btn').disabled = false;
   _usrEl('usr-sem-email').hidden = !!_usrDados.email_configurado;
   _usrRenderLista();
+  if (focoUid !== undefined && focoUid !== null) _usrFocarLinha(focoUid);
+}
+
+function _usrFocarLinha(uid) {
+  const alvo = String(uid);
+  const botao = Array.from(document.querySelectorAll('#usr-corpo button[data-uid]'))
+    .find(b => b.dataset.uid === alvo);
+  if (botao) { botao.focus(); return; }
+  const titulo = _usrEl('usr-titulo-contas');
+  if (titulo) titulo.focus();
 }
 
 function _usrCelula(rotulo, html, classe) {
@@ -225,7 +257,10 @@ function _usrRenderLista() {
     let cvTexto = cv.texto;
     if (conv === 'nenhum' && !u.tem_senha) cvTexto = 'Sem senha ainda';
     if (conv === 'enviado' && u.convite && u.convite.enviado_em) cvTexto = `Enviado ${_usrQuando(u.convite.enviado_em)}`;
-    const cvTitulo = conv === 'falhou' && u.convite && u.convite.ultimo_erro ? ` title="${esc(u.convite.ultimo_erro)}"` : '';
+    // O motivo da falha fica VISÍVEL, abaixo da pílula: num title ele não
+    // aparecia no toque nem pelo teclado, e o leitor de tela não o lia.
+    const cvMotivo = conv === 'falhou' && u.convite && u.convite.ultimo_erro
+      ? `<div class="usr-email usr-conv-motivo">${esc(u.convite.ultimo_erro)}</div>` : '';
     const pessoa = `<div class="usr-nome">${esc(u.nome || 'Sem nome')}${ehEu ? '<span class="usr-eu">(você)</span>' : ''}</div>`
       + `<div class="usr-email">${esc(u.email || '')}</div>`;
     return `<tr class="${u.ativo ? '' : 'is-inativo'}">
@@ -233,7 +268,7 @@ function _usrRenderLista() {
       ${_usrCelula('Papel', `<span class="integ-pill${u.is_admin ? ' is-on' : ''}">${u.is_admin ? 'Administrador' : 'Equipe'}</span>`)}
       ${_usrCelula('Situação', `<span class="integ-pill${u.ativo ? ' is-on' : ' is-off'}">${u.ativo ? 'Ativa' : 'Desativada'}</span>`)}
       ${_usrCelula('2FA', u.totp_ativo ? '<span class="integ-pill is-on">Ativa</span>' : '<span class="integ-pill">Desligada</span>')}
-      ${_usrCelula('Convite', `<span class="integ-pill${cv.classe}"${cvTitulo}>${esc(cvTexto)}</span>`)}
+      ${_usrCelula('Convite', `<span class="integ-pill${cv.classe}">${esc(cvTexto)}</span>${cvMotivo}`)}
       ${_usrCelula('Último login', esc(_usrQuando(u.ultimo_login_em)))}
       ${_usrCelula('Sessões', esc(String(Number(u.sessoes_ativas || 0))))}
       ${_usrCelula('Ações', `<button type="button" class="btn btn-ghost" data-uid="${esc(String(u.id))}"
@@ -298,14 +333,18 @@ async function acoesUsuario(btn) {
 
 // Depois de qualquer ação, a linha é relida do servidor (sessões, convite e
 // 2FA mudam como efeito colateral — desativar derruba sessões, por exemplo).
-async function _usrDepois(r, textoOk) {
+async function _usrDepois(r, textoOk, focoUid) {
   if (!r.ok) {
     if (_usrTratarBloqueio(r)) return false;
     showToast(_usrErro(r, 'Não foi possível concluir.'), 'error');
+    // 404: a conta (ou a sessão) sumiu — removida por outro admin, por
+    // exemplo. Relê a lista, senão a linha velha ficava na tabela e cada
+    // clique dava o mesmo erro.
+    if (r.status === 404) await carregarUsuarios(focoUid);
     return false;
   }
   if (textoOk) showToast(textoOk, 'success');
-  await carregarUsuarios();
+  await carregarUsuarios(focoUid);
   return true;
 }
 
@@ -320,10 +359,23 @@ async function _usrEditarNome(u) {
     initialValue: u.nome || '',
     placeholder: 'Nome da pessoa',
     confirmText: 'Salvar',
-    validator: (v) => (String(v || '').trim().length > 120 ? 'O nome pode ter até 120 caracteres.' : null),
+    validator: (v) => (_usrTamNome(v) > 120 ? 'O nome pode ter até 120 caracteres.' : null),
   });
   if (nome === null) return;
-  await _usrDepois(await _usrPatch(u, { nome: String(nome).trim() }), 'Nome salvo.');
+  const r = await _usrPatch(u, { nome: String(nome).trim() });
+  // O próprio admin trocou o nome: a caixa de sessão da barra lateral muda
+  // junto, como em Minha conta (sem esperar a próxima página).
+  if (r.ok && _usrDados && u.id === _usrDados.eu) _usrAtualizarCaixaSessao(r.data && r.data.usuario);
+  await _usrDepois(r, 'Nome salvo.', u.id);
+}
+
+function _usrAtualizarCaixaSessao(usuario) {
+  if (!usuario) return;
+  if (typeof _me === 'object' && _me) _me.usuario = usuario;
+  const avatar = _usrEl('session-avatar');
+  const role = _usrEl('session-role');
+  if (avatar && usuario.iniciais) avatar.textContent = usuario.iniciais;
+  if (role) role.textContent = usuario.nome || usuario.email || '';
 }
 
 async function _usrAlternarAdmin(u) {
@@ -333,35 +385,43 @@ async function _usrAlternarAdmin(u) {
     message: tornar
       ? `${_usrRotulo(u)} passa a ver e administrar tudo, inclusive esta tela e o acervo privado. `
         + 'Para gerenciar usuários, vai precisar ativar a verificação em duas etapas.'
-      : `${_usrRotulo(u)} volta a ser da equipe: vê só os módulos liberados e, no acervo, só o que é Público.`,
+      : `${_usrRotulo(u)} volta a ser da equipe: vê só os módulos liberados e, no acervo, só o que é Público. `
+        + 'Se a conta não tiver módulos guardados de antes, recebe o padrão de uma conta nova da equipe; '
+        + 'ajuste depois em Editar módulos.',
     confirmText: tornar ? 'Tornar administrador' : 'Remover administrador',
     danger: !tornar,
   });
   if (!ok) return;
   await _usrDepois(await _usrPatch(u, { is_admin: tornar }),
-    tornar ? `${_usrRotulo(u)} agora é administrador.` : `${_usrRotulo(u)} agora é da equipe.`);
+    tornar ? `${_usrRotulo(u)} agora é administrador.` : `${_usrRotulo(u)} agora é da equipe.`, u.id);
 }
 
 async function _usrAlternarAtivo(u) {
   const desativar = !!u.ativo;
   const ok = await showConfirm({
     title: desativar ? 'Desativar conta' : 'Reativar conta',
+    // Quem nunca criou a senha não tem "a senha que já tinha": desativar matou
+    // o link do convite, e o admin precisa mandar outro.
     message: desativar
       ? `${_usrRotulo(u)} não consegue mais entrar, e as sessões abertas caem agora. A conta e o histórico ficam guardados; dá para reativar depois.`
-      : `${_usrRotulo(u)} volta a poder entrar com a senha que já tinha.`,
+        + (u.tem_senha ? '' : ' O link do convite deixa de valer.')
+      : (u.tem_senha
+        ? `${_usrRotulo(u)} volta a poder entrar com a senha que já tinha.`
+        : `${_usrRotulo(u)} ainda não criou a senha, e o convite anterior deixou de valer quando a conta foi desativada. Depois de reativar, reenvie o convite pelo menu Ações.`),
     confirmText: desativar ? 'Desativar' : 'Reativar',
     danger: desativar,
   });
   if (!ok) return;
   await _usrDepois(await _usrPatch(u, { ativo: !desativar }),
-    desativar ? 'Conta desativada. As sessões dela foram encerradas.' : 'Conta reativada.');
+    desativar ? 'Conta desativada. As sessões dela foram encerradas.'
+      : (u.tem_senha ? 'Conta reativada.' : 'Conta reativada. Reenvie o convite pelo menu Ações.'), u.id);
 }
 
 async function _usrConvite(u) {
   if (!_usrDados.email_configurado) {
     await showAlert({
       title: 'E-mail não configurado',
-      message: `Este servidor não manda e-mail. Gere o link no terminal do servidor e entregue à pessoa pelo canal de sempre: python -m contas.cli convite ${u.email}`,
+      message: `Este servidor não manda e-mail. Gere o link no terminal do servidor e entregue à pessoa pelo canal de sempre: ${_usrCmdConvite(u.email)}`,
       iconKind: 'info',
     });
     return;
@@ -376,9 +436,12 @@ async function _usrConvite(u) {
   }
   // 200 mesmo quando o convite não saiu: a mensagem do servidor diz por quê
   // (teto por hora, falha do Resend).
+  // `incerto`: o Resend não confirmou nem recusou — o link vale e a pílula
+  // diz "enviado"; é aviso, não erro.
   const d = r.data || {};
-  showToast(d.mensagem || (d.ok ? 'Convite enviado.' : 'O convite não saiu.'), d.ok ? 'success' : 'error');
-  await carregarUsuarios();
+  showToast(d.mensagem || (d.ok ? 'Convite enviado.' : 'O convite não saiu.'),
+    d.ok ? 'success' : (d.incerto ? '' : 'error'));
+  await carregarUsuarios(u.id);
 }
 
 async function _usrEncerrarSessoes(u) {
@@ -391,7 +454,7 @@ async function _usrEncerrarSessoes(u) {
   if (!ok) return;
   const r = await _usrApi('POST', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/sessoes/encerrar`);
   const n = Number((r.data && r.data.encerradas) || 0);
-  await _usrDepois(r, n === 1 ? '1 sessão encerrada.' : `${n} sessões encerradas.`);
+  await _usrDepois(r, n === 1 ? '1 sessão encerrada.' : `${n} sessões encerradas.`, u.id);
 }
 
 // ── módulos ────────────────────────────────────────────────────
@@ -417,8 +480,24 @@ function _usrModulosMarcados(raizId) {
   return Array.from(_usrEl(raizId).querySelectorAll('input[data-modulo]:checked')).map(c => c.dataset.modulo);
 }
 
+// Download Avançado grava os arquivos na Biblioteca de Mídia: sem ela, a pessoa
+// baixa e não acha o que baixou em lugar nenhum. Não é proibido (o admin pode
+// querer assim), mas avisa uma vez antes de salvar: o 2º clique confirma.
+let _usrAvisoDependencia = '';
+function _usrFaltaDependencia(modulos, msgId) {
+  const lista = Array.isArray(modulos) ? modulos : [];
+  const chave = lista.slice().sort().join(',');
+  if (!lista.includes('download') || lista.includes('biblioteca')) { _usrAvisoDependencia = ''; return false; }
+  if (_usrAvisoDependencia === msgId + ':' + chave) { _usrAvisoDependencia = ''; return false; }
+  _usrAvisoDependencia = msgId + ':' + chave;
+  _usrMsg(msgId, 'Download Avançado sem a Biblioteca de Mídia: a pessoa baixa, mas os arquivos ficam na '
+    + 'Biblioteca, que ela não vai ver. Marque a Biblioteca ou clique de novo para salvar assim mesmo.', 'error');
+  return true;
+}
+
 function _usrAbrirModulos(u) {
   _usrAlvo = u;
+  _usrAvisoDependencia = '';
   _usrEl('usr-modulos-titulo').textContent = `Módulos de ${_usrRotulo(u)}`;
   _usrEl('usr-modulos-texto').textContent = 'Marque as abas que esta pessoa vê. O que ficar desmarcado some do menu '
     + 'e é recusado pelo servidor. Minha conta fica sempre disponível.';
@@ -433,6 +512,7 @@ async function salvarModulosUsuario(ev) {
   const u = _usrAlvo;
   if (!u || _usrOcupado) return;
   const modulos = _usrModulosMarcados('usr-modulos-lista');
+  if (_usrFaltaDependencia(modulos, 'usr-modulos-msg')) return;
   const btn = _usrEl('usr-modulos-salvar');
   _usrOcupado = true; btn.disabled = true;
   const r = await _usrApi('PUT', `/api/contas/admin/usuarios/${encodeURIComponent(u.id)}/modulos`, { modulos });
@@ -445,7 +525,7 @@ async function salvarModulosUsuario(ev) {
   fecharModalUsuarios('usr-modulos-overlay');
   showToast(modulos.length ? 'Módulos salvos. Valem a partir da próxima página que a pessoa abrir.'
                            : 'Módulos salvos. Sem nenhum módulo, a pessoa vê só Minha conta.', 'success');
-  await carregarUsuarios();
+  await carregarUsuarios(u.id);
 }
 
 // ── desligar o 2FA de outra pessoa ─────────────────────────────
@@ -482,7 +562,7 @@ async function confirmarDesligar2faUsuario(ev) {
   const nome = _usrRotulo(u);
   fecharModalUsuarios('usr-senha-overlay');
   showToast(`Verificação em duas etapas de ${nome} desligada.`, 'success');
-  await carregarUsuarios();
+  await carregarUsuarios(u.id);
 }
 
 // ── remover ────────────────────────────────────────────────────
@@ -492,23 +572,31 @@ function _usrAbrirRemover(u) {
     + 'e códigos dela. O registro de auditoria fica. Se a ideia é só impedir a entrada, prefira Desativar — dá para desfazer.';
   _usrEl('usr-remover-campo').value = '';
   _usrEl('usr-remover-campo').placeholder = u.email || '';
-  _usrEl('usr-remover-salvar').disabled = true;
+  _usrEl('usr-remover-salvar').setAttribute('aria-disabled', 'true');
   _usrMsg('usr-remover-msg', '', '');
   _usrAbrirModal('usr-remover-overlay', 'usr-remover-campo');
 }
 
+// O "Remover de vez" fica HABILITADO (só `aria-disabled` enquanto o e-mail não
+// confere): com `disabled`, o botão padrão desabilitado anula o envio
+// implícito do formulário, e o Enter com o e-mail errado não fazia nada — nem
+// mostrava o erro. Quem barra é o submit.
 function conferirRemoverUsuario() {
   const u = _usrAlvo;
   const v = (_usrEl('usr-remover-campo').value || '').trim().toLowerCase();
-  _usrEl('usr-remover-salvar').disabled = !(u && v && v === String(u.email || '').toLowerCase());
+  const ok = !!(u && v && v === String(u.email || '').toLowerCase());
+  _usrEl('usr-remover-salvar').setAttribute('aria-disabled', String(!ok));
+  if (ok) _usrMsg('usr-remover-msg', '', '');
+  return ok;
 }
 
 async function confirmarRemoverUsuario(ev) {
   if (ev) ev.preventDefault();
   const u = _usrAlvo;
-  conferirRemoverUsuario();
-  if (!u || _usrOcupado || _usrEl('usr-remover-salvar').disabled) {
-    if (u) _usrMsg('usr-remover-msg', 'Digite o e-mail exatamente como aparece na conta.', 'error');
+  if (!u || _usrOcupado) return;
+  if (!conferirRemoverUsuario()) {
+    _usrMsg('usr-remover-msg', 'Digite o e-mail exatamente como aparece na conta.', 'error');
+    _usrEl('usr-remover-campo').focus();
     return;
   }
   const btn = _usrEl('usr-remover-salvar');
@@ -523,7 +611,7 @@ async function confirmarRemoverUsuario(ev) {
   const email = u.email;
   fecharModalUsuarios('usr-remover-overlay');
   showToast(`Conta de ${email} removida.`, 'success');
-  await carregarUsuarios();
+  await carregarUsuarios(u.id);      // a linha sumiu: o foco vai para o título "Contas"
 }
 
 // ── novo usuário ───────────────────────────────────────────────
@@ -571,11 +659,19 @@ async function criarUsuario(ev) {
     campoEmail.focus();
     return;
   }
+  if (_usrTamNome(nome) > 120) {
+    _usrMsg('usr-novo-msg', 'O nome pode ter até 120 caracteres.', 'error');
+    _usrEl('usr-novo-nome').focus();
+    return;
+  }
   const corpo = {
     email, nome, is_admin,
     enviar_convite: !!(_usrDados.email_configurado && _usrEl('usr-novo-convite').checked),
   };
-  if (!is_admin) corpo.modulos = _usrModulosMarcados('usr-novo-modulos-lista');
+  if (!is_admin) {
+    corpo.modulos = _usrModulosMarcados('usr-novo-modulos-lista');
+    if (_usrFaltaDependencia(corpo.modulos, 'usr-novo-msg')) return;
+  }
 
   const btn = _usrEl('usr-novo-salvar');
   _usrOcupado = true; btn.disabled = true; btn.textContent = 'Criando…';
@@ -591,11 +687,13 @@ async function criarUsuario(ev) {
   const conv = r.data && r.data.convite;
   let texto, tipo = 'ok';
   if (conv && conv.ok) texto = `Conta criada e convite enviado para ${email}.`;
+  else if (conv && conv.incerto) { texto = `Conta criada para ${email}. ${conv.mensagem || ''}`.trim(); tipo = 'aviso'; }
   else if (conv && !conv.ok) { texto = `Conta criada para ${email}, mas o convite não saiu: ${conv.mensagem || 'motivo desconhecido.'}`; tipo = 'error'; }
-  else if (!_usrDados.email_configurado) texto = `Conta criada para ${email}. Para a pessoa criar a senha, gere o link no terminal: python -m contas.cli convite ${email}`;
+  else if (!_usrDados.email_configurado) texto = `Conta criada para ${email}. Para a pessoa criar a senha, gere o link no terminal: ${_usrCmdConvite(email)}`;
   else texto = `Conta criada para ${email}, sem convite. Envie quando quiser pelo menu Ações.`;
   _usrMsg('usr-msg', texto, tipo);
-  await carregarUsuarios();
+  const novo = r.data && r.data.usuario;
+  await carregarUsuarios(novo && novo.id !== undefined ? novo.id : undefined);
 }
 
 // ── auditoria ──────────────────────────────────────────────────

@@ -30,6 +30,7 @@ class _Req:
     """Request mínimo: só o que _role_of/_is_admin consultam."""
     def __init__(self, admin=True):
         self.admin = admin
+        self.headers = {}
 
 
 @pytest.fixture
@@ -174,7 +175,8 @@ def test_grupo_fechado_e_aberto_ao_chegar_nele():
     js = _app_js()
     # a ponte (em transcrições) só navega, com o arquivo na query
     ponte = js[js.index("function irParaBiblioteca"):]
-    assert "location.href = '/biblioteca?item=' + encodeURIComponent(file)" in ponte[:600]
+    # (por goToPage, que monta ?item= e não navega para quem não tem a Biblioteca)
+    assert "goToPage('biblioteca', { item: file })" in ponte[:600]
     # o init da biblioteca abre o grupo, rola e destaca
     from _front import _ler
     bib = _ler("static/js/pages/biblioteca.js")

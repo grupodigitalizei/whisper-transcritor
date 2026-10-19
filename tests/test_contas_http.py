@@ -100,6 +100,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(apikeys, "_invalid_locked_until", 0.0)
     monkeypatch.setattr(apikeys, "_usage", deque(maxlen=200))
     monkeypatch.setattr(wa, "HISTORY_FILE", str(tmp_path / "history.json"))
+    # Pastas também: /api/transcribe-existing com {"folder": ...} grava a pasta
+    # nova no folders.json, e sem isto ia para o .whisper_data de verdade.
+    monkeypatch.setattr(wa, "FOLDERS_FILE", str(tmp_path / "folders.json"))
+    monkeypatch.setattr(wa, "PUBLIC_FOLDERS_FILE", str(tmp_path / "public_folders.json"))
     # os códigos TOTP são do relógio real; longe da virada da janela de 30 s
     resto = time.time() % totp.JANELA_S
     if resto > totp.JANELA_S - 4:
@@ -206,6 +210,17 @@ def _cookies_do_login(headers):
     return {"wt_sessao": ck["wt_sessao"][0], "wt_csrf": ck["wt_csrf"][0]}
 
 
+def _post_girando(path, dados, cookies):
+    """POST com sessão que devolve os cookies NOVOS da resposta (troca de senha e
+    ativação do 2FA giram o token da sessão). Devolve (status, cookies, corpo)."""
+    s, h, b = _bruto("POST", path, dados, cookies=cookies,
+                     headers={"x-wt-csrf": cookies["wt_csrf"]})
+    ck = _set_cookies(h)
+    novos = ({"wt_sessao": ck["wt_sessao"][0], "wt_csrf": ck["wt_csrf"][0]}
+             if "wt_sessao" in ck and not _apagado(ck["wt_sessao"][1]) else None)
+    return s, novos, b
+
+
 def _admin_pronto(**kw):
     """Admin com 2FA ligado (sem isso as rotas de Usuários respondem 409)."""
     u = criar_usuario("admin", totp=True, **kw)
@@ -302,7 +317,8 @@ def test_login_com_2fa_duas_etapas():
     s, h, b = _login("dupla@teste.local")
     assert s == 200
     j = json_de(b)
-    assert j == {"precisa_2fa": True, "desafio": j["desafio"]} and j["desafio"]
+    assert j == {"precisa_2fa": True, "desafio": j["desafio"],
+                 "minutos": contas.config().desafio_minutos} and j["desafio"]
     # etapa 1 não entrega sessão nem nada sobre a pessoa
     ck = _set_cookies(h)
     assert not ck.get("wt_sessao", ("",))[0]
@@ -576,7 +592,12 @@ def test_conta_nome():
     assert post("/api/conta/nome", {"nome": "n" * 121}, cookies=ck)[0] == 400
 
 
-def test_conta_senha():
+def _andar(monkeypatch, segundos):
+    """Adianta o relógio do pacote `contas` em `segundos`."""
+    monkeypatch.setattr(db, "agora", lambda: time.time() + segundos)
+
+
+def test_conta_senha(monkeypatch):
     u = criar_usuario(email="trocar@teste.local", senha=SENHA)
     atual, outra = sessao_de(u), sessao_de(u)
     s, _, b = post("/api/conta/senha", {"senha_atual": "senha-errada-1", "senha_nova": "nova-senha-123"},
@@ -584,10 +605,22 @@ def test_conta_senha():
     assert s == 403 and json_de(b)["detail"] == "Senha incorreta."
     s, _, _ = post("/api/conta/senha", {"senha_atual": SENHA, "senha_nova": "curta"}, cookies=atual)
     assert s == 400
-    s, _, b = post("/api/conta/senha", {"senha_atual": SENHA, "senha_nova": "nova-senha-123"}, cookies=atual)
+    s, novos, b = _post_girando("/api/conta/senha",
+                                {"senha_atual": SENHA, "senha_nova": "nova-senha-123"}, atual)
     assert s == 200 and json_de(b) == {"ok": True}
-    assert sessoes.validar(atual["wt_sessao"]) is not None
+    # O token da sessão GIRA: quem pediu segue logado com o cookie novo, e uma
+    # cópia do cookie antigo (roubado) morre junto com as outras sessões.
+    assert novos and novos["wt_sessao"] != atual["wt_sessao"]
+    assert sessoes.validar(novos["wt_sessao"]) is not None
     assert sessoes.validar(outra["wt_sessao"]) is None
+    # O cookie velho DESTA aba ainda vale pela folga (os GETs que já saíram
+    # antes do Set-Cookie não podem voltar 401 e mandar a aba para /login)…
+    assert get("/api/history", cookies=atual)[0] != 401
+    # … e morre quando ela passa.
+    _andar(monkeypatch, sessoes.FOLGA_GIRAR_S + 1)
+    assert sessoes.validar(atual["wt_sessao"]) is None
+    assert get("/api/conta", cookies=novos)[0] == 200
+    assert post("/api/conta/nome", {"nome": "Depois da troca"}, cookies=novos)[0] == 200
     assert any(i["texto"] == "Trocou a própria senha" for i in auditoria.listar())
 
 
@@ -625,12 +658,18 @@ def test_conta_2fa_fluxo_completo(caplog):
     s, _, b = post("/api/conta/2fa/confirmar", {"codigo": errado}, cookies=atual)
     assert s == 400
     assert json_de(b)["detail"] == "Código inválido. Confira o horário do telefone e tente o próximo código."
-    s, _, b = post("/api/conta/2fa/confirmar", {"codigo": totp.codigo_atual(seg)}, cookies=atual)
+    s, novos, b = _post_girando("/api/conta/2fa/confirmar", {"codigo": totp.codigo_atual(seg)},
+                                atual)
     assert s == 200
     j = json_de(b)
     assert len(j["codigos_recuperacao"]) == 8 and j["seguranca"]["totp_ativo"] is True
+    assert novos and sessoes.validar(novos["wt_sessao"]) is not None   # token novo
+    assert sessoes.validar(outra["wt_sessao"]) is None                 # derrubou as outras
+    # o antigo girou: vale só durante a folga (poll/auto-sync da mesma aba)
+    assert get("/api/progress/x.mp3", cookies=atual)[0] != 401
     assert sessoes.validar(atual["wt_sessao"]) is not None
-    assert sessoes.validar(outra["wt_sessao"]) is None              # derrubou as outras
+    assert [x["id"] for x in sessoes.listar(u.id)] == [sessoes.sha(novos["wt_sessao"])[:16]]
+    atual = novos
     primeiros = j["codigos_recuperacao"]
     # códigos novos (pede senha)
     s, _, b = post("/api/conta/2fa/recuperacao", {"senha": SENHA}, cookies=atual)
@@ -924,3 +963,1575 @@ def test_rotas_antigas_da_senha_compartilhada_sairam():
 def test_cookie_antigo_nao_vale_mais():
     # o wt_session do auth.py antigo não abre nada
     assert get("/api/me", cookies={"wt_session": "qualquer-token-antigo"})[0] == 401
+
+
+# ══ revisão de segurança (rodada 1) ═════════════════════════════════════
+def _req(host, proto=None, scheme="http"):
+    from starlette.requests import Request
+    hdrs = [(b"host", host.encode())]
+    if proto:
+        hdrs.append((b"x-forwarded-proto", proto.encode()))
+    return Request({"type": "http", "headers": hdrs, "scheme": scheme, "path": "/",
+                    "query_string": b"", "server": ("x", 80)})
+
+
+@pytest.mark.parametrize("host, seguro", [
+    ("127.0.0.1:7860", False), ("localhost:7860", False), ("[::1]:7860", False), ("[::1]", False),
+    ("::1", False), ("mac.tailnet.ts.net", True), ("mac.tailnet.ts.net:443", True)])
+def test_cookie_seguro_entende_ipv6_entre_colchetes(host, seguro):
+    # Achado 3: "[::1]:7860".split(":")[0] dava "[" e o cookie saía Secure em http.
+    assert rotas.cookie_seguro(_req(host)) is seguro
+
+
+def test_cookie_seguro_respeita_x_forwarded_proto():
+    assert rotas.cookie_seguro(_req("[::1]:7860", proto="https")) is True
+    assert rotas.cookie_seguro(_req("mac.tailnet.ts.net", proto="http")) is False
+
+
+def test_renovar_csrf_so_para_pedido_da_propria_origem():
+    # Achado 4: GET que muda estado; navegação de topo vinda de outro site
+    # (Sec-Fetch-Site: cross-site) trocava o token da vítima.
+    ck = sessao()
+    for site in ("cross-site", "same-site", "none"):
+        s, h, b = get("/api/auth/csrf", cookies=ck, headers={"Sec-Fetch-Site": site})
+        assert s == 403 and "set-cookie" not in h, site
+    assert post("/api/conta/nome", {"nome": "Ainda vale"}, cookies=ck)[0] == 200   # token intacto
+    s, h, _ = get("/api/auth/csrf", cookies=ck, headers={"Sec-Fetch-Site": "same-origin"})
+    assert s == 200 and "wt_csrf=" in h.get("set-cookie", "")
+    assert get("/api/auth/csrf", cookies=sessao())[0] == 200          # navegador sem Sec-Fetch
+
+
+def _em_pedacos(path, pedacos, headers=None):
+    """POST com o corpo em vários `http.request` (chunked, sem Content-Length)."""
+    hdrs = {"host": "testserver", "content-type": "application/json", **(headers or {})}
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
+             "root_path": "", "headers": [(k.encode(), v.encode()) for k, v in hdrs.items()],
+             "client": ("127.0.0.1", 50000), "server": ("testserver", 80)}
+    saida = {"status": None, "lidos": 0, "body": b""}
+
+    async def run():
+        fila = list(pedacos)
+
+        async def receive():
+            if fila:
+                p = fila.pop(0)
+                saida["lidos"] += 1
+                return {"type": "http.request", "body": p, "more_body": bool(fila)}
+            await asyncio.sleep(3600)
+
+        async def send(msg):
+            if msg["type"] == "http.response.start":
+                saida["status"] = msg["status"]
+            elif msg["type"] == "http.response.body":
+                saida["body"] += msg.get("body", b"")
+        await wa.app(scope, receive, send)
+    asyncio.run(run())
+    return saida
+
+
+def test_rotas_de_login_recusam_corpo_grande_com_413():
+    # Achados 5 e 27: 300 MB de JSON no /api/auth/login levavam o processo a 1,3 GB.
+    grande = b'{"email":"' + b"a" * (70 * 1024) + b'","senha":"x"}'
+    for path in ("/api/auth/login", "/api/auth/2fa", "/api/auth/esqueci", "/api/auth/redefinir"):
+        s, h, b = chamar(wa.app, "POST", path, headers={"content-type": "application/json"},
+                         body=grande)
+        assert s == 413 and json_de(b)["detail"] == "O pedido é grande demais.", path
+    # Content-Length declarado grande: recusa sem ler o corpo
+    s, _, _ = chamar(wa.app, "POST", "/api/auth/login",
+                     headers={"content-type": "application/json", "content-length": str(10 ** 9)},
+                     body=b"{}")
+    assert s == 413
+    # sem Content-Length (chunked): para de ler assim que passa do teto
+    pedaco = b"a" * (16 * 1024)
+    r = _em_pedacos("/api/auth/login", [b'{"email":"'] + [pedaco] * 50 + [b'"}'])
+    assert r["status"] == 413 and r["lidos"] < 10
+    # Minha conta também (corpo minúsculo por natureza)
+    s, _, _ = post("/api/conta/nome", {"nome": "n" * (70 * 1024)}, cookies=sessao())
+    assert s == 413
+
+
+def test_corpo_pequeno_em_pedacos_continua_funcionando():
+    criar_usuario(email="pedacos@teste.local", senha=SENHA)
+    corpo = json.dumps({"email": "pedacos@teste.local", "senha": SENHA}).encode()
+    r = _em_pedacos("/api/auth/login", [corpo[:10], corpo[10:25], corpo[25:]])
+    assert r["status"] == 200 and json_de(r["body"])["ok"] is True
+    assert _login("pedacos@teste.local")[0] == 200
+
+
+def test_esqueci_com_emails_inventados_nao_cala_a_recuperacao_de_ninguem(correio):
+    # Achado 7: 30 e-mails inventados por hora enchiam o teto global e a conta
+    # real recebia 200 {ok:true} sem e-mail nenhum.
+    criar_usuario(email="real-de-verdade@teste.local", senha=SENHA)
+    for i in range(40):
+        assert post("/api/auth/esqueci", {"email": f"lixo{i}@nada.invalid"})[0] == 200
+    assert correio.enviados == []
+    post("/api/auth/esqueci", {"email": "real-de-verdade@teste.local"})
+    assert [e["to"] for e in correio.enviados] == [["real-de-verdade@teste.local"]]
+
+
+def test_esqueci_teto_global_conta_so_contas_reais_e_avisa_no_log(correio, caplog):
+    caplog.set_level("WARNING")
+    for i in range(rotas._ESQUECI_TOTAL):
+        criar_usuario(email=f"pessoa{i}@teste.local", senha=SENHA)
+        post("/api/auth/esqueci", {"email": f"pessoa{i}@teste.local"})
+    assert len(correio.enviados) == rotas._ESQUECI_TOTAL
+    criar_usuario(email="a-mais@teste.local", senha=SENHA)
+    s, _, b = post("/api/auth/esqueci", {"email": "a-mais@teste.local"})
+    assert s == 200 and json_de(b) == {"ok": True, "minutos": 30}       # resposta igual
+    assert len(correio.enviados) == rotas._ESQUECI_TOTAL                 # nada enviado
+    assert "teto global" in caplog.text and "a-mais@teste.local" not in caplog.text
+
+
+def test_esqueci_nao_derruba_convite_valido(correio):
+    # Achado 15: o "esqueci" de um convidado trocava o convite (72 h) por um
+    # link de recuperação, e a tela de Usuários seguia dizendo "enviado".
+    # Rodada 3, achado 7: e quem pede quase sempre perdeu o convite — então o
+    # PRÓPRIO convite sai de novo (sem matar o anterior). Rodada 4, achado 4:
+    # com teto PRÓPRIO do "esqueci" (3 por hora), que não gasta o do admin.
+    u = criar_usuario(email="convidado-http@teste.local")
+    assert convites.enviar(u).ok is True
+    (link_convite,) = correio.tokens()
+    for _ in range(4):
+        s, _, b = post("/api/auth/esqueci", {"email": "convidado-http@teste.local"})
+        assert s == 200
+    assert len(correio.enviados) == 1 + convites.LIMITE_ESQUECI_POR_HORA   # o 1º + 3 reenvios
+    assert all("convite=1" in (e.get("text") or "") for e in correio.enviados)
+    assert all(e["tags"] == [{"name": "tipo", "value": "convite"}] for e in correio.enviados)
+    assert convites.estado(u.id)["estado"] == "enviado"
+    novos = correio.tokens()[1:]
+    assert len(set(correio.tokens())) == 1 + convites.LIMITE_ESQUECI_POR_HORA
+    assert tokens.redefinir_com_token(link_convite, "senha-do-convidado-1") == u.id
+    # usou um: os outros morrem junto (redefinir_com_token)
+    assert all(tokens.redefinir_com_token(t, "senha-do-convidado-2") is None for t in novos)
+
+
+def test_esqueci_de_convidado_com_convite_vencido_manda_recuperacao(correio, monkeypatch):
+    u = criar_usuario(email="vencido@teste.local")
+    tokens.criar(u.id, "convite", minutos=1)
+    agora = time.time() + 120
+    monkeypatch.setattr(db, "agora", lambda: agora)
+    post("/api/auth/esqueci", {"email": "vencido@teste.local"})
+    assert len(correio.enviados) == 1
+
+
+def test_confirmar_2fa_conta_os_chutes_na_trava():
+    # Achado 11: 2000 códigos errados em 1,5 s, sem trava nem rastro.
+    u = criar_usuario(email="chute-2fa@teste.local", senha=SENHA)
+    ck = sessao_de(u)
+    s, _, b = post("/api/conta/2fa/iniciar", {"senha": SENHA}, cookies=ck)
+    seg = json_de(b)["segredo"]
+    errado = "000000" if totp.codigo_atual(seg) != "000000" else "111111"
+    max_tent = contas.config().login_max_tentativas
+    for _ in range(max_tent):
+        assert post("/api/conta/2fa/confirmar", {"codigo": errado}, cookies=ck)[0] == 400
+    s, h, b = post("/api/conta/2fa/confirmar", {"codigo": totp.codigo_atual(seg)}, cookies=ck)
+    assert s == 429 and "Retry-After" in {k.title(): v for k, v in h.items()}
+    assert usuarios.obter(u.id).totp_ativo is False                     # nem o certo passa
+    textos = [i["texto"] for i in auditoria.listar(100)]
+    assert textos.count("Código incorreto ao ativar a verificação em duas etapas") == max_tent
+    # sem cadastro pendente, não há o que chutar — e não conta
+    outro = criar_usuario(email="sem-pendente@teste.local", senha=SENHA)
+    assert post("/api/conta/2fa/confirmar", {"codigo": "123456"}, cookies=sessao_de(outro))[0] == 400
+    with db.read() as c:
+        n = c.execute("SELECT COUNT(*) FROM tentativas_login WHERE email = ?",
+                      ("sem-pendente@teste.local",)).fetchone()[0]
+    assert n == 0
+
+
+def test_senha_errada_nas_confirmacoes_aparece_na_auditoria():
+    # Achado 28: 403 "Senha incorreta." contava na trava e não deixava rastro.
+    u = criar_usuario(email="rastro@teste.local", senha=SENHA)
+    ck = sessao_de(u)
+    for path, dados in (("/api/conta/2fa/desligar", {"senha": "errada-1234567"}),
+                        ("/api/conta/2fa/iniciar", {"senha": "errada-1234567"}),
+                        ("/api/conta/2fa/recuperacao", {"senha": "errada-1234567"}),
+                        ("/api/conta/senha", {"senha_atual": "errada-1234567",
+                                              "senha_nova": "nova-senha-1234"})):
+        assert post(path, dados, cookies=ck, headers={"User-Agent": "UA-rastro"})[0] == 403, path
+    linhas = [i for i in auditoria.listar(100) if i["texto"].startswith("Senha incorreta ao confirmar")]
+    assert len(linhas) == 4 and all(i["ator_id"] == u.id for i in linhas)
+
+
+def test_redefinir_pela_rota_audita_navegador():
+    u = criar_usuario(email="ua-redef@teste.local")
+    tok = tokens.criar(u.id)
+    s, _, _ = post("/api/auth/redefinir", {"token": tok, "senha": "senha-nova-pelo-link"},
+                   headers={"User-Agent": "NavegadorX"})
+    assert s == 200
+    with db.read() as c:
+        linha = c.execute("SELECT ip, user_agent FROM auditoria WHERE texto = ?",
+                          ("Redefiniu a senha pelo link",)).fetchone()
+    assert linha["user_agent"] == "NavegadorX" and linha["ip"] == "127.0.0.1"
+
+
+@pytest.mark.parametrize("path", sorted(rotas.CAMINHOS_ABERTOS - {
+    "/api/auth/login", "/api/auth/2fa", "/api/auth/esqueci", "/api/auth/redefinir"}))
+def test_telas_de_login_com_csp_frame_deny_e_referrer(path):
+    # Achado 31 (GC SEGURANCA.md §6).
+    import base64
+    import hashlib
+    s, h, b = get(path)
+    assert s == 200
+    csp = h.get("content-security-policy", "")
+    for diretiva in ("default-src 'self'", "object-src 'none'", "base-uri 'none'",
+                     "form-action 'self'", "frame-ancestors 'none'"):
+        assert diretiva in csp, diretiva
+    assert "unsafe-inline" not in csp
+    # o script inline do tema entra pelo hash — e é o hash certo
+    for corpo in re.findall(r"<script>(.*?)</script>", b.decode(), re.S):
+        hs = base64.b64encode(hashlib.sha256(corpo.encode()).digest()).decode()
+        assert f"'sha256-{hs}'" in csp
+    assert h.get("x-frame-options") == "DENY"
+    esperado = "no-referrer" if path == "/redefinir-senha" else "same-origin"
+    assert h.get("referrer-policy") == esperado
+
+
+# ── módulos: ações que mudam o acervo (achados 17 e 18) ──────────────────
+@pytest.fixture
+def acervo(tmp_path, monkeypatch):
+    up = tmp_path / "uploads"
+    up.mkdir()
+    (up / "x.mp4").write_bytes(b"video")
+    monkeypatch.setattr(wa, "UPLOAD_DIR", str(up))
+    monkeypatch.setattr(wa, "RESULTS_DIR", str(tmp_path / "results"))
+    mf = tmp_path / "media.json"
+    mf.write_text(json.dumps([{"file": "x.mp4", "visibility": "public"}]))
+    monkeypatch.setattr(wa, "MEDIA_FILE", str(mf))
+    hf = tmp_path / "history.json"
+    hf.write_text(json.dumps([{"file": "x.mp4", "visibility": "public", "name": "x"}]))
+    monkeypatch.setattr(wa, "HISTORY_FILE", str(hf))
+    return up / "x.mp4", mf, hf
+
+
+_ACOES_DO_ACERVO = [
+    ("DELETE", "/api/delete/x.mp4?scope=media", "Transcrições"),
+    ("DELETE", "/api/delete/x.mp4?scope=transcription", "Transcrições"),
+    ("DELETE", "/api/delete/x.mp4", "Transcrições"),
+    ("POST", "/api/rename/x.mp4", "Transcrições"),
+    ("POST", "/api/move-to-folder", "Transcrições"),
+    ("POST", "/api/folders/create", "Transcrições"),
+    ("DELETE", "/api/transcribe/tarefa1", "Transcrições"),
+    ("POST", "/api/transcribe/tarefa1/pause", "Transcrições"),
+    ("POST", "/api/transcribe/tarefa1/resume", "Transcrições"),
+    ("POST", "/api/retry/x.mp4", "Transcrições"),
+    ("POST", "/api/retry-batch", "Transcrições"),
+]
+
+
+@pytest.mark.parametrize("metodo, path, rotulo", _ACOES_DO_ACERVO)
+def test_sem_transcricoes_nem_biblioteca_nao_muda_o_acervo(acervo, metodo, path, rotulo):
+    video, mf, hf = acervo
+    for mods in ([], ["carrosseis"], ["videos-salvos", "download"]):
+        s, _, b = enviar(metodo, path, cookies=sessao("public", modulos=mods))
+        assert s == 403, (mods, metodo, path, s)
+        assert json_de(b)["detail"] == f"Você não tem acesso ao módulo {rotulo}."
+    assert video.exists() and json.loads(mf.read_text()) and json.loads(hf.read_text())
+
+
+@pytest.mark.parametrize("mods", [[], ["carrosseis"], ["transcricoes"], ["biblioteca"]])
+def test_renomear_e_apagar_pasta_sao_so_do_admin_com_ou_sem_modulo(acervo, mods):
+    # Rodada 3, achado 11: a mensagem de módulo sugeria que liberar o módulo resolvia.
+    ck = sessao("public", modulos=mods)
+    form = {"content-type": "application/x-www-form-urlencoded"}
+    for path, corpo in (("/api/folders/rename", b"old_path=A&new_path=B"),
+                        ("/api/folders/delete", b"path=A")):
+        s, _, b = chamar(wa.app, "POST", path, headers=form, body=corpo, cookies=ck)
+        assert s == 403 and json_de(b)["detail"] == NAO_ADMIN, (mods, path, b)
+
+
+def test_apagar_e_renomear_por_transcricoes_exigem_o_modulo_transcricoes(acervo):
+    video, _mf, _hf = acervo
+    so_biblioteca = sessao("public", modulos=["biblioteca"])
+    for metodo, path in (("DELETE", "/api/delete/x.mp4?scope=media"), ("POST", "/api/rename/x.mp4")):
+        assert enviar(metodo, path, cookies=so_biblioteca)[0] == 403
+    # pastas e reprocessar: a Biblioteca também faz, então passa do porteiro
+    s, _, b = enviar("POST", "/api/retry-batch", cookies=so_biblioteca)
+    assert not (s == 403 and "módulo" in json_de(b).get("detail", ""))
+    assert video.exists()
+
+
+def test_com_transcricoes_o_apagar_da_tela_continua(acervo):
+    video, mf, _hf = acervo
+    s, _, b = enviar("DELETE", "/api/delete/x.mp4?scope=media",
+                     cookies=sessao("public", modulos=["transcricoes"]))
+    assert s == 200 and json_de(b) == {"ok": True, "scope": "media"}
+    assert not video.exists() and json.loads(mf.read_text()) == []
+
+
+def test_ler_e_transcrever_continuam_abertos_sem_o_modulo(acervo):
+    # A limitação registrada no README: as rotas de LEITURA são divididas.
+    s, _, _ = get("/api/history", cookies=sessao("public", modulos=[]))
+    assert s == 200
+
+
+# ── bloqueio por módulo com caminhos FIXOS (achado 40) ───────────────────
+# Lista escrita à mão, de propósito: derivar do próprio catálogo (como o teste de
+# test_contas_modulos.py) deixava passar um prefixo apagado do catálogo.
+_CAMINHOS_POR_MODULO = {
+    "videos-salvos": [("GET", "/api/videos-salvos/videos"), ("DELETE", "/api/videos-salvos/videos/1"),
+                      ("PUT", "/api/videos-salvos/settings"), ("DELETE", "/api/videos-salvos/colecoes/1")],
+    "download": [("POST", "/api/download-advanced"), ("POST", "/api/resolve-playlist")],
+    "biblioteca": [("GET", "/api/media-history"), ("DELETE", "/api/delete-media/x.mp4"),
+                   ("GET", "/api/download-media-full/x.mp4"), ("POST", "/api/download-media-zip")],
+    "carrosseis": [("GET", "/api/carousel/list"), ("POST", "/api/carousel/create"),
+                   ("GET", "/api/carousel-share/tok")],
+}
+
+
+@pytest.mark.parametrize("modulo", sorted(_CAMINHOS_POR_MODULO))
+def test_sem_o_modulo_a_api_dele_responde_403(modulo):
+    outros = [m for m in contas.modulos.CONCEDIVEIS if m != modulo]
+    ck = sessao("public", modulos=outros)
+    rotulo = contas.modulos.obter(modulo).rotulo
+    for metodo, path in _CAMINHOS_POR_MODULO[modulo]:
+        s, _, b = enviar(metodo, path, cookies=ck) if metodo != "GET" else get(path, cookies=ck)
+        assert s == 403, (modulo, metodo, path, s)
+        assert json_de(b)["detail"] == f"Você não tem acesso ao módulo {rotulo}."
+
+
+# ── 409 precisa_2fa em TODA rota de administração (achado 38) ────────────
+def _rotas_admin():
+    out = []
+    for r in wa.app.routes:
+        p = getattr(r, "path", "")
+        if p.startswith("/api/contas/admin"):
+            for m in sorted(getattr(r, "methods", None) or ()):
+                if m != "HEAD":
+                    out.append((m, p.replace("{usuario_id}", "1")))
+    return out
+
+
+def test_lista_de_rotas_de_admin_nao_esta_vazia():
+    metodos = {m for m, _ in _rotas_admin()}
+    assert len(_rotas_admin()) >= 9 and {"GET", "POST", "PATCH", "PUT", "DELETE"} <= metodos
+
+
+@pytest.mark.parametrize("metodo, path", _rotas_admin())
+def test_admin_sem_2fa_recebe_409_em_toda_rota_de_administracao(metodo, path):
+    alvo = criar_usuario()
+    path = path.replace("/usuarios/1", f"/usuarios/{alvo.id}")
+    ck = sessao("admin")
+    antes = len(usuarios.listar())
+    corpo = {"email": "novo-admin@teste.local", "is_admin": True, "enviar_convite": False,
+             "senha": SENHA, "modulos": [], "ativo": False}
+    s, _, b = enviar(metodo, path, corpo, cookies=ck)
+    assert s == 409, (metodo, path, s, b)
+    assert json_de(b) == {"detail": PRECISA_2FA, "precisa_2fa": True}
+    assert len(usuarios.listar()) == antes and usuarios.obter(alvo.id).ativo
+
+
+# ── chaves de API: quem criou e quem revogou (achado 19, parte a) ────────
+def test_criar_e_revogar_chave_de_api_vai_para_a_auditoria_com_o_ator():
+    adm, ck = _admin_pronto(email="dono-da-chave@teste.local")
+    from _asgi import multipart
+    corpo, ct = multipart({"name": "n8n", "description": ""})
+    s, _, b = chamar(wa.app, "POST", "/api/integracoes/chaves", headers={"content-type": ct},
+                     body=corpo, cookies=ck)
+    assert s == 200
+    j = json_de(b)
+    s, _, _ = chamar(wa.app, "POST", f"/api/integracoes/chaves/{j['record']['id']}/revogar",
+                     cookies=ck)
+    assert s == 200
+    linhas = {i["texto"]: i for i in auditoria.listar(50)}
+    criou = linhas[f"Criou a chave de API “n8n” ({j['record']['prefix']})"]
+    revogou = linhas[f"Revogou a chave de API {j['record']['prefix']}"]
+    assert criou["ator_id"] == revogou["ator_id"] == adm.id
+    assert j["key"] not in repr(auditoria.listar(50))                  # nunca o texto da chave
+
+
+# ── Idempotency-Key por conta (achado 20) ────────────────────────────────
+def test_idempotency_key_da_sessao_e_por_conta():
+    class _Estado:
+        def __init__(self, uid=None, kid=None):
+            self.api_key_id = kid
+            self.usuario = types.SimpleNamespace(id=uid) if uid else None
+
+    def chave(**kw):
+        return wa._v1_idem_key(types.SimpleNamespace(state=_Estado(**kw)), "job-1")
+
+    assert chave(uid=1) != chave(uid=2)
+    assert chave(uid=1) == chave(uid=1) == "u1:job-1"
+    assert chave(kid="abc") == "abc:job-1"
+
+
+def test_acoes_do_acervo_apontam_para_rotas_que_existem():
+    # Cada regra de `modulos._ACOES_DO_ACERVO` casa com pelo menos uma rota real
+    # do app (com o parâmetro trocado por um valor): renomear uma rota sem
+    # atualizar a regra reabriria a ação sem nenhum outro teste perceber.
+    reais = []
+    for r in wa.app.routes:
+        p = getattr(r, "path", "")
+        for m in getattr(r, "methods", None) or ():
+            reais.append((m, re.sub(r"\{[^}]+\}", "x1", p)))
+    for metodos, padrao, _mods in contas.modulos._ACOES_DO_ACERVO:
+        assert any(m in metodos and padrao.match(p) for m, p in reais), padrao.pattern
+
+
+def test_bloqueio_acao_basta_um_dos_modulos():
+    b = contas.modulos.bloqueio_acao
+    assert b("POST", "/api/folders/create", frozenset({"biblioteca"}), False) is None
+    assert b("POST", "/api/folders/create", frozenset(), False) == "transcricoes"
+    assert b("DELETE", "/api/delete/a.mp4", frozenset({"biblioteca"}), False) == "transcricoes"
+    assert b("GET", "/api/delete/a.mp4", frozenset(), False) is None        # outro método
+    assert b("POST", "/api/transcribe", frozenset(), False) is None         # transcrever segue aberto
+    assert b("DELETE", "/api/delete/a.mp4", frozenset(), True) is None      # admin
+
+
+# ══ rodada 2 da auditoria ═════════════════════════════════════════════════
+import threading  # noqa: E402
+from urllib.parse import quote as _quote  # noqa: E402
+
+from contas import acesso, cripto, senhas, tentativas  # noqa: E402
+
+
+def _form(campos):
+    return ("&".join(f"{k}={_quote(str(v))}" for k, v in campos.items()).encode(),
+            {"content-type": "application/x-www-form-urlencoded"})
+
+
+def enviar_form(metodo, path, campos, cookies=None):
+    body, h = _form(campos)
+    return chamar(wa.app, metodo, path, headers=h, body=body, cookies=cookies)
+
+
+# ── achado 1: resolve-playlist ────────────────────────────────────────────
+def test_resolve_playlist_nao_e_get_e_roda_fora_do_laco(monkeypatch):
+    # GET com efeito de rede: um link em outro site levava a vítima logada a
+    # fazer o servidor buscar a URL do atacante (e travava o laço de eventos).
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_validate_media_url", lambda u: u)
+    vistos = []
+
+    def resolver(url):
+        vistos.append((url, threading.current_thread() is threading.main_thread()))
+        return [url + "/1", url + "/2"], "Lista"
+    monkeypatch.setattr(wa, "_resolve_playlist_urls", resolver)
+    ck = sessao("public", modulos=["download", "biblioteca"])
+    s, _, _b = get("/api/resolve-playlist?url=https%3A%2F%2Fatacante.example%2Flento", cookies=ck)
+    assert s == 405 and vistos == []
+    # sem o X-WT-CSRF (o que um formulário de outro site manda): 403
+    s, _, b = enviar("POST", "/api/resolve-playlist", {"url": "https://a.example/p"},
+                     cookies=ck, csrf=False)
+    assert s == 403 and json_de(b)["detail"] == CSRF_MSG and vistos == []
+    s, _, b = enviar("POST", "/api/resolve-playlist", {"url": "https://a.example/p"}, cookies=ck)
+    assert s == 200, b
+    assert json_de(b) == {"is_playlist": True, "count": 2, "truncated": False,
+                          "playlist_title": "Lista"}
+    # rodou numa thread do pool, não no laço de eventos (que é a thread principal aqui)
+    assert vistos == [("https://a.example/p", False)]
+
+
+def test_download_js_chama_resolve_playlist_por_post():
+    js = open(os.path.join(_ROOT, "static/js/pages/download.js"), encoding="utf-8").read()
+    assert "/api/resolve-playlist?url=" not in js
+    assert re.search(r"fetch\('/api/resolve-playlist',\s*\{\s*method: 'POST'", js)
+
+
+# ── achado 2: surrogate solto ─────────────────────────────────────────────
+def _linhas_tentativa(email):
+    with db.read() as c:
+        return [r[0] for r in c.execute("SELECT conta FROM tentativas_login WHERE email = ?",
+                                        (tentativas.chave_email(email),))]
+
+
+def test_surrogate_solto_vira_falha_comum_e_nao_500(caplog):
+    caplog.set_level("DEBUG")
+    criar_usuario(email="sur@teste.local", senha=SENHA)
+    for email in ("sur@teste.local", "naoexiste-sur@teste.local"):
+        s, _, b = post("/api/auth/login", {"email": email, "senha": "abcdefgh\ud800"})
+        assert s == 401 and json_de(b)["detail"] == "E-mail ou senha incorretos.", (email, s, b)
+        assert _linhas_tentativa(email) == [1]          # contou na trava, como qualquer erro
+    s, _, b = post("/api/auth/login", {"email": "a\ud800@teste.local", "senha": SENHA})
+    assert s == 401, b
+    assert "ilegível" not in caplog.text and "UnicodeEncodeError" not in caplog.text
+    s, _, b = post("/api/auth/2fa", {"desafio": "ab\ud800", "codigo": "123456"})
+    assert s == 401, b
+    s, _, b = post("/api/auth/redefinir", {"token": "ab\ud800", "senha": "senha-nova-forte-1"})
+    assert s in (400, 401), b
+    assert "Traceback" not in caplog.text
+
+
+def test_senhas_aguentam_surrogate_sem_estourar():
+    h = senhas.gerar_hash("x" * 10)
+    assert senhas.confere(h, "abc\udfff") is False
+    senhas.gastar_custo("\ud800")
+    assert len(sessoes.sha("\ud800")) == 64
+
+
+# ── achado 3: barrada não grava nada ──────────────────────────────────────
+def test_login_barrado_pela_trava_nao_grava_linha():
+    criar_usuario(email="barra@teste.local", senha=SENHA)
+    for _ in range(contas.config().login_max_tentativas):
+        tentativas.registrar_falha("barra@teste.local")
+    antes = _linhas_tentativa("barra@teste.local")
+    for _ in range(5):
+        assert post("/api/auth/login", {"email": "barra@teste.local", "senha": "chute-qualquer"})[0] == 429
+    assert _linhas_tentativa("barra@teste.local") == antes
+
+
+# ── achado 4: login que já estava no meio do scrypt ───────────────────────
+def _no_meio_do_scrypt(monkeypatch, acao):
+    """Roda `acao()` logo depois da conferência da senha do PRIMEIRO login."""
+    orig = acesso.senhas.confere
+    feito = {"n": 0}
+
+    def confere(h, s):
+        ok = orig(h, s)
+        if ok and not feito["n"]:
+            feito["n"] = 1
+            acao()
+        return ok
+    monkeypatch.setattr(acesso.senhas, "confere", confere)
+    return feito
+
+
+def _sessoes_vivas(uid):
+    with db.read() as c:
+        return c.execute("SELECT COUNT(*) FROM sessoes WHERE usuario_id = ? AND revogado_em IS NULL",
+                         (uid,)).fetchone()[0]
+
+
+def test_login_em_andamento_nao_abre_sessao_depois_que_o_2fa_liga(monkeypatch):
+    u = criar_usuario(email="corrida@teste.local", senha=SENHA)
+    segredo = dois_fatores.iniciar(u.id)
+
+    def liga_2fa():
+        assert dois_fatores.confirmar(u.id, totp.codigo_atual(segredo))
+        dois_fatores.gerar_codigos(u.id)
+        sessoes.girar(u.id, motivo="2fa")
+    feito = _no_meio_do_scrypt(monkeypatch, liga_2fa)
+    s, h, b = _login("corrida@teste.local")
+    assert feito["n"] == 1 and usuarios.obter(u.id).totp_ativo
+    assert s == 401 and json_de(b)["detail"] == sessoes.CONTA_MUDOU, b
+    assert "wt_sessao" not in _set_cookies(h) or _apagado(_set_cookies(h)["wt_sessao"][1])
+    # só a sessão do girar (a da dona) está viva
+    assert _sessoes_vivas(u.id) == 1
+    # entrando de novo, cai no desafio
+    s, _h, b = _login("corrida@teste.local")
+    assert s == 200 and json_de(b).get("precisa_2fa") is True
+
+
+def test_login_em_andamento_com_a_senha_antiga_nao_abre_sessao(monkeypatch):
+    u = criar_usuario(email="corrida-senha@teste.local", senha=SENHA)
+    _no_meio_do_scrypt(monkeypatch, lambda: (usuarios.definir_senha(u.id, "outra-senha-forte-9"),
+                                             sessoes.girar(u.id, motivo="senha")))
+    s, _h, b = _login("corrida-senha@teste.local")
+    assert s == 401, b
+    assert _sessoes_vivas(u.id) == 1
+    assert _login("corrida-senha@teste.local", "outra-senha-forte-9")[0] == 200
+
+
+def test_desafio_aberto_com_a_senha_antiga_no_meio_da_troca_nao_entra(monkeypatch):
+    u = criar_usuario(email="corrida-2fa@teste.local", senha=SENHA, totp=True)
+    _no_meio_do_scrypt(monkeypatch, lambda: usuarios.definir_senha(u.id, "outra-senha-forte-9"))
+    s, _h, b = _login("corrida-2fa@teste.local")
+    assert s == 200 and json_de(b)["precisa_2fa"] is True
+    codigo = codigo_totp(usuario_totp_segredo(u.id))
+    s, _h, b = post("/api/auth/2fa", {"desafio": json_de(b)["desafio"], "codigo": codigo})
+    assert s == 401, b
+    assert _sessoes_vivas(u.id) == 0
+
+
+def test_login_normal_continua_entrando():
+    criar_usuario(email="normal@teste.local", senha=SENHA)
+    assert _login("normal@teste.local")[0] == 200
+
+
+# ── achado 5: dois envios ao mesmo tempo ──────────────────────────────────
+@pytest.mark.parametrize("ordem", ["a_primeiro", "b_primeiro"])
+def test_dois_envios_simultaneos_deixam_o_mais_novo_valendo(ordem):
+    u = criar_usuario(email="dois-envios@teste.local")
+    ta = tokens.criar(u.id, "recuperacao", invalidar_anteriores=False)
+    tb = tokens.criar(u.id, "recuperacao", invalidar_anteriores=False)
+    for t in ((ta, tb) if ordem == "a_primeiro" else (tb, ta)):
+        tokens.efetivar(u.id, t)
+    assert tokens.redefinir_com_token(tb, "senha-nova-forte-1") == u.id
+
+
+def test_corrida_real_de_dois_esqueci_deixa_um_link_valendo(correio, monkeypatch):
+    u = criar_usuario(email="corrida-esq@teste.local")
+    barreira = threading.Barrier(2, timeout=5)
+    enviados = []
+
+    def post_lento(url, *a, json=None, **k):
+        enviados.append(json)
+        barreira.wait()            # os dois envios no ar ao mesmo tempo
+        return _Resp(200, {"id": f"msg_{len(enviados)}"})
+    monkeypatch.setattr(requests, "post", post_lento)
+    ths = [threading.Thread(target=convites.enviar_recuperacao, args=(u,)) for _ in range(2)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join(10)
+    links = [re.search(r"token=([A-Za-z0-9_\-]+)", e["text"]).group(1) for e in enviados]
+    assert len(links) == 2
+    validos = [t for t in links if tokens.redefinir_com_token(t, "senha-nova-forte-1") is not None]
+    assert len(validos) == 1
+
+
+# ── achado 6: resposta ambígua do Resend ──────────────────────────────────
+def _resend_ambiguo(monkeypatch, segunda):
+    corpos = []
+
+    def post(url, *a, json=None, **k):
+        corpos.append(json)
+        if len(corpos) == 1:
+            raise requests.ReadTimeout("o Resend recebeu, a resposta não veio")
+        return segunda()
+    monkeypatch.setattr(requests, "post", post)
+    return corpos
+
+
+def _tok(corpo):
+    return re.search(r"token=([A-Za-z0-9_\-]+)", corpo["text"]).group(1)
+
+
+def test_timeout_seguido_de_409_nao_mata_o_link_que_pode_ter_chegado(correio, monkeypatch):
+    u = criar_usuario(email="ambiguo@teste.local")
+    anterior = tokens.criar(u.id, "recuperacao")
+    corpos = _resend_ambiguo(monkeypatch, lambda: _Resp(409, {
+        "name": "concurrent_idempotent_requests",
+        "message": "another request in progress with the same idempotency key"}))
+    convites.enviar_recuperacao(u)
+    assert len(corpos) == 2 and _tok(corpos[0]) == _tok(corpos[1])
+    assert tokens.tem_link_vivo(u.id, "recuperacao")
+    # os dois valem até vencer: o do e-mail que pode ter chegado e o anterior
+    novo = _tok(corpos[0])
+    with db.read() as c:
+        vivos = c.execute("SELECT COUNT(*) FROM tokens_senha WHERE usuario_id = ? AND usado_em IS NULL",
+                          (u.id,)).fetchone()[0]
+    assert vivos == 2
+    assert tokens.redefinir_com_token(novo, "senha-nova-forte-1") == u.id
+    assert anterior
+
+
+def test_dois_timeouts_tambem_sao_incertos_e_o_convite_nao_diz_nada_foi_perdido(correio, monkeypatch):
+    def segunda():
+        raise requests.ReadTimeout("de novo")
+    corpos = _resend_ambiguo(monkeypatch, segunda)
+    r = email_resend.enviar("x@teste.local", "a", "<p>a</p>", "a")
+    assert r.ok is False and r.incerto is True and "pode ter saído" in r.motivo
+    u = criar_usuario(email="conv-ambiguo@teste.local")
+    corpos.clear()
+    envio = convites.enviar(u, por="terminal")
+    assert envio.ok is False and "Nada foi perdido" not in envio.mensagem
+    assert tokens.redefinir_com_token(_tok(corpos[0]), "senha-nova-forte-1") == u.id
+
+
+def test_erro_certo_do_resend_continua_descartando(correio, monkeypatch):
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp(401, {"name": "restricted_api_key"}))
+    r = email_resend.enviar("x@teste.local", "a", "<p>a</p>", "a")
+    assert r.ok is False and r.incerto is False
+    def nao_conecta(*a, **k):
+        raise requests.ConnectTimeout("nem conectou")
+    monkeypatch.setattr(requests, "post", nao_conecta)
+    r = email_resend.enviar("x@teste.local", "a", "<p>a</p>", "a")
+    assert r.ok is False and r.incerto is False
+    u = criar_usuario(email="nao-conectou@teste.local")
+    convites.enviar_recuperacao(u)
+    assert not tokens.tem_link_vivo(u.id, "recuperacao")
+
+
+# ── achados 8, 9 e 11: acervo ─────────────────────────────────────────────
+@pytest.fixture
+def acervo2(tmp_path, monkeypatch):
+    up = tmp_path / "uploads"
+    up.mkdir()
+    for nome in ("aula.mp4", "so_biblioteca.mp4", "abcd1234_download.mp4"):
+        (up / nome).write_bytes(b"video")
+    monkeypatch.setattr(wa, "UPLOAD_DIR", str(up))
+    monkeypatch.setattr(wa, "RESULTS_DIR", str(tmp_path / "results"))
+    mf = tmp_path / "media.json"
+    mf.write_text(json.dumps([
+        {"file": "aula.mp4", "name": "aula.mp4", "visibility": "public", "status": "done"},
+        {"file": "so_biblioteca.mp4", "name": "so_biblioteca.mp4", "visibility": "public", "status": "done"},
+        {"file": "abcd1234_download.mp4", "name": "Vídeo.mp4", "visibility": "public", "status": "done"},
+    ]))
+    monkeypatch.setattr(wa, "MEDIA_FILE", str(mf))
+    hf = tmp_path / "history.json"
+    hf.write_text(json.dumps([{"file": "aula.mp4", "name": "aula", "visibility": "public",
+                               "status": "done", "folder": "Cursos/2026", "mode": "large-v3"}]))
+    monkeypatch.setattr(wa, "HISTORY_FILE", str(hf))
+    disparadas = []
+    monkeypatch.setattr(wa, "_run_transcription", lambda *a, **k: disparadas.append(a))
+    monkeypatch.setattr(wa, "_pending_vis", {})
+    return up, mf, hf, disparadas
+
+
+def _hist(hf, arquivo):
+    return next((h for h in json.loads(hf.read_text()) if h["file"] == arquivo), None)
+
+
+def test_transcribe_existing_exige_transcricoes_ou_biblioteca(acervo2):
+    _up, _mf, hf, disparadas = acervo2
+    campos = {"files": "aula.mp4", "model": "turbo", "task": "translate", "language": "en"}
+    for mods in ([], ["carrosseis"], ["download", "videos-salvos"]):
+        s, _, b = enviar_form("POST", "/api/transcribe-existing", campos,
+                              cookies=sessao("public", modulos=mods))
+        assert s == 403, (mods, s, b)
+    assert disparadas == [] and _hist(hf, "aula.mp4")["folder"] == "Cursos/2026"
+
+
+def test_transcribe_existing_da_equipe_nao_tira_o_item_da_pasta(acervo2):
+    _up, _mf, hf, _disparadas = acervo2
+    ck = sessao("public", modulos=["biblioteca"])
+    s, _, b = enviar_form("POST", "/api/transcribe-existing",
+                          {"files": "aula.mp4", "model": "turbo", "folder": "Outra"}, cookies=ck)
+    assert s == 200, b
+    h = _hist(hf, "aula.mp4")
+    assert h["folder"] == "Cursos/2026" and h["visibility"] == "public"
+
+
+def test_transcribe_existing_de_item_publico_da_biblioteca_continua_publico(acervo2):
+    # Achado 11: a entrada nova do histórico nascia "private" (sem marca
+    # pendente, como depois de um restart) e trancava o original para a equipe.
+    _up, _mf, hf, _disparadas = acervo2
+    ck = sessao("public", modulos=["biblioteca", "transcricoes"])
+    assert get("/api/download-media/abcd1234_download.mp4", cookies=ck)[0] == 200
+    s, _, b = enviar_form("POST", "/api/transcribe-existing",
+                          {"files": "abcd1234_download.mp4", "model": "turbo"}, cookies=ck)
+    assert s == 200, b
+    assert _hist(hf, "abcd1234_download.mp4")["visibility"] == "public"
+    assert get("/api/download-media/abcd1234_download.mp4", cookies=ck)[0] == 200
+
+
+def test_apagar_item_so_da_biblioteca_exige_o_modulo_biblioteca(acervo2):
+    up, mf, _hf, _d = acervo2
+    so_transcricoes = sessao("public", modulos=["transcricoes"])
+    for scope in ("media", "both"):
+        s, _, b = enviar("DELETE", f"/api/delete/so_biblioteca.mp4?scope={scope}", cookies=so_transcricoes)
+        assert s == 403 and json_de(b)["detail"] == "Você não tem acesso ao módulo Biblioteca de Mídia.", b
+    body, h = _form({"new_name": "Outro nome"})
+    s, _, _b = chamar(wa.app, "POST", "/api/rename/so_biblioteca.mp4", headers=h, body=body,
+                      cookies=so_transcricoes)
+    assert s == 403
+    assert (up / "so_biblioteca.mp4").exists()
+    assert any(m["file"] == "so_biblioteca.mp4" for m in json.loads(mf.read_text()))
+    # com a Biblioteca, passa; e item do histórico continua só com Transcrições
+    s, _, _b = enviar("DELETE", "/api/delete/so_biblioteca.mp4?scope=media",
+                      cookies=sessao("public", modulos=["transcricoes", "biblioteca"]))
+    assert s == 200 and not (up / "so_biblioteca.mp4").exists()
+    s, _, _b = enviar("DELETE", "/api/delete/aula.mp4?scope=media", cookies=so_transcricoes)
+    assert s == 200
+
+
+# ── achado 12: Download Avançado "Original" ───────────────────────────────
+def test_download_original_mantem_a_visibilidade_e_nao_deixa_fantasma(tmp_path, monkeypatch):
+    up = tmp_path / "up"
+    up.mkdir()
+    monkeypatch.setattr(wa, "UPLOAD_DIR", str(up))
+    mf = tmp_path / "media.json"
+    monkeypatch.setattr(wa, "MEDIA_FILE", str(mf))
+    monkeypatch.setattr(wa, "_pending_vis", {})
+    monkeypatch.setattr(wa, "_build_ydl_opts", lambda url, hook, **k: {})
+
+    def baixa(url, opts, task_id, filename, **k):
+        (up / (os.path.splitext(filename)[0] + ".m4a")).write_bytes(b"audio")
+        return {"title": "Podcast"}
+    monkeypatch.setattr(wa, "_ydl_download_with_fallback", baixa)
+    tid = "deadbeef-0000-0000-0000-000000000000"
+    wa._run_download_only(tid, "https://exemplo.org/a", "audio", "best",
+                          audio_format="original", visibility="public")
+    media = json.loads(mf.read_text())
+    assert [(m["file"], m.get("visibility"), m.get("status")) for m in media] == [
+        ("deadbeef_download.m4a", "public", "done")]
+
+
+# ── achado 14: Swagger pela sessão ────────────────────────────────────────
+def test_v1_por_cookie_sem_csrf_explica_que_e_preciso_a_chave():
+    _adm, ck = _admin_pronto()
+    s, _, b = enviar("DELETE", "/api/v1/transcriptions/naoexiste", cookies=ck,
+                     headers={"Origin": "http://testserver"}, csrf=False)
+    assert s == 403
+    assert "Authorize" in b.decode() and "Recarregue" not in b.decode()
+    s, _, _b = enviar("DELETE", "/api/v1/transcriptions/naoexiste", cookies=ck)
+    assert s == 404
+
+
+# ── achados 15, 16 e 17: aviso de boot ────────────────────────────────────
+def test_boot_sem_admin_imprime_o_comando_com_o_python_e_a_pasta_reais(capsys):
+    wa._contas_no_boot()
+    out = capsys.readouterr().out
+    assert "Nenhuma conta de administrador" in out
+    assert f"{sys.executable} -m contas.cli criar-admin" in out and wa.SCRIPT_DIR in out
+
+
+def test_boot_com_admin_so_convidado_ainda_avisa(capsys):
+    criar_usuario("admin", email="dono-sem-senha@teste.local")
+    wa._contas_no_boot()
+    out = capsys.readouterr().out
+    assert "ainda não criaram a senha" in out and "definir-senha" in out
+    criar_usuario("admin", email="dono@teste.local", senha=SENHA)
+    wa._contas_no_boot()
+    assert capsys.readouterr().out == ""
+
+
+def test_boot_avisa_quando_a_chave_mestra_nao_le_o_2fa(tmp_path, capsys):
+    criar_usuario("admin", email="com-2fa@teste.local", senha=SENHA, totp=True)
+    wa._contas_no_boot()
+    assert "ATENÇÃO" not in capsys.readouterr().out
+    antes = cripto._path
+    try:
+        cripto.set_key_path(str(tmp_path / "chave-nova"))   # o arquivo "sumiu": nasce outra
+        wa._contas_no_boot()
+    finally:
+        cripto.set_key_path(antes)
+    out = capsys.readouterr().out
+    assert "ATENÇÃO" in out and "com-2fa@teste.local" in out and "desligar-2fa" in out
+
+
+# ── achado 18: CSP em Minha conta e Usuários ──────────────────────────────
+def test_minha_conta_e_usuarios_saem_com_csp_e_referrer_policy():
+    _adm, ck = _admin_pronto()
+    for path in ("/conta", "/admin/usuarios"):
+        s, h, _b = get(path, cookies=ck)
+        assert s == 200, path
+        csp = h.get("content-security-policy", "")
+        for trecho in ("connect-src 'self'", "frame-ancestors 'none'", "form-action 'self'",
+                       "object-src 'none'", "base-uri 'none'"):
+            assert trecho in csp, (path, trecho)
+        assert h.get("referrer-policy") == "same-origin" and h.get("x-frame-options") == "DENY"
+    # as outras telas não mudaram
+    s, h, _b = get("/transcricoes", cookies=ck)
+    assert s == 200 and "content-security-policy" not in h
+
+
+# ── achado 25: tirar módulo / admin vale na sessão já aberta ──────────────
+def test_tirar_modulo_vale_na_hora_para_a_sessao_aberta():
+    _adm, ck_adm = _admin_pronto()
+    alvo = criar_usuario(modulos=["carrosseis", "transcricoes"])
+    ck = sessao_de(alvo)
+    s, _, _b = get("/api/carousel/list", cookies=ck)
+    assert s != 403
+    s, _, _b = enviar("PUT", f"/api/contas/admin/usuarios/{alvo.id}/modulos",
+                      {"modulos": ["transcricoes"]}, cookies=ck_adm)
+    assert s == 200
+    s, _, b = get("/api/carousel/list", cookies=ck)        # o MESMO cookie
+    assert s == 403 and json_de(b)["detail"] == "Você não tem acesso ao módulo Carrosséis."
+
+
+def test_rebaixar_admin_vale_na_hora_para_a_sessao_aberta():
+    _adm, ck_adm = _admin_pronto()
+    outro = criar_usuario("admin", totp=True)
+    ck = sessao_de(outro)
+    assert get("/api/integracoes/chaves", cookies=ck)[0] == 200
+    s, _, b = enviar("PATCH", f"/api/contas/admin/usuarios/{outro.id}", {"is_admin": False},
+                     cookies=ck_adm)
+    assert s == 200, b
+    s, _, b = get("/api/integracoes/chaves", cookies=ck)   # o MESMO cookie
+    assert s == 403 and json_de(b)["detail"] == NAO_ADMIN
+
+
+# ── achado 27: esqueci de conta desativada ────────────────────────────────
+def test_esqueci_de_conta_desativada_nao_manda_link(correio):
+    u = criar_usuario(email="desativada@teste.local", senha=SENHA)
+    usuarios.atualizar(u.id, ativo=False)
+    s, _, b = post("/api/auth/esqueci", {"email": "desativada@teste.local"})
+    assert s == 200 and json_de(b) == {"ok": True, "minutos": 30}
+    assert correio.enviados == [] and _contar_tokens() == 0
+
+
+# ══ rodada 3 ══════════════════════════════════════════════════════════════
+import base64  # noqa: E402
+import hashlib  # noqa: E402
+import threading  # noqa: E402
+import zipfile  # noqa: E402
+
+from urllib3.exceptions import NewConnectionError, ProtocolError  # noqa: E402
+
+
+# ── achado 2: ZIP por GET — navegação de outro site e laço de eventos ───────
+_ZIPS_GET = ("/api/download-all", "/api/download-media-full/aula.mp4",
+             "/api/download-with-original/aula.mp4", "/api/kb/zip?folder=Aulas")
+
+
+def _acervo_com_resultado(acervo2, tmp_path, monkeypatch):
+    monkeypatch.setattr(wa, "DATA_DIR", str(tmp_path))
+    # base de conhecimento de uma pasta, para o /api/kb/zip (rodada 4, achado 2)
+    kb_dir = tmp_path / "kb"
+    monkeypatch.setattr(wa, "KB_DIR", str(kb_dir))
+    raiz_kb = wa.kb.kb_path_for(str(kb_dir), "Aulas")
+    os.makedirs(raiz_kb, exist_ok=True)
+    with open(os.path.join(raiz_kb, "fonte.md"), "w") as f:
+        f.write("fonte da base")
+    base = wa._result_base("aula.mp4")
+    d = tmp_path / "results" / base
+    d.mkdir(parents=True)
+    (d / f"{base}.txt").write_text("texto da aula")
+
+
+@pytest.mark.parametrize("site", ["cross-site", "same-site"])
+def test_zip_por_get_recusa_navegacao_vinda_de_outro_site(acervo2, tmp_path, monkeypatch, site):
+    _acervo_com_resultado(acervo2, tmp_path, monkeypatch)
+    _adm, ck = _admin_pronto()
+    for rota in _ZIPS_GET:
+        s, _, b = get(rota, cookies=ck, headers={"Sec-Fetch-Site": site, "Sec-Fetch-Mode": "navigate",
+                                                 "Referer": "https://evil.example/"})
+        assert s == 403, (rota, s)
+    assert not list(tmp_path.glob("*.zip"))                   # nada foi montado
+
+
+def test_zip_por_get_da_propria_tela_monta_fora_do_laco_de_eventos(acervo2, tmp_path, monkeypatch):
+    _acervo_com_resultado(acervo2, tmp_path, monkeypatch)
+    _adm, ck = _admin_pronto()
+    principal = threading.main_thread()
+    threads = []
+    real = zipfile.ZipFile
+
+    def espia(*a, **k):
+        threads.append(threading.current_thread())
+        return real(*a, **k)
+
+    monkeypatch.setattr(wa.zipfile, "ZipFile", espia)
+    for rota in _ZIPS_GET:
+        for site in ("same-origin", "none", None):
+            h = {"Sec-Fetch-Site": site} if site else None
+            s, hd, _b = get(rota, cookies=ck, headers=h)
+            assert s == 200, (rota, site, s)
+            assert "zip" in hd.get("content-type", "") or "attachment" in hd.get("content-disposition", "")
+    assert threads and all(t is not principal for t in threads)
+
+
+# ── achado 3: Swagger com versão exata, SRI e CSP ───────────────────────────
+def test_swagger_da_api_tem_versao_fixa_sri_e_csp():
+    _adm, ck = _admin_pronto()
+    s, h, b = get("/api/v1/docs", cookies=ck)
+    assert s == 200
+    html = b.decode()
+    assert "swagger-ui-dist@5/" not in html                      # nada de versão flutuante
+    scripts = re.findall(r"<script src=\"([^\"]+)\"([^>]*)>", html)
+    assert scripts and all("integrity=\"sha256-" in attrs and "crossorigin" in attrs
+                           for _src, attrs in scripts)
+    assert all(re.search(r"swagger-ui-dist@\d+\.\d+\.\d+/", src) for src, _ in scripts)
+    css = re.findall(r"<link type=\"text/css\" rel=\"stylesheet\" href=\"([^\"]+)\"([^>]*)>", html)
+    assert css and all("integrity=\"sha256-" in attrs for _href, attrs in css)
+    csp = h.get("content-security-policy", "")
+    for trecho in ("default-src 'none'", "connect-src 'self'", "frame-ancestors 'none'",
+                   "object-src 'none'", "base-uri 'none'"):
+        assert trecho in csp, trecho
+    assert "'unsafe-inline'" not in csp.split("script-src", 1)[1].split(";", 1)[0]
+    for corpo in re.findall(r"<script>(.*?)</script>", html, re.S):
+        hs = base64.b64encode(hashlib.sha256(corpo.encode()).digest()).decode()
+        assert f"'sha256-{hs}'" in csp
+    assert "fastapi.tiangolo.com" not in html
+
+
+# ── achado 5: conexão caída depois de mandar é incerta ──────────────────────
+def _caiu_no_envio():
+    return requests.ConnectionError(ProtocolError("Connection aborted.",
+                                                  ConnectionResetError("RemoteDisconnected")))
+
+
+def _nao_conectou():
+    from urllib3.exceptions import MaxRetryError
+    razao = NewConnectionError(None, "Failed to establish a new connection: [Errno 61] refused")
+    return requests.ConnectionError(MaxRetryError(None, "/emails", reason=razao))
+
+
+@pytest.mark.parametrize("erro", [_caiu_no_envio, lambda: requests.exceptions.ChunkedEncodingError("quebrou")])
+def test_erro_de_rede_depois_de_mandar_nao_mata_o_link(correio, monkeypatch, erro):
+    corpos = []
+
+    def post(url, *a, json=None, **k):
+        corpos.append(json)
+        raise erro()
+    monkeypatch.setattr(requests, "post", post)
+    r = email_resend.enviar("x@teste.local", "a", "<p>a</p>", "a")
+    assert r.ok is False and r.incerto is True and "pode ter saído" in r.motivo
+    assert len(corpos) == 2                                       # repetiu com a mesma chave
+    u = criar_usuario(email=f"rede-{len(corpos)}-{id(erro)}@teste.local")
+    corpos.clear()
+    convites.enviar_recuperacao(u)
+    assert tokens.tem_link_vivo(u.id, "recuperacao")
+    assert tokens.redefinir_com_token(_tok(corpos[0]), "senha-nova-forte-1") == u.id
+    corpos.clear()
+    v = criar_usuario(email=f"conv-rede-{id(erro)}@teste.local")
+    envio = convites.enviar(v, por="terminal")
+    assert envio.ok is False and "Nada foi perdido" not in envio.mensagem
+    assert tokens.redefinir_com_token(_tok(corpos[0]), "senha-nova-forte-2") == v.id
+
+
+def test_conexao_que_nem_abriu_continua_sendo_falha_certa(correio, monkeypatch):
+    def post(*a, **k):
+        raise _nao_conectou()
+    monkeypatch.setattr(requests, "post", post)
+    r = email_resend.enviar("x@teste.local", "a", "<p>a</p>", "a")
+    assert r.ok is False and r.incerto is False and r.motivo == "Não foi possível conectar ao Resend."
+    u = criar_usuario(email="nem-abriu@teste.local")
+    convites.enviar_recuperacao(u)
+    assert not tokens.tem_link_vivo(u.id, "recuperacao")
+
+
+# ── achado 6: o "esqueci" não derruba o link entregue à mão ────────────────
+def test_esqueci_com_envio_ok_nao_mata_o_link_que_o_admin_entregou(correio):
+    u = criar_usuario(email="manual@teste.local", senha=SENHA)
+    manual = tokens.criar(u.id, "recuperacao")                 # o que `cli link-recuperacao` faz
+    for _ in range(2):
+        s, _, _b = post("/api/auth/esqueci", {"email": "manual@teste.local"})
+        assert s == 200
+    assert len(correio.enviados) == 2
+    assert tokens.redefinir_com_token(manual, "senha-nova-manual-1") == u.id
+    # usado um, os do e-mail morrem junto
+    assert all(tokens.redefinir_com_token(t, "senha-nova-manual-2") is None for t in correio.tokens())
+
+
+def test_reenvio_do_admin_continua_matando_os_links_mais_velhos(correio):
+    u = criar_usuario(email="reenvio@teste.local")
+    assert convites.enviar(u).ok and convites.enviar(u).ok
+    velho, novo = correio.tokens()
+    assert tokens.redefinir_com_token(velho, "senha-nova-reenvio-1") is None
+    assert tokens.redefinir_com_token(novo, "senha-nova-reenvio-1") == u.id
+
+
+# ── achado 7: convidado que perdeu o convite recebe o convite de novo ──────
+def test_esqueci_de_convidado_com_convite_vivo_reenvia_o_convite(correio):
+    u = criar_usuario(email="perdeu-convite@teste.local")
+    tokens.criar(u.id, "convite")                              # entregue sem e-mail (terminal)
+    s, _, b = post("/api/auth/esqueci", {"email": "perdeu-convite@teste.local"})
+    assert s == 200
+    assert len(correio.enviados) == 1 and "convite=1" in correio.enviados[0]["text"]
+    assert convites.estado(u.id)["estado"] == "enviado"
+    assert tokens.redefinir_com_token(correio.tokens()[0], "senha-do-convidado-3") == u.id
+
+
+# ── achado 8: envio incerto do convite não aparece como "falhou" ───────────
+def test_convite_incerto_nao_aparece_como_falhou(correio, monkeypatch):
+    u = criar_usuario(email="incerto-tela@teste.local")
+    _resend_ambiguo(monkeypatch, lambda: (_ for _ in ()).throw(requests.ReadTimeout("de novo")))
+    envio = convites.enviar(u)
+    assert envio.ok is False
+    e = convites.estado(u.id)
+    assert e["estado"] == "enviado" and e["ultimo_erro"] is None
+    # um erro CERTO continua "falhou"
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp(422, {"name": "validation_error"}))
+    convites.enviar(u)
+    assert convites.estado(u.id)["estado"] == "falhou"
+
+
+# ── achado 9: chave inválida em 400/403 ganha a frase de chave recusada ────
+@pytest.mark.parametrize("status, corpo", [
+    (400, {"name": "invalid_api_key", "message": "API key is invalid"}),
+    (403, {"name": "invalid_api_key", "message": "API key is invalid"}),
+    (400, {"name": "validation_error", "message": "API key is invalid"}),
+    (403, {"name": "restricted_api_key", "message": "API key is not active"}),
+])
+def test_chave_invalida_em_400_ou_403_diz_que_a_chave_foi_recusada(correio, monkeypatch, status, corpo):
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp(status, corpo))
+    r = email_resend.enviar("x@teste.local", "a", "<p>a</p>", "a")
+    assert r.ok is False and r.incerto is False
+    assert r.motivo == "O Resend recusou a chave de envio (inválida, sem permissão ou suspensa)."
+
+
+def test_validation_error_que_nao_fala_da_chave_continua_generico(correio, monkeypatch):
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp(
+        400, {"name": "validation_error", "message": "The `to` field is invalid"}))
+    r = email_resend.enviar("x@teste.local", "a", "<p>a</p>", "a")
+    assert r.motivo == "O Resend recusou o pedido, HTTP 400 (validation_error)."
+
+
+# ── achado 10 (e rodada 4, achado 8): barra de pastas só com Transcrições ─
+# Ela é o filtro de Transcrições: com só a Biblioteca, todo clique levava ao
+# toast "Transcrições não está liberada para a sua conta".
+@pytest.mark.parametrize("mods, pagina, tem", [
+    ([], "/conta", False),
+    (["carrosseis"], "/carrosseis", False),
+    (["videos-salvos", "download"], "/download", False),
+    (["biblioteca"], "/biblioteca", False),
+    (["biblioteca", "transcricoes"], "/biblioteca", True),
+    (["transcricoes"], "/conta", True),
+])
+def test_barra_de_pastas_so_aparece_com_transcricoes(mods, pagina, tem):
+    s, _, b = get(pagina, cookies=sessao("public", modulos=mods))
+    assert s == 200, (mods, pagina, s)
+    html = b.decode()
+    assert ('id="folder-sidebar"' in html) is tem
+    assert ("promptCreateFolder('')" in html) is tem
+
+
+def test_admin_continua_vendo_a_barra_de_pastas():
+    _adm, ck = _admin_pronto()
+    s, _, b = get("/conta", cookies=ck)
+    assert s == 200 and 'id="folder-sidebar"' in b.decode()
+
+
+# ── achado 12: "Tentar novamente" da equipe mantém visibilidade e pasta ────
+def test_retry_da_equipe_mantem_o_item_publico_e_a_pasta(tmp_path, monkeypatch):
+    d = tmp_path / "data"
+    up, res = d / "uploads", d / "results"
+    up.mkdir(parents=True)
+    res.mkdir()
+    for k, v in dict(DATA_DIR=d, UPLOAD_DIR=up, RESULTS_DIR=res, HISTORY_FILE=d / "history.json",
+                     MEDIA_FILE=d / "media.json", FOLDERS_FILE=d / "folders.json").items():
+        monkeypatch.setattr(wa, k, str(v))
+    img, soc = "abcd1234_download.jpg", "cccc3333_social.mp4"
+    media = [{"file": img, "name": "foto.jpg", "url": "https://example.com/foto.jpg",
+              "visibility": "public", "status": "done", "folder": "Equipe"},
+             {"file": soc, "name": "Erro no Download", "url": "https://www.instagram.com/p/abc/",
+              "visibility": "public", "status": "error", "folder": "Redes"}]
+    (d / "history.json").write_text("[]")
+    (d / "media.json").write_text(json.dumps(media))
+    (up / img).write_bytes(b"\xff\xd8\xffvelha")
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_validate_media_url", lambda u: u)
+    monkeypatch.setattr(wa, "_is_social_dl_url", lambda u: "instagram.com" in u)
+    monkeypatch.setattr(wa, "_pending_vis", {})
+
+    def baixar_imagens(url, destino_sem_ext, on_progress=None):
+        p = destino_sem_ext + ".jpg"
+        with open(p, "wb") as fh:
+            fh.write(b"\xff\xd8\xffnova")
+        return [(p, 7)]
+    monkeypatch.setattr(wa, "_baixar_imagens", baixar_imagens)
+
+    class _ML:
+        @staticmethod
+        def download_all(url, dest, **kw):
+            p = os.path.join(dest, "x.jpg")
+            with open(p, "wb") as fh:
+                fh.write(b"\xff\xd8\xff")
+            return {"files": [p], "title": "Post"}
+    monkeypatch.setattr(wa, "social_medialink", _ML)
+
+    ck = sessao("public")
+    for fn in (img, soc):
+        s, _, b = post(f"/api/retry/{fn}", cookies=ck)
+        assert s == 200, (fn, b)
+    fim = time.time() + 10
+    while time.time() < fim:
+        atual = json.loads((d / "media.json").read_text())
+        if atual and all(m.get("status") == "done" for m in atual) and len(atual) == 2:
+            break
+        time.sleep(0.05)
+    atual = {m["file"]: m for m in json.loads((d / "media.json").read_text())}
+    assert all(m.get("visibility") == "public" for m in atual.values()), atual
+    assert atual[img]["folder"] == "Equipe"
+    social = [m for f, m in atual.items() if f.startswith("cccc3333_social")]
+    assert social and social[0]["folder"] == "Redes"
+    s, _, b = get("/api/media-history", cookies=ck)
+    assert s == 200 and {m["file"] for m in json_de(b)} == set(atual)
+
+
+# ── achado 13: o link com token começando por wt_ não existe mais ──────────
+def test_link_de_convite_abre_mesmo_quando_o_sorteio_comecaria_por_wt(correio, monkeypatch):
+    sorteios = iter(["wt_" + "A" * 40, "B" * 43])
+    real = tokens.secrets.token_urlsafe
+    monkeypatch.setattr(tokens.secrets, "token_urlsafe", lambda n: next(sorteios, None) or real(n))
+    u = criar_usuario(email="prefixo-http@teste.local")
+    assert convites.enviar(u).ok
+    (tok,) = correio.tokens()
+    assert not tok.startswith("wt_")
+    s, _, b = get(f"/redefinir-senha?token={tok}&convite=1")
+    assert s == 200 and b"<html" in b.lower()
+
+
+# ── achado 14: o admin convidado sem senha não conta como o "outro admin" ──
+def test_dois_rebaixamentos_cruzados_nao_deixam_o_app_sem_admin_que_entra():
+    a = criar_usuario("admin", email="a-cruz@teste.local", senha=SENHA)
+    c = criar_usuario("admin", email="c-cruz@teste.local", senha=SENHA)
+    criar_usuario("admin", email="b-cruz@teste.local")                # convidado sem senha
+    usuarios.atualizar(c.id, is_admin=False, por=a.id)
+    with pytest.raises(contas.ContaErro) as e:
+        usuarios.atualizar(a.id, is_admin=False, por=c.id)
+    assert e.value.status == 400
+    assert usuarios.contar_admins_que_entram() == 1
+    with pytest.raises(contas.ContaErro):
+        usuarios.remover(a.id)
+
+
+def test_admin_convidado_sem_senha_sai_quando_ha_outro_admin():
+    a = criar_usuario("admin", email="a-fica@teste.local", senha=SENHA)
+    b = criar_usuario("admin", email="b-sai@teste.local")
+    usuarios.atualizar(b.id, ativo=False)
+    usuarios.remover(b.id)
+    assert usuarios.obter(a.id).ativo and usuarios.contar_admins_que_entram() == 1
+
+
+# ══ rodada 4 ══════════════════════════════════════════════════════════════
+
+# ── achados 1 e 3: o 2º passo reconfere a conta no INSERT da sessão ─────────
+def _entre_consumir_e_abrir(monkeypatch, acao):
+    """Roda `acao()` logo depois que o desafio é consumido, antes da sessão nascer."""
+    orig = rotas.dois_fatores.desafio_resolver_para_sessao
+
+    def resolver(*a, **k):
+        r = orig(*a, **k)
+        acao()
+        return r
+    monkeypatch.setattr(rotas.dois_fatores, "desafio_resolver_para_sessao", resolver)
+
+
+def _segundo_passo(email):
+    s, _h, b = _login(email)
+    assert s == 200 and json_de(b)["precisa_2fa"] is True, b
+    return json_de(b)["desafio"]
+
+
+def test_2fa_senha_trocada_entre_consumir_o_desafio_e_abrir_a_sessao(monkeypatch):
+    u = criar_usuario(email="r4-senha@teste.local", senha=SENHA, totp=True)
+    desafio = _segundo_passo("r4-senha@teste.local")
+    _entre_consumir_e_abrir(monkeypatch, lambda: (usuarios.definir_senha(u.id, "outra-senha-forte-9"),
+                                                   sessoes.girar(u.id, motivo="senha")))
+    s, h, b = _bruto("POST", "/api/auth/2fa",
+                     {"desafio": desafio, "codigo": codigo_totp(usuario_totp_segredo(u.id))})
+    assert s == 401 and json_de(b)["detail"] == sessoes.CONTA_MUDOU, b
+    assert "wt_sessao" not in _set_cookies(h) or _apagado(_set_cookies(h)["wt_sessao"][1])
+    assert _sessoes_vivas(u.id) == 1                      # só a do girar
+
+
+def test_2fa_aparelho_trocado_entre_consumir_o_desafio_e_abrir_a_sessao(monkeypatch):
+    u = criar_usuario(email="r4-aparelho@teste.local", senha=SENHA, totp=True)
+    desafio = _segundo_passo("r4-aparelho@teste.local")
+    codigo_antigo = codigo_totp(usuario_totp_segredo(u.id))
+
+    def troca():
+        novo = dois_fatores.iniciar(u.id)
+        assert dois_fatores.confirmar(u.id, totp.codigo_atual(novo))
+        dois_fatores.gerar_codigos(u.id)
+        sessoes.girar(u.id, motivo="2fa")
+    _entre_consumir_e_abrir(monkeypatch, troca)
+    s, _h, b = _bruto("POST", "/api/auth/2fa", {"desafio": desafio, "codigo": codigo_antigo})
+    assert s == 401 and json_de(b)["detail"] == sessoes.CONTA_MUDOU, b
+    assert _sessoes_vivas(u.id) == 1
+
+
+def test_2fa_conta_desativada_entre_consumir_e_abrir_nao_ressuscita_ao_reativar(monkeypatch):
+    adm = criar_usuario("admin", email="r4-adm@teste.local", senha=SENHA)
+    u = criar_usuario(email="r4-desat@teste.local", senha=SENHA, totp=True)
+    desafio = _segundo_passo("r4-desat@teste.local")
+    _entre_consumir_e_abrir(monkeypatch, lambda: usuarios.atualizar(u.id, ativo=False, por=adm.id))
+    s, h, b = _bruto("POST", "/api/auth/2fa",
+                     {"desafio": desafio, "codigo": codigo_totp(usuario_totp_segredo(u.id))})
+    assert s == 401, b
+    assert "wt_sessao" not in _set_cookies(h) or _apagado(_set_cookies(h)["wt_sessao"][1])
+    usuarios.atualizar(u.id, ativo=True, por=adm.id)
+    assert _sessoes_vivas(u.id) == 0
+
+
+def test_2fa_sem_mudanca_no_meio_continua_entrando():
+    u = criar_usuario(email="r4-normal@teste.local", senha=SENHA, totp=True)
+    desafio = _segundo_passo("r4-normal@teste.local")
+    s, _h, b = _bruto("POST", "/api/auth/2fa",
+                      {"desafio": desafio, "codigo": codigo_totp(usuario_totp_segredo(u.id))})
+    assert s == 200 and json_de(b)["ok"] is True, b
+    assert _sessoes_vivas(u.id) == 1
+
+
+def test_sessao_nao_abre_para_conta_desativada():
+    u = criar_usuario(email="r4-inativa@teste.local")
+    usuarios.atualizar(u.id, ativo=False)
+    with pytest.raises(contas.ContaErro) as e:
+        sessoes.abrir(u.id)
+    assert e.value.status == 401
+    with pytest.raises(contas.ContaErro) as e:
+        sessoes.abrir(999999)
+    assert e.value.status == 404
+
+
+# ── achado 2: /api/kb/zip também recusa navegação de outro site ─────────────
+# (coberto pelo _ZIPS_GET da rodada 3, que passou a incluir o kb/zip)
+
+
+# ── achado 9: mover de pasta segue a regra do item ──────────────────────────
+def test_mover_item_so_da_biblioteca_exige_a_biblioteca_e_vice_versa(acervo2, tmp_path):
+    _up, mf, hf, _d = acervo2
+    hf.write_text(json.dumps(json.loads(hf.read_text()) + [
+        {"file": "so_hist.mp4", "name": "so_hist", "visibility": "public", "status": "done"}]))
+    (tmp_path / "uploads" / "so_hist.mp4").write_bytes(b"video")
+    so_transc = sessao("public", modulos=["transcricoes"])
+    so_bib = sessao("public", modulos=["biblioteca"])
+    s, _, b = enviar_form("POST", "/api/move-to-folder", {"filename": "so_biblioteca.mp4", "folder": "Lixo"},
+                          cookies=so_transc)
+    assert s == 403 and "Biblioteca" in json_de(b)["detail"], b
+    s, _, b = enviar_form("POST", "/api/move-to-folder", {"filename": "so_hist.mp4", "folder": "Lixo"},
+                          cookies=so_bib)
+    assert s == 403 and "Transcrições" in json_de(b)["detail"], b
+    assert all(m.get("folder") != "Lixo" for m in json.loads(mf.read_text()))
+    assert all(h.get("folder") != "Lixo" for h in json.loads(hf.read_text()))
+    # quem tem o módulo do item move; item dos dois lados aceita qualquer um
+    assert enviar_form("POST", "/api/move-to-folder", {"filename": "so_biblioteca.mp4", "folder": "Lixo"},
+                       cookies=so_bib)[0] == 200
+    assert enviar_form("POST", "/api/move-to-folder", {"filename": "so_hist.mp4", "folder": "Lixo"},
+                       cookies=so_transc)[0] == 200
+    assert enviar_form("POST", "/api/move-to-folder", {"filename": "aula.mp4", "folder": "Lixo"},
+                       cookies=so_bib)[0] == 200
+
+
+# ── achado 11: o nome provisório não lê a transcrição do item privado ───────
+def _item_com_provisorio(acervo2, tmp_path, monkeypatch, vis_prov, vis_final):
+    up, mf, _hf, _d = acervo2
+    monkeypatch.setattr(wa, "DATA_DIR", str(tmp_path))
+    (up / "abcd1234_download.webm").write_bytes(b"video")
+    (up / "abcd1234_download.mp4").unlink()
+    mf.write_text(json.dumps([
+        {"file": "abcd1234_download.mp4", "name": "Obtendo vídeo...", "visibility": vis_prov,
+         "status": "processing"},
+        {"file": "abcd1234_download.webm", "name": "Aula.webm", "visibility": vis_final, "status": "done"},
+    ]))
+    base = wa._result_base("abcd1234_download.webm")
+    d = tmp_path / "results" / base
+    d.mkdir(parents=True)
+    (d / f"{base}.txt").write_text("TEXTO PRIVADO DO ADMIN")
+    return d
+
+
+def test_provisorio_publico_preso_no_catalogo_nao_abre_o_item_privado(acervo2, tmp_path, monkeypatch):
+    d = _item_com_provisorio(acervo2, tmp_path, monkeypatch, "public", "private")
+    ck = sessao("public", modulos=["transcricoes", "biblioteca"])
+    for rota in ("/api/result/abcd1234_download.mp4", "/api/result/abcd1234_download.webm",
+                 "/api/download/abcd1234_download.mp4/txt"):
+        s, _, b = get(rota, cookies=ck)
+        assert s == 404 and b"PRIVADO" not in b, (rota, s)
+    s, _, _b = enviar("DELETE", "/api/delete/abcd1234_download.mp4?scope=transcription", cookies=ck)
+    assert s == 404
+    assert d.is_dir()
+
+
+def test_provisorio_so_na_memoria_nao_abre_o_item_privado(acervo2, tmp_path, monkeypatch):
+    up, mf, _hf, _d = acervo2
+    d = _item_com_provisorio(acervo2, tmp_path, monkeypatch, "public", "private")
+    # o caminho do download: marca pendente do provisório e a entrada sai do catálogo
+    wa._mark_pending_visibility("abcd1234_download.mp4", wa.VIS_PUBLIC)
+    wa._remove_media_entry("abcd1234_download.mp4")
+    assert "abcd1234_download.mp4" not in wa._pending_vis          # a marca saiu junto
+    ck = sessao("public", modulos=["transcricoes"])
+    assert get("/api/result/abcd1234_download.mp4", cookies=ck)[0] == 404
+    # mesmo que a marca ficasse (restart não, fila sim): o stem privado decide
+    wa._mark_pending_visibility("abcd1234_download.mp4", wa.VIS_PUBLIC)
+    assert get("/api/result/abcd1234_download.mp4", cookies=ck)[0] == 404
+    assert d.is_dir()
+
+
+def test_provisorio_privado_preso_sem_arquivo_nao_tranca_o_item_publicado(acervo2, tmp_path, monkeypatch):
+    _item_com_provisorio(acervo2, tmp_path, monkeypatch, "private", "public")
+    ck = sessao("public", modulos=["transcricoes", "biblioteca"])
+    s, _, b = get("/api/result/abcd1234_download.webm", cookies=ck)
+    assert s == 200 and b"PRIVADO DO ADMIN" in b, (s, b[:200])
+
+
+# ── achado 4: o "esqueci" do convidado tem teto próprio ────────────────────
+def _convidado_com_link_a_mao(email):
+    u = criar_usuario(email=email)
+    tokens.criar(u.id, "convite")
+    convites.registrar_entrega_manual(u.id)
+    return usuarios.obter(u.id)
+
+
+def test_esqueci_do_convidado_nao_gasta_o_teto_do_reenviar_do_admin(correio):
+    adm = criar_usuario("admin", email="adm-esq@teste.local", senha=SENHA)
+    u = _convidado_com_link_a_mao("convidado-esq@teste.local")
+    for _ in range(convites.LIMITE_ESQUECI_POR_HORA + 2):
+        rotas._esqueci_em_segundo_plano(u.email, None, None)
+    assert len(correio.enviados) == convites.LIMITE_ESQUECI_POR_HORA     # o teto próprio segurou
+    envio = convites.enviar(usuarios.obter(u.id), por=str(adm.id))
+    assert envio.ok and not envio.barrado, envio
+    # a auditoria não finge que um admin mandou os do "esqueci"
+    linhas = [i for i in auditoria.listar() if "Enviou convite" in i["texto"]]
+    assert sum(1 for i in linhas if i["tipo"] == "Admin") == 1
+    assert sum(1 for i in linhas if i["tipo"] == "Acesso" and "esqueci" in i["texto"]) == \
+        convites.LIMITE_ESQUECI_POR_HORA
+
+
+def test_esqueci_do_convidado_para_quando_ja_ha_convites_demais_valendo(correio, monkeypatch):
+    u = _convidado_com_link_a_mao("muitos-links@teste.local")
+    for _ in range(convites.LINKS_VIVOS_ESQUECI - 1):
+        tokens.criar(u.id, "convite", invalidar_anteriores=False)
+    assert tokens.contar_links_vivos(u.id, "convite") == convites.LINKS_VIVOS_ESQUECI
+    rotas._esqueci_em_segundo_plano(u.email, None, None)
+    assert correio.enviados == []
+    assert tokens.contar_links_vivos(u.id, "convite") == convites.LINKS_VIVOS_ESQUECI
+
+
+def test_esqueci_do_convidado_que_falha_nao_marca_o_convite_como_falhou(correio, monkeypatch):
+    u = _convidado_com_link_a_mao("falha-esq@teste.local")
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp(500, {"message": "fora"}))
+    rotas._esqueci_em_segundo_plano(u.email, None, None)
+    assert convites.estado(u.id)["estado"] == "enviado"            # o link entregue continua de pé
+    assert tokens.tem_link_vivo(u.id, "convite")
+
+
+# ── achado 5: envio incerto não aparece como "não saiu" ────────────────────
+def test_convite_incerto_volta_incerto_e_nao_diz_que_nao_saiu(correio, monkeypatch):
+    _adm, ck = _admin_pronto()
+    alvo = criar_usuario(email="incerto@teste.local")
+    _resend_ambiguo(monkeypatch, lambda: _Resp(409, {
+        "name": "concurrent_idempotent_requests",
+        "message": "another request in progress with the same idempotency key"}))
+    s, _, b = post(f"/api/contas/admin/usuarios/{alvo.id}/convite", cookies=ck)
+    j = json_de(b)
+    assert s == 200 and j["ok"] is False and j["incerto"] is True, j
+    assert "não saiu" not in j["mensagem"].lower()
+    assert convites.estado(alvo.id)["estado"] == "enviado"
+    # e o caminho normal diz incerto=False
+    alvo2 = criar_usuario(email="certo@teste.local")
+    monkeypatch.setattr(requests, "post", correio)
+    j = json_de(post(f"/api/contas/admin/usuarios/{alvo2.id}/convite", cookies=ck)[2])
+    assert j["ok"] is True and j["incerto"] is False
+
+
+# ── achado 10: rebaixar um admin sem módulos guardados ─────────────────────
+def test_rebaixar_admin_criado_pela_tela_recebe_o_padrao_da_equipe():
+    _adm, ck = _admin_pronto()
+    s, _, b = post("/api/contas/admin/usuarios", {"email": "vira-equipe@teste.local", "is_admin": True,
+                                                  "enviar_convite": False}, cookies=ck)
+    assert s == 201, b
+    uid = json_de(b)["usuario"]["id"]
+    s, _, b = enviar("PATCH", f"/api/contas/admin/usuarios/{uid}", {"is_admin": False}, cookies=ck)
+    assert s == 200, b
+    assert contas.modulos.do_usuario(uid, False) == frozenset(contas.modulos.PADRAO_NOVO_USUARIO)
+    assert any("módulos padrão" in i["texto"] for i in auditoria.listar())
+
+
+def test_rebaixar_admin_com_modulos_guardados_mantem_os_guardados():
+    adm = criar_usuario("admin", email="dono-r4@teste.local", senha=SENHA)
+    outro = criar_usuario("admin", email="tinha-mods@teste.local", modulos=["transcricoes"])
+    usuarios.atualizar(outro.id, is_admin=False, por=adm.id)
+    assert contas.modulos.do_usuario(outro.id, False) == frozenset({"transcricoes"})
+
+
+# ── achado 17: ações de admin pela tela entram com IP e navegador ──────────
+def test_acoes_de_admin_pela_tela_gravam_ip_e_navegador():
+    _adm, ck = _admin_pronto()
+    ua = {"User-Agent": "NavegadorDoAdmin/1.0"}
+    s, _, b = post("/api/contas/admin/usuarios", {"email": "com-ip@teste.local", "enviar_convite": False},
+                   cookies=ck, headers=ua)
+    uid = json_de(b)["usuario"]["id"]
+    assert enviar("PUT", f"/api/contas/admin/usuarios/{uid}/modulos", {"modulos": ["transcricoes"]},
+                  cookies=ck, headers=ua)[0] == 200
+    assert enviar("PATCH", f"/api/contas/admin/usuarios/{uid}", {"ativo": False}, cookies=ck,
+                  headers=ua)[0] == 200
+    assert enviar("DELETE", f"/api/contas/admin/usuarios/{uid}", cookies=ck, headers=ua)[0] == 200
+    with db.read() as c:
+        linhas = c.execute("SELECT texto, ip, user_agent FROM auditoria WHERE texto LIKE ?",
+                           ("%com-ip@teste.local%",)).fetchall()
+    textos = {l["texto"].split(" ")[0] for l in linhas}
+    assert {"Criou", "Alterou", "Desativou", "Removeu"} <= textos, textos
+    assert all(l["ip"] == "127.0.0.1" and l["user_agent"] == "NavegadorDoAdmin/1.0" for l in linhas), \
+        [dict(l) for l in linhas]
+    # fora de requisição (CLI) nada é inventado
+    usuarios.criar("cli-r4@teste.local")
+    with db.read() as c:
+        l = c.execute("SELECT ip, user_agent FROM auditoria WHERE texto LIKE ?",
+                      ("%cli-r4@teste.local%",)).fetchone()
+    assert l["ip"] is None and l["user_agent"] is None
+
+
+# ── achado 18: toda rota de escrita por cookie exige o X-WT-CSRF ───────────
+def test_toda_rota_de_escrita_exige_o_cabecalho_csrf():
+    from fastapi.routing import APIRoute
+    _adm, ck = _admin_pronto()
+    vistas = 0
+    for r in wa.app.routes:
+        if not isinstance(r, APIRoute):
+            continue
+        for metodo in sorted(r.methods & {"POST", "PUT", "PATCH", "DELETE"}):
+            if r.path in rotas.CSRF_ISENTOS:
+                continue
+            path = re.sub(r"\{[^}]+\}", "x", r.path)
+            s, _, b = enviar(metodo, path, {}, cookies=ck, csrf=False)
+            j = json_de(b)
+            if path.startswith("/api/v1/"):
+                ok = (j.get("error") or {}).get("message") == wa._V1_COOKIE_ESCRITA
+            else:
+                ok = j.get("detail") == CSRF_MSG
+            assert s == 403 and ok, (metodo, r.path, s, b[:200])
+            vistas += 1
+    assert vistas > 50
+    # e as isentas são só as quatro rotas sem sessão
+    assert rotas.CSRF_ISENTOS == {"/api/auth/login", "/api/auth/2fa", "/api/auth/esqueci",
+                                  "/api/auth/redefinir"}
+
+
+# ── achado 20: formulários de senha por POST ────────────────────────────────
+@pytest.mark.parametrize("pagina", ["/login", "/recuperar-senha", "/redefinir-senha?token=x"])
+def test_formularios_das_telas_de_entrada_sao_post(pagina):
+    s, _, b = get(pagina)
+    assert s == 200
+    forms = re.findall(r"<form\b[^>]*>", b.decode())
+    assert forms and all('method="post"' in f for f in forms), forms
+
+
+def test_formularios_de_minha_conta_e_usuarios_sao_post():
+    _adm, ck = _admin_pronto()
+    for pagina in ("/conta", "/admin/usuarios"):
+        s, _, b = get(pagina, cookies=ck)
+        assert s == 200, pagina
+        forms = re.findall(r"<form\b[^>]*>", b.decode())
+        assert forms and all('method="post"' in f for f in forms), (pagina, forms)
+
+
+# ── achado 22: desativar um convidado zera o estado do convite ─────────────
+def test_desativar_convidado_tira_o_convite_de_enviado():
+    u = _convidado_com_link_a_mao("conv-desat@teste.local")
+    assert convites.estado(u.id)["estado"] == "enviado"
+    usuarios.atualizar(u.id, ativo=False)
+    usuarios.atualizar(u.id, ativo=True)
+    assert not tokens.tem_link_vivo(u.id, "convite")
+    assert convites.estado(u.id)["estado"] == "nenhum"
+
+
+# ── achado 26: a folga do girar só vale para leitura ───────────────────────
+def test_cookie_velho_na_folga_do_girar_nao_escreve():
+    adm, velho = _admin_pronto(senha=SENHA)
+    s, novos, _b = _post_girando("/api/conta/senha",
+                                 {"senha_atual": SENHA, "senha_nova": "nova-senha-forte-9"}, velho)
+    assert s == 200 and novos
+    assert get("/api/conta", cookies=velho)[0] == 200                  # leitura: folga
+    s, _, b = post("/api/contas/admin/usuarios", {"email": "porta@teste.local", "is_admin": True,
+                                                  "enviar_convite": False}, cookies=velho)
+    assert s == 403 and json_de(b)["detail"] == CSRF_MSG, b
+    assert usuarios.por_email("porta@teste.local") is None
+    s, _, b = post("/api/conta/sessoes/encerrar", {"todas": True}, cookies=velho)
+    assert s == 403, b
+    assert sessoes.validar(novos["wt_sessao"]) is not None
+    # o cookie novo escreve normalmente
+    assert post("/api/conta/nome", {"nome": "Depois"}, cookies=novos)[0] == 200
+
+
+# ── achado 28: regras do convite e do encerrar sessões de admin ────────────
+def test_admin_nao_manda_convite_para_conta_desativada(correio):
+    _adm, ck = _admin_pronto()
+    alvo = criar_usuario(email="desat-conv@teste.local")
+    usuarios.atualizar(alvo.id, ativo=False)
+    s, _, b = post(f"/api/contas/admin/usuarios/{alvo.id}/convite", cookies=ck)
+    assert s == 400 and "desativada" in json_de(b)["detail"], b
+    assert correio.enviados == [] and not tokens.tem_link_vivo(alvo.id, "convite")
+
+
+def test_admin_encerra_as_proprias_sessoes_e_continua_na_tela():
+    adm, ck = _admin_pronto()
+    outra = sessao_de(adm)
+    s, _, b = post(f"/api/contas/admin/usuarios/{adm.id}/sessoes/encerrar", cookies=ck)
+    assert s == 200 and json_de(b)["encerradas"] == 1, b
+    assert sessoes.validar(outra["wt_sessao"]) is None
+    assert get("/api/contas/admin/usuarios", cookies=ck)[0] == 200
+
+
+# ── achados 6 e 13: avisos de boot com flush e PUBLIC_URL fora do porteiro ──
+def test_avisos_de_boot_saem_com_flush(monkeypatch):
+    import builtins
+    chamadas = []
+    real = builtins.print
+    monkeypatch.setattr(builtins, "print", lambda *a, **k: (chamadas.append(k), real(*a, **k)))
+    wa._contas_no_boot()
+    assert chamadas and all(k.get("flush") is True for k in chamadas), chamadas
+
+
+@pytest.mark.parametrize("url, avisa", [
+    ("https://mac.tailnet.ts.net", False),
+    ("http://127.0.0.1:7860", False),
+    ("https://transcritor.minhaempresa.com", True),
+    ("http://192.168.0.10:7860", True),
+])
+def test_boot_avisa_quando_o_public_url_vai_ser_recusado_pelo_porteiro(monkeypatch, capsys, url, avisa):
+    criar_usuario("admin", email="dono-url@teste.local", senha=SENHA)
+    monkeypatch.setenv("PUBLIC_URL", url)
+    wa._contas_no_boot()
+    out = capsys.readouterr().out
+    assert ("WHISPER_ALLOWED_HOSTS" in out) is avisa, out
+    host = url.split("://", 1)[1]
+    assert wa._host_permitido(host) is (not avisa)
+    if avisa:
+        monkeypatch.setenv("WHISPER_ALLOWED_HOSTS", host.rsplit(":", 1)[0])
+        wa._contas_no_boot()
+        assert "WHISPER_ALLOWED_HOSTS" not in capsys.readouterr().out

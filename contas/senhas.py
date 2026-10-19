@@ -41,7 +41,7 @@ _PBKDF2_ITER_PADRAO = 1_000_000
 def _scrypt(senha: str, salt: str, n: int, r: int, p: int) -> str:
     # maxmem = 132*n*r*p é a conta do werkzeug: o padrão do OpenSSL (32 MiB)
     # é pequeno demais para n=32768, r=8 (precisa de 128*n*r = 32 MiB + folga).
-    return hashlib.scrypt(senha.encode("utf-8"), salt=salt.encode("utf-8"),
+    return hashlib.scrypt(senha.encode("utf-8", "surrogatepass"), salt=salt.encode("utf-8"),
                           n=n, r=r, p=p, maxmem=132 * n * r * p, dklen=64).hex()
 
 
@@ -93,7 +93,7 @@ def _calcular(metodo: str, salt: str, senha: str) -> str | None:
             return None
         if algo not in _PBKDF2_ALGOS or iteracoes < 1:
             return None
-        return hashlib.pbkdf2_hmac(algo, senha.encode("utf-8"), salt.encode("utf-8"),
+        return hashlib.pbkdf2_hmac(algo, senha.encode("utf-8", "surrogatepass"), salt.encode("utf-8"),
                                    iteracoes).hex()
     return None
 

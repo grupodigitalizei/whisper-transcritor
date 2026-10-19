@@ -988,6 +988,10 @@
     .btn-danger-lg { background:var(--red); color:var(--on-accent); font-size:14px;
                      letter-spacing:.6px; padding:13px 24px; border-radius:var(--r-md); width:100%; }
     .btn-danger-lg:hover { background:var(--danger-fg); box-shadow:var(--sh-md); }
+    /* "Remover de vez" sem o e-mail conferido: parece desligado, mas continua
+       recebendo o Enter (o submit mostra o motivo). */
+    .btn-danger-lg[aria-disabled="true"] { opacity:.55; cursor:not-allowed; box-shadow:none; }
+    .btn-danger-lg[aria-disabled="true"]:hover { background:var(--red); box-shadow:none; }
 
     /* FOLDER PICKER MODAL */
     .folder-picker-list { max-height:320px; overflow-y:auto;
@@ -1388,6 +1392,7 @@
     .pub-msg { font-size:12px; line-height:1.45; margin-bottom:10px; }
     .pub-msg.is-ok    { color:var(--ok-fg); }
     .pub-msg.is-error { color:var(--danger-fg); }
+    .pub-msg.is-aviso { color:var(--warn-fg); }
     @media (max-width:560px) {
       .pub-row { flex-wrap:wrap; }
       .pub-row .btn { width:100%; }

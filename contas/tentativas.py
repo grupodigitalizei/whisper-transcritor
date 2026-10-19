@@ -16,7 +16,7 @@ servidor pode reiniciar sem zerar a trava.
 
 Duas lições do GC aplicadas aqui:
 
-* **a tentativa que a trava barrou NÃO conta** (`conta = 0`). Quando contava,
+* **a tentativa que a trava barrou NÃO conta** (e nem é gravada). Quando contava,
   cada clique de quem já estava trancado empurrava a soltura para a frente: a
   tela dizia "aguarde 15 minutos", a pessoa tentava aos 10 e o relógio
   recomeçava. Com a barrada fora da conta, o número que a mensagem promete é
@@ -44,6 +44,8 @@ _purga_ultima: "dict[str, float]" = {}
 def chave_email(email: str) -> str:
     """O e-mail como ele é gravado e contado: normalizado e cortado."""
     email = str(email or "").strip().lower()
+    # Surrogate solto não entra no SQLite (UnicodeEncodeError no bind): vira "?".
+    email = email.encode("utf-8", "replace").decode("utf-8")
     if len(email) > EMAIL_NO_REGISTRO:
         email = email[:EMAIL_NO_REGISTRO] + f"… (+{len(email) - EMAIL_NO_REGISTRO} caracteres)"
     return email
@@ -61,8 +63,48 @@ def registrar_falha(email: str) -> None:
 
 
 def registrar_barrada(email: str) -> None:
-    """Tentativa que a trava recusou antes de conferir qualquer coisa: registra, não conta."""
-    _registrar(email, 0)
+    """Tentativa que a trava recusou antes de conferir qualquer coisa: NÃO grava nada.
+
+    Já gravou (conta = 0). Era a escrita anônima mais barata do login — um
+    INSERT + COMMIT por pedido, sem scrypt, para qualquer e-mail trancado (8
+    senhas erradas trancam um e-mail inventado) — e ninguém lia essas linhas:
+    `travado()` e `_solta_em()` só olham conta = 1. Pior, elas ficavam no
+    caminho do COUNT e do ORDER BY … OFFSET, que rodam dentro do lock global do
+    login. Fica a função, para quem chama continuar dizendo o que aconteceu.
+    """
+    return None
+
+
+def reservar(email: str) -> "int | None":
+    """Decide "está trancado?" e CONTA a tentativa numa transação só.
+
+    Devolve o id da falha PROVISÓRIA gravada (conta = 1), ou None quando o
+    e-mail já estava trancado (aí não grava nada: ver `registrar_barrada`).
+
+    Para quem confere algo FORA da transação (o código do 2º passo, o código
+    da confirmação do 2FA): ler `travado()` solto e só gravar a falha depois de
+    conferir deixava N pedidos simultâneos lerem "livre" antes de qualquer um
+    gravar, e o teto de 8 virava 8 + N. Aqui a falha entra ANTES de conferir,
+    dentro do mesmo BEGIN IMMEDIATE que decidiu — o pedido seguinte já a vê.
+    Acertou? `anular(id)` tira a provisória: acerto não é falha.
+    """
+    chave = chave_email(email)
+    with db.write() as c:
+        # `travado` usa db.read(), que dentro de um write() da mesma thread
+        # devolve ESTA conexão: a leitura e a escrita são a mesma transação.
+        if travado(email):
+            return None
+        cur = c.execute("INSERT INTO tentativas_login (email, em, conta) VALUES (?, ?, 1)",
+                        (chave, db.agora()))
+        return int(cur.lastrowid)
+
+
+def anular(tentativa_id: "int | None") -> None:
+    """Desfaz a falha provisória de `reservar` (a conferência acertou)."""
+    if tentativa_id is None:
+        return
+    with db.write() as c:
+        c.execute("DELETE FROM tentativas_login WHERE id = ?", (int(tentativa_id),))
 
 
 def _janela_s() -> int:

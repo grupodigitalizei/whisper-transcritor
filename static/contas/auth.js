@@ -22,7 +22,7 @@
 
   const SENHA_MIN = 10;   // contas.SENHA_MIN — o servidor confere de novo
   const SENHA_MAX = 256;  // contas.SENHA_MAX
-  const FALHA_REDE = 'Servidor fora do ar. Tente de novo em instantes.';
+  const FALHA_REDE = 'Erro de rede. Confira a conexão e tente de novo.';
 
   const $ = (id) => document.getElementById(id);
 
@@ -147,9 +147,57 @@
     // com o desafio já perdido.
     let desafio = '';
     let enviando = false;
+    // Até quando o desafio vale. O servidor diz a validade em `minutos`;
+    // passado o prazo, ele recusa até o código CERTO com "Código inválido ou
+    // expirado" — e quem lê "expirado" pensa no código de 30 s e digita o
+    // próximo, sem fim. Então a tela volta sozinha para a senha (não vaza
+    // nada: quem tem o desafio já acertou a senha).
+    //
+    // Relógio de PAREDE (Date.now), não performance.now: o monotônico e o
+    // setTimeout param enquanto o computador ou o celular dorme (Chrome e
+    // Safari no macOS/iOS), e quem fechava a tampa por 10 minutos voltava com
+    // a tela achando que o desafio ainda valia. Ao voltar para a aba
+    // (visibilitychange/pageshow) o prazo é conferido de novo.
+    const DESAFIO_MIN_PADRAO = 5;   // contas.config().desafio_minutos
+    const TEMPO_ACABOU = 'O tempo para digitar o código acabou. Entre de novo com e-mail e senha.';
+    let desafioVence = 0;
+    let relogioDesafio = null;
+    const agoraMs = () => Date.now();
+    // Recusas seguidas do código (401). O desafio também morre no servidor por
+    // outros motivos (a senha trocada noutro aparelho) — e aí o 401 vem até
+    // com o código certo, sem contar tentativa nem chegar ao 429. Passado o
+    // teto do servidor (WHISPER_2FA_DESAFIO_TENTATIVAS, padrão 5), insistir não
+    // leva a nada: a tela volta para a senha.
+    const RECUSAS_MAX = 5;
+    const RECUSAS_ACABOU = 'Não foi possível confirmar o código. Entre de novo com e-mail e senha.';
+    let recusas = 0;
+    const desafioVencido = () => !!desafio && desafioVence > 0 && agoraMs() >= desafioVence;
+
+    function armarRelogio(minutos) {
+      const n = Number(minutos);
+      const ms = (Number.isFinite(n) && n > 0 ? n : DESAFIO_MIN_PADRAO) * 60000;
+      desafioVence = agoraMs() + ms;
+      if (relogioDesafio) clearTimeout(relogioDesafio);
+      relogioDesafio = setTimeout(() => {
+        relogioDesafio = null;
+        if (desafio && !enviando) irParaSenha(TEMPO_ACABOU);
+      }, ms);
+    }
+
+    function conferirPrazo() {
+      if (desafioVencido() && !enviando) irParaSenha(TEMPO_ACABOU);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') conferirPrazo();
+    });
+    window.addEventListener('pageshow', conferirPrazo);
+    window.addEventListener('focus', conferirPrazo);
 
     function irParaSenha(texto, tipo) {
       desafio = '';
+      desafioVence = 0;
+      recusas = 0;
+      if (relogioDesafio) { clearTimeout(relogioDesafio); relogioDesafio = null; }
       codigo.value = '';
       marcarInvalido([codigo], false);
       mensagem(msgCodigo, '');
@@ -162,6 +210,7 @@
     }
 
     function irParaCodigo() {
+      recusas = 0;
       $('codigo-usuario').value = email.value.trim();
       $('codigo-email').textContent = email.value.trim();
       codigo.value = '';
@@ -229,6 +278,7 @@
         const { res, dados } = await postar('/api/auth/login', { email: valorEmail, senha: valorSenha });
         if (res.ok && dados.precisa_2fa && dados.desafio) {
           desafio = String(dados.desafio);
+          armarRelogio(dados.minutos);
           // A senha sai da memória aqui: já cumpriu o papel, e a etapa 2
           // pode demorar (achar o telefone, o papel dos códigos). Quem voltar
           // digita de novo — preço pequeno perto de deixá-la numa tela parada.
@@ -263,6 +313,7 @@
       e.preventDefault();
       if (enviando) return;
       if (!desafio) { irParaSenha('Entre novamente com e-mail e senha.'); return; }
+      if (desafioVencido()) { irParaSenha(TEMPO_ACABOU); return; }
       const valor = codigo.value.trim();
       marcarInvalido([codigo], false);
       if (!valor) {
@@ -294,6 +345,15 @@
         // se dá para entrar de novo agora ou quantos minutos faltam.
         if (res.status === 429) {
           irParaSenha(texto);
+          return;
+        }
+        // 401 com o prazo do desafio já vencido: não é o código, é o tempo.
+        if (res.status === 401 && desafioVencido()) {
+          irParaSenha(TEMPO_ACABOU);
+          return;
+        }
+        if (res.status === 401 && ++recusas >= RECUSAS_MAX) {
+          irParaSenha(RECUSAS_ACABOU);
           return;
         }
         mensagem(msgCodigo, texto);
@@ -389,11 +449,50 @@
 
   /* ─────────────────── criar senha (convite) / nova senha ────────────────── */
 
+  // Onde o token espera um recarregamento: o sessionStorage DESTA aba (some
+  // ao fechar a aba, não vai para outras abas nem para o servidor).
+  // (O common.js apaga a MESMA chave ao abrir qualquer tela do app.)
+  const CHAVE_LINK = 'wt:redefinir';
+  // Guardado vale por este tempo. Cobre o recarregamento (o celular que
+  // descarta a aba enquanto a pessoa vai ao gerenciador de senhas) e não deixa
+  // o passe na aba indefinidamente: num computador compartilhado, quem usasse
+  // a aba depois apertava Voltar e caía no formulário pronto para trocar a
+  // senha da conta de outra pessoa.
+  const PRAZO_LINK_MS = 30 * 60 * 1000;
+
+  function guardarLink(token, convite) {
+    try {
+      sessionStorage.setItem(CHAVE_LINK, JSON.stringify({ token, convite: !!convite, em: Date.now() }));
+    } catch { /* sem storage: recarregar volta a pedir o link do e-mail */ }
+  }
+
+  function lerLinkGuardado() {
+    try {
+      const d = JSON.parse(sessionStorage.getItem(CHAVE_LINK) || 'null');
+      if (d && typeof d.token === 'string' && d.token) {
+        const em = Number(d.em);
+        if (Number.isFinite(em) && Date.now() - em >= 0 && Date.now() - em < PRAZO_LINK_MS) {
+          return { token: d.token, convite: !!d.convite };
+        }
+        esquecerLink();          // passou do prazo (ou sem data): não vale mais aqui
+      }
+    } catch { /* storage bloqueado ou valor estragado: como se não houvesse */ }
+    return null;
+  }
+
+  function esquecerLink() {
+    try { sessionStorage.removeItem(CHAVE_LINK); } catch { /* nada a fazer */ }
+  }
+
   function telaRedefinir() {
     // O token é um passe para a conta. Sai da barra de endereço na hora
     // (histórico, print, quem olha por cima do ombro, extensão que lê a
-    // URL) e fica só nesta variável. Recarregar a página perde o token — é
-    // de propósito: o link do e-mail continua valendo até ser usado.
+    // URL) e fica nesta variável — e no sessionStorage desta aba, para um
+    // recarregamento não perdê-lo: o celular descarta a aba ao trocar para o
+    // gerenciador de senhas e recarrega na volta, e antes a tela dizia "Link
+    // incompleto. Peça um novo." com o link ainda válido (pedir outro, com
+    // e-mail, trocava o convite de dias por uma recuperação de 30 minutos).
+    // Sai do storage quando a senha é salva ou o link se mostra inválido.
     let token = '';
     let convite = false;
     try {
@@ -401,6 +500,12 @@
       token = (params.get('token') || '').trim();
       convite = params.get('convite') === '1';
     } catch { token = ''; }
+    if (token) {
+      guardarLink(token, convite);
+    } else {
+      const guardado = lerLinkGuardado();
+      if (guardado) { token = guardado.token; convite = guardado.convite; }
+    }
     if (window.location.search) {
       try {
         history.replaceState(null, '', window.location.pathname + window.location.hash);
@@ -419,6 +524,7 @@
 
     function linkRuim(titulo, texto) {
       token = '';
+      esquecerLink();
       $('titulo-link-ruim').textContent = titulo;
       $('texto-link-ruim').textContent = texto;
       etapaSenha.hidden = true;
@@ -428,8 +534,12 @@
       focar($('titulo-link-ruim'));
     }
 
+    // Sem token nenhum (nem na URL, nem guardado nesta aba): o link do e-mail
+    // provavelmente continua valendo — dizer "peça um novo" mandava a pessoa
+    // trocar um link bom por outro.
+    const SEM_TOKEN = 'Abra de novo o link que você recebeu: ele continua valendo até você salvar a senha. Se ele expirou, peça um novo.';
     if (!token) {
-      linkRuim('Link incompleto', 'Link incompleto. Peça um novo.');
+      linkRuim('Link incompleto', SEM_TOKEN);
       return;
     }
 
@@ -451,7 +561,7 @@
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (enviando) return;
-      if (!token) { linkRuim('Link incompleto', 'Link incompleto. Peça um novo.'); return; }
+      if (!token) { linkRuim('Link incompleto', SEM_TOKEN); return; }
       // Sem strip(): espaço nas pontas é parte da senha, aqui e no servidor.
       const a = nova.value;
       const b = repetir.value;
@@ -471,8 +581,9 @@
         soltar();
         enviando = false;
         if (res.ok && dados.ok) {
-          // Link gasto: some da memória junto com as senhas digitadas.
+          // Link gasto: some da memória (e do storage) junto com as senhas digitadas.
           token = '';
+          esquecerLink();
           nova.value = '';
           repetir.value = '';
           esconderSenhas();
@@ -501,6 +612,12 @@
     });
 
     [nova, repetir].forEach((c) => c.addEventListener('input', () => marcarInvalido([c], false)));
+    // Saiu pelos links da tela ("Voltar para o login", "Ir para o login"):
+    // o passe sai da aba junto. O login também apaga ao abrir, mas assim nem
+    // um Voltar do navegador logo em seguida reencontra o formulário pronto.
+    document.querySelectorAll('a[href="/login"]').forEach((a) => {
+      a.addEventListener('click', () => { token = ''; esquecerLink(); });
+    });
     focar(nova);
   }
 
@@ -509,6 +626,8 @@
   function iniciar() {
     instalarOlhos();
     const tela = document.body && document.body.dataset.tela;
+    // Fora da tela de senha nova, nenhum passe guardado tem o que fazer na aba.
+    if (tela !== 'redefinir') esquecerLink();
     if (tela === 'login') telaLogin();
     else if (tela === 'recuperar') telaRecuperar();
     else if (tela === 'redefinir') telaRedefinir();
@@ -517,9 +636,13 @@
     // Voltou pelo cache de voltar/avançar (o servidor manda no-store, mas
     // nem todo navegador respeita) com o botão ainda "Entrando..." e o
     // desafio antigo na memória: recarrega para começar limpo. Na tela de
-    // senha nova não — recarregar perderia o token (ver telaRedefinir).
+    // senha nova, recarrega só se o passe guardado já saiu da aba (a pessoa
+    // foi para o login, entrou no app, saiu da conta, ou o prazo passou): o
+    // token ainda estaria na memória da página restaurada, com o formulário
+    // pronto para quem aperta Voltar depois dela.
     window.addEventListener('pageshow', (ev) => {
-      if (ev.persisted && tela !== 'redefinir') window.location.reload();
+      if (!ev.persisted) return;
+      if (tela !== 'redefinir' || !lerLinkGuardado()) window.location.reload();
     });
   }
 

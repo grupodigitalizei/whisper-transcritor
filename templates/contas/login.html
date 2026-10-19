@@ -38,7 +38,11 @@
         <h1 class="login-title" id="titulo-senha" tabindex="-1">Entrar</h1>
         <p class="login-sub">Entre com o e-mail e a senha da sua conta.</p>
 
-        <form class="login-form" id="form-senha" autocomplete="on" novalidate>
+        <!-- method="post": quem trata o envio é o auth.js (defer). Se a pessoa (ou o
+             gerenciador de senhas) envia antes de ele carregar, ou se ele falha, o
+             navegador mandaria o formulário por GET — e-mail e SENHA na URL, no
+             histórico e no autocompletar da barra. Por POST, cai num 405 e nada vaza. -->
+        <form method="post" class="login-form" id="form-senha" autocomplete="on" novalidate>
           <div class="auth-campo">
             <label class="login-label" for="login-email">E-mail</label>
             <input type="email" id="login-email" name="username" class="login-input auth-input-simples"
@@ -52,7 +56,7 @@
             <div class="login-input-wrap">
               <input type="password" id="login-senha" name="password" class="login-input"
                      placeholder="••••••••••" autocomplete="current-password"
-                     autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="256" required
+                     autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="1024" required
                      aria-describedby="msg-senha" />
               <button type="button" class="login-eye" data-mostrar="login-senha"
                       aria-label="Mostrar senha" title="Mostrar senha" aria-pressed="false">
@@ -76,7 +80,7 @@
         <p class="login-sub">Abra o aplicativo autenticador e digite o código de seis dígitos —
           ou use um dos códigos de recuperação que você guardou.</p>
 
-        <form class="login-form" id="form-codigo" autocomplete="on" novalidate>
+        <form method="post" class="login-form" id="form-codigo" autocomplete="on" novalidate>
           <!-- Usuário escondido: o gerenciador de senha só oferece o código
                de uso único se o formulário disser DE QUAL conta ele é (o
                e-mail ficou na etapa 1, que sumiu da tela). -->

@@ -40,7 +40,7 @@
 
         <!-- ── Aba: Usuários ── -->
         <section class="subs-panel" id="usr-painel-lista" role="tabpanel" aria-labelledby="usr-tab-lista">
-          <h2 class="subs-panel-title">Contas <span class="subs-count" id="usr-contagem"></span></h2>
+          <h2 class="subs-panel-title" id="usr-titulo-contas" tabindex="-1">Contas <span class="subs-count" id="usr-contagem"></span></h2>
           <p class="subs-panel-hint">
             Não existe cadastro público: só entra quem você criar ou convidar aqui. Administradores veem tudo;
             a equipe vê só os módulos liberados e, no acervo, só o que estiver marcado como Público.
@@ -48,7 +48,7 @@
           <div class="integ-note integ-note-warn" id="usr-sem-email" hidden>
             O e-mail não está configurado neste servidor (<code>RESEND_API_KEY</code>, <code>EMAIL_FROM</code>
             e <code>PUBLIC_URL</code>). Crie a conta aqui e gere o link de convite no terminal:
-            <code>python -m contas.cli convite &lt;e-mail&gt;</code>
+            <code>./venv/bin/python -m contas.cli convite &lt;e-mail&gt;</code>
           </div>
           <div class="usr-tabela-wrap">
             <table class="usr-tabela" id="usr-tabela">
@@ -79,7 +79,7 @@
             Entradas, saídas, trocas de senha e mudanças de acesso, das mais novas para as mais antigas.
             O registro é só de inclusão: nada aqui pode ser editado, e o que tem menos de 90 dias não pode ser apagado.
           </p>
-          <div class="usr-aud" id="usr-aud-lista" aria-live="polite"></div>
+          <div class="usr-aud" id="usr-aud-lista"></div>
           <button type="button" class="btn btn-ghost usr-mais" id="usr-aud-mais" onclick="carregarMaisAuditoria()" hidden>Carregar mais</button>
         </section>
 
@@ -91,7 +91,7 @@
 <!-- Novo usuário -->
     <div class="overlay" id="usr-novo-overlay" role="dialog" aria-modal="true" aria-labelledby="usr-novo-titulo"
          onclick="if (event.target === this) fecharModalUsuarios('usr-novo-overlay')" onkeydown="teclaModalUsuarios(event, 'usr-novo-overlay')">
-      <form class="modal usr-modal" id="usr-novo-form" onsubmit="criarUsuario(event)" novalidate>
+      <form method="post" class="modal usr-modal" id="usr-novo-form" onsubmit="criarUsuario(event)" novalidate>
         <div class="modal-head">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>
           <h2 class="modal-title" id="usr-novo-titulo">Novo usuário</h2>
@@ -107,7 +107,7 @@
           </div>
           <div class="field">
             <label class="field-label" for="usr-novo-nome">Nome <span class="field-optional">(opcional)</span></label>
-            <input type="text" id="usr-novo-nome" class="input" maxlength="120" autocomplete="off" />
+            <input type="text" id="usr-novo-nome" class="input" maxlength="240" autocomplete="off" />
           </div>
           <label class="integ-check">
             <input type="checkbox" id="usr-novo-admin" onchange="alternarAdminNovoUsuario()" />
@@ -139,7 +139,7 @@
 <!-- Editar módulos -->
     <div class="overlay" id="usr-modulos-overlay" role="dialog" aria-modal="true" aria-labelledby="usr-modulos-titulo"
          onclick="if (event.target === this) fecharModalUsuarios('usr-modulos-overlay')" onkeydown="teclaModalUsuarios(event, 'usr-modulos-overlay')">
-      <form class="modal usr-modal" onsubmit="salvarModulosUsuario(event)" novalidate>
+      <form method="post" class="modal usr-modal" onsubmit="salvarModulosUsuario(event)" novalidate>
         <div class="modal-head">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
           <h2 class="modal-title" id="usr-modulos-titulo">Módulos</h2>
@@ -166,7 +166,7 @@
     <div class="overlay" id="usr-senha-overlay" role="alertdialog" aria-modal="true" aria-labelledby="usr-senha-titulo"
          aria-describedby="usr-senha-texto"
          onclick="if (event.target === this) fecharModalUsuarios('usr-senha-overlay')" onkeydown="teclaModalUsuarios(event, 'usr-senha-overlay')">
-      <form class="modal usr-modal" onsubmit="confirmarDesligar2faUsuario(event)" novalidate>
+      <form method="post" class="modal usr-modal" onsubmit="confirmarDesligar2faUsuario(event)" novalidate>
         <div class="modal-head">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--red)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
           <h2 class="modal-title" id="usr-senha-titulo">Desligar a verificação em duas etapas</h2>
@@ -181,7 +181,7 @@
             <label class="field-label" for="usr-senha-campo">A sua senha (de administrador)</label>
             <div class="ct-senha-wrap">
               <input type="password" id="usr-senha-campo" class="input ct-input-senha" autocomplete="current-password"
-                     autocapitalize="off" spellcheck="false" maxlength="256" aria-describedby="usr-senha-msg" />
+                     autocapitalize="off" spellcheck="false" maxlength="1024" aria-describedby="usr-senha-msg" />
               <button type="button" class="login-eye" onclick="alternarSenhaUsuarios(this)" aria-controls="usr-senha-campo" aria-label="Mostrar senha" title="Mostrar senha">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
               </button>
@@ -200,7 +200,7 @@
     <div class="overlay" id="usr-remover-overlay" role="alertdialog" aria-modal="true" aria-labelledby="usr-remover-titulo"
          aria-describedby="usr-remover-texto"
          onclick="if (event.target === this) fecharModalUsuarios('usr-remover-overlay')" onkeydown="teclaModalUsuarios(event, 'usr-remover-overlay')">
-      <form class="modal usr-modal" onsubmit="confirmarRemoverUsuario(event)" novalidate>
+      <form method="post" class="modal usr-modal" onsubmit="confirmarRemoverUsuario(event)" novalidate>
         <div class="modal-head">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--red)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
           <h2 class="modal-title" id="usr-remover-titulo">Remover conta</h2>
@@ -218,7 +218,7 @@
           <div class="pub-msg" id="usr-remover-msg" role="status" aria-live="polite"></div>
         </div>
         <div class="modal-foot">
-          <button type="submit" class="btn btn-danger-lg" id="usr-remover-salvar" disabled>Remover de vez</button>
+          <button type="submit" class="btn btn-danger-lg" id="usr-remover-salvar" aria-disabled="true">Remover de vez</button>
           <button type="button" class="btn btn-secondary-lg" onclick="fecharModalUsuarios('usr-remover-overlay')">Cancelar</button>
         </div>
       </form>

@@ -190,3 +190,20 @@ def test_do_usuario_filtra_o_que_nao_e_concedivel():
         c.execute("INSERT INTO usuario_modulos (usuario_id, modulo, concedido_em) VALUES (?, 'download', ?)", (u.id, t))
     assert modulos.do_usuario(u.id, False) == frozenset({"download"})
     assert modulos.do_usuario(u.id, True) == frozenset(modulos.chaves())
+
+
+# ── rodada 3, achado 21: mudar os módulos de uma pessoa não mexe nos das outras ──
+def test_definir_e_criar_nao_mexem_nos_modulos_de_outra_conta():
+    b = usuarios.criar("mod-b@teste.local", modulos=["carrosseis", "download", "biblioteca"])
+    c = usuarios.criar("mod-c@teste.local", modulos=["transcricoes"])
+    a = usuarios.criar("mod-a@teste.local", modulos=["videos-salvos"])
+    esperado_b = frozenset({"carrosseis", "download", "biblioteca"})
+    esperado_c = frozenset({"transcricoes"})
+    for chaves in ([], ["biblioteca"], ["transcricoes", "carrosseis"], []):
+        modulos.definir(a.id, chaves)
+        assert modulos.do_usuario(b.id, False) == esperado_b, chaves
+        assert modulos.do_usuario(c.id, False) == esperado_c, chaves
+    usuarios.criar("mod-d@teste.local", modulos=[])          # conta nova sem módulo nenhum
+    usuarios.criar("mod-e@teste.local", modulos=["biblioteca"])
+    assert modulos.do_usuario(b.id, False) == esperado_b
+    assert modulos.do_usuario(c.id, False) == esperado_c

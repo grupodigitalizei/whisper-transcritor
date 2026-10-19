@@ -300,7 +300,7 @@ def convite(nome: str, quem_convidou: str, link: str, horas: int, *,
 
 
 def teste_de_configuracao() -> tuple[str, str, str]:
-    """E-mail curto do `python -m contas.cli email-teste`. Não leva link nem dado de pessoa."""
+    """E-mail curto do `./venv/bin/python -m contas.cli email-teste`. Não leva link nem dado de pessoa."""
     assunto = f"{SISTEMA}: teste de e-mail"
     texto = (f"Este é um teste do envio de e-mail do {SISTEMA}.\n\n"
              "Se você recebeu, está tudo certo. Nenhuma ação é necessária.\n")

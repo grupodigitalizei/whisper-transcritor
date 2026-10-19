@@ -96,6 +96,19 @@ def autenticar(email: str, senha: str, *, ip: str | None = None,
     email = usuarios.normaliza_email(email)
     senha = senha if isinstance(senha, str) else ""
     with _na_vez():
+        # A trava vem PRIMEIRO, antes de qualquer conferência (inclusive a do
+        # tamanho, abaixo): com o e-mail trancado, nada é conferido e nada
+        # conta. Na ordem inversa, uma senha de 257+ caracteres passava pela
+        # trava — voltava 401 "senha incorreta" para quem está trancado e
+        # contava mais uma falha, recomeçando o relógio da soltura: um anônimo
+        # mantinha qualquer conta trancada para sempre.
+        if tentativas.travado(email):
+            # Barrada: não conta e não grava nada (ver contas/tentativas.py).
+            # Nem na auditoria: é tabela que não se apaga por 90 dias, e cada
+            # clique de quem está trancado viraria uma linha lá.
+            tentativas.registrar_barrada(email)
+            raise _erro_trava(email)
+
         # Senha acima do teto nunca foi gravada (senhas.valida recusa), então
         # não há conta para a qual ela possa estar certa. Recusar aqui evita
         # hashear um texto arbitrariamente longo vindo de quem nem tem sessão;
@@ -103,15 +116,8 @@ def autenticar(email: str, senha: str, *, ip: str | None = None,
         # trava como qualquer senha errada (no GC também conta).
         if len(senha) > SENHA_MAX:
             senhas.gastar_custo("")
-            _falhou(email, None, ip, user_agent)
+            _falhou(email, usuarios.linha_por_email(email), ip, user_agent)
             raise ContaErro(_GENERICO, 401)
-
-        if tentativas.travado(email):
-            # Barrada: registra sem contar (ver contas/tentativas.py). Não vai
-            # para a auditoria: é tabela que não se apaga por 90 dias, e cada
-            # clique de quem está trancado viraria uma linha lá.
-            tentativas.registrar_barrada(email)
-            raise _erro_trava(email)
 
         linha = usuarios.linha_por_email(email)
         if linha is None or not linha["senha_hash"] or not linha["ativo"]:
@@ -148,7 +154,8 @@ def _falhou(email: str, linha, ip, user_agent) -> None:
     tentativas.purgar_se_preciso()
 
 
-def conferir_senha_atual(usuario: Usuario, senha: str) -> None:
+def conferir_senha_atual(usuario: Usuario, senha: str, *, acao: str = "",
+                         ip: str | None = None, user_agent: str | None = None) -> None:
     """Pede a senha de novo antes de uma operação que decide o acesso.
 
     Ligar/desligar 2FA, gerar códigos novos, trocar a senha, admin desligar o
@@ -156,6 +163,11 @@ def conferir_senha_atual(usuario: Usuario, senha: str) -> None:
     não pode fazer nada disso sem saber a senha. A senha errada conta na MESMA
     trava do login (GC) — senão esta tela viraria um oráculo de força bruta
     sem teto para quem tem uma sessão roubada.
+
+    E deixa linha na auditoria (GC `_confere_senha`): `tentativas_login` some
+    em um dia e não aparece em tela nenhuma, então sete senhas erradas para
+    desligar o 2FA de alguém, atrás de uma sessão roubada, não deixavam rastro
+    que o admin pudesse ver. `acao` completa a frase ("… ao confirmar <acao>").
     """
     if not isinstance(senha, str) or not senha:
         raise ContaErro("Digite sua senha para confirmar.", 400)
@@ -166,10 +178,20 @@ def conferir_senha_atual(usuario: Usuario, senha: str) -> None:
             raise _erro_trava(email)
         if len(senha) > SENHA_MAX:
             senhas.gastar_custo("")
-            tentativas.registrar_falha(email)
+            _falhou_confirmacao(usuario, acao, ip, user_agent)
             raise ContaErro("Senha incorreta.", 403)
         linha = usuarios.linha_por_email(email)
         hash_gravado = linha["senha_hash"] if linha is not None else None
         if not senhas.confere(hash_gravado, senha):
-            tentativas.registrar_falha(email)
+            _falhou_confirmacao(usuario, acao, ip, user_agent)
             raise ContaErro("Senha incorreta.", 403)
+
+
+def _falhou_confirmacao(usuario: Usuario, acao: str, ip, user_agent) -> None:
+    """Falha na trava + linha de auditoria, num COMMIT só (como `_falhou`)."""
+    texto = "Senha incorreta ao confirmar " + (acao or "uma operação da conta")
+    with db.write():
+        tentativas.registrar_falha(usuario.email)
+        auditoria.registrar("Acesso", texto, ator=usuario, alvo_id=usuario.id,
+                            ip=ip, user_agent=user_agent)
+    tentativas.purgar_se_preciso()

@@ -38,6 +38,7 @@ import uuid
 from dataclasses import dataclass
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
 import contas
 
@@ -59,6 +60,12 @@ class Resultado:
     ok: bool
     id: str | None = None
     motivo: str | None = None
+    # ok=False, mas o Resend pode ter aceitado o pedido: timeout de leitura (o
+    # pedido chegou, a resposta não) ou 409 de pedido igual em andamento (a
+    # tentativa anterior, com a mesma Idempotency-Key, ainda está sendo
+    # processada). Quem cria link não pode descartá-lo: o e-mail com ele pode
+    # estar na caixa da pessoa.
+    incerto: bool = False
 
 
 def _pausa(segundos: float) -> None:
@@ -140,8 +147,15 @@ def _motivo_http(status: int, nome: str | None, msg: str | None) -> str:
         return "O Resend limitou o ritmo de envios (muitos pedidos seguidos)."
     if status >= 500:
         return "O Resend está fora do ar neste momento."
-    if status == 401 or nome in ("missing_api_key", "restricted_api_key",
-                                 "suspended_api_key", "invalid_permission"):
+    # A chave inválida não tem status nem nome únicos: a doc de erros do Resend
+    # (out/2026) dá `validation_error` 400 com a mensagem "API key is invalid"
+    # para ela, e versões anteriores da doc/SDK usam `invalid_api_key` (400,
+    # 401 ou 403). A mensagem só é PROCURADA, nunca copiada (ver acima).
+    if (status == 401
+            or nome in ("missing_api_key", "invalid_api_key", "restricted_api_key",
+                        "suspended_api_key", "invalid_permission")
+            or (status in (400, 403) and "api key" in trecho
+                and ("invalid" in trecho or "not active" in trecho))):
         return "O Resend recusou a chave de envio (inválida, sem permissão ou suspensa)."
     if status == 403 and "not verified" in trecho:
         return "O Resend recusou: o domínio do remetente não está verificado."
@@ -154,6 +168,21 @@ def _motivo_http(status: int, nome: str | None, msg: str | None) -> str:
         return "O Resend já tinha um pedido igual em andamento; o e-mail pode ter saído."
     detalhe = f" ({nome})" if nome else ""
     return f"O Resend recusou o pedido, HTTP {status}{detalhe}."
+
+
+def _nao_conectou(exc: Exception) -> bool:
+    """O `ConnectionError` é de antes de abrir a conexão (DNS, recusada)?
+
+    Só aí dá para afirmar que o pedido NÃO saiu daqui. O resto — "Connection
+    aborted" / RemoteDisconnected, reset no meio — acontece com o corpo já
+    enviado, e o e-mail pode ter saído: descartar o link nesse caso mandava à
+    pessoa um link que responde "inválido ou expirado".
+    """
+    causa = exc.args[0] if getattr(exc, "args", None) else None
+    for alvo in (causa, getattr(causa, "reason", None)):
+        if isinstance(alvo, NewConnectionError):
+            return True
+    return False
 
 
 def _vale_repetir(status: int, nome: str | None) -> bool:
@@ -198,16 +227,38 @@ def enviar(para: str, assunto: str, html: str, texto: str, *,
         return Resultado(False, motivo="Erro interno ao montar o e-mail.")
 
     motivo = "Não foi possível enviar o e-mail."
+    incerto = False
     for tentativa in (1, 2):
         repetir = False
         try:
             resp = requests.post(URL, json=corpo, headers=cabecalhos, timeout=timeout)
-        except requests.Timeout:
-            motivo, repetir = "O Resend não respondeu a tempo.", True
-            log.warning("e-mail: timeout (tentativa %d) para %s", tentativa, mascarar(para))
-        except requests.ConnectionError:
+        except requests.ConnectTimeout:
+            # Não chegou a conectar: o pedido não saiu daqui.
             motivo, repetir = "Não foi possível conectar ao Resend.", True
-            log.warning("e-mail: erro de conexão (tentativa %d) para %s",
+            log.warning("e-mail: timeout ao conectar (tentativa %d) para %s",
+                        tentativa, mascarar(para))
+        except requests.Timeout:
+            # Conectou e mandou; a resposta é que não veio. Pode ter saído.
+            motivo, repetir, incerto = "O Resend não respondeu a tempo.", True, True
+            log.warning("e-mail: timeout (tentativa %d) para %s", tentativa, mascarar(para))
+        except requests.ConnectionError as exc:
+            if _nao_conectou(exc):
+                motivo, repetir = "Não foi possível conectar ao Resend.", True
+                log.warning("e-mail: erro de conexão (tentativa %d) para %s",
+                            tentativa, mascarar(para))
+            else:
+                # Conexão aberta e caída depois (RemoteDisconnected, reset): o
+                # corpo pode ter chegado e o Resend, processado. Pode ter saído.
+                motivo, repetir, incerto = ("A conexão com o Resend caiu no meio do envio.",
+                                            True, True)
+                log.warning("e-mail: conexão caiu no envio (tentativa %d) para %s",
+                            tentativa, mascarar(para))
+        except requests.RequestException:
+            # ChunkedEncodingError, ContentDecodingError e afins: o status JÁ
+            # chegou e a resposta quebrou no meio — quase certo que saiu. Repetir
+            # com a mesma Idempotency-Key é seguro (o Resend devolve o original).
+            motivo, repetir, incerto = "A resposta do Resend chegou quebrada.", True, True
+            log.warning("e-mail: resposta quebrada (tentativa %d) para %s",
                         tentativa, mascarar(para))
         except Exception as exc:                                 # noqa: BLE001
             # Qualquer outra coisa (inclusive um dublê de teste que explode): sem nova
@@ -231,6 +282,8 @@ def enviar(para: str, assunto: str, html: str, texto: str, *,
             nome, msg = _erro_do_corpo(resp)
             motivo = _motivo_http(status, nome, msg)
             repetir = _vale_repetir(status, nome)
+            if status == 409 and nome in (None, "concurrent_idempotent_requests"):
+                incerto = True
             log.warning("e-mail: Resend respondeu %s%s (tentativa %d) para %s",
                         status, f" {nome}" if nome else "", tentativa, mascarar(para))
         if not repetir or tentativa == 2:
@@ -240,4 +293,6 @@ def enviar(para: str, assunto: str, html: str, texto: str, *,
         except Exception:                                        # noqa: BLE001
             pass
 
-    return Resultado(False, motivo=motivo)
+    if incerto and "pode ter saído" not in motivo:
+        motivo = f"{motivo} O e-mail pode ter saído."
+    return Resultado(False, motivo=motivo, incerto=incerto)

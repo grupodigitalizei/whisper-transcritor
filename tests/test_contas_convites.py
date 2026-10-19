@@ -273,3 +273,55 @@ def test_disparar_roda_a_tarefa_em_thread():
     _DISPARAR_REAL(tarefa)
     assert feito.wait(5)
     assert quem[0] is not threading.current_thread() and quem[0].daemon
+
+
+# ── link novo só mata os anteriores se o e-mail sair (revisão, achado 14) ──
+def _vivos(uid):
+    with db.read() as c:
+        return c.execute("SELECT tipo FROM tokens_senha WHERE usuario_id = ? AND usado_em IS NULL",
+                         (uid,)).fetchall()
+
+
+def test_reenvio_com_resend_falhando_nao_mata_o_convite_que_ja_estava_na_caixa(correio):
+    u = _convidado()
+    assert convites.enviar(u).ok is True
+    (bom,) = correio.tokens()
+    correio.status = 401                                  # chave inválida, cota, 5xx…
+    r = convites.enviar(u)
+    assert r.ok is False and "Nada foi perdido" in r.mensagem
+    # O token gerado para o e-mail que não saiu morreu; o que a pessoa tem vale.
+    assert [t["tipo"] for t in _vivos(u.id)] == ["convite"]
+    assert tokens.redefinir_com_token(bom, "senha-do-convidado-1") == u.id
+
+
+def test_recuperacao_que_nao_sai_nao_mata_o_link_entregue_a_mao(correio):
+    # O admin gerou o link no terminal e entregou; um anônimo pede "esqueci"
+    # para o mesmo e-mail com o Resend fora do ar: o link entregue continua.
+    u = usuarios.criar("comsenha@teste.local", "Com Senha", senha="senha-antiga-1234")
+    entregue = tokens.criar(u.id, "recuperacao")
+    correio.status = 500
+    convites.enviar_recuperacao(u)
+    assert len(correio.enviados) >= 1
+    assert tokens.redefinir_com_token(entregue, "senha-nova-12345") == u.id
+
+
+def test_recuperacao_que_sai_nao_mata_o_link_anterior_mas_usar_um_mata_o_outro(correio):
+    # Rodada 3, achado 6: a recuperação é pedida por qualquer anônimo pelo
+    # "esqueci"; mesmo saindo, ela não derruba o link que o admin gerou na CLI
+    # e entregou à mão. Usado qualquer um, os outros morrem.
+    u = usuarios.criar("comsenha2@teste.local", "Com Senha", senha="senha-antiga-1234")
+    antigo = tokens.criar(u.id, "recuperacao")
+    convites.enviar_recuperacao(u)
+    (novo,) = correio.tokens()
+    assert tokens.redefinir_com_token(antigo, "senha-nova-12345") == u.id
+    assert tokens.redefinir_com_token(novo, "senha-nova-67890") is None
+
+
+def test_redefinir_mata_qualquer_outro_link_pendente(correio):
+    # Durante o envio dois links podem valer (o novo nasce sem matar os
+    # outros); usado um deles, o outro não pode trocar a senha de novo.
+    u = _convidado()
+    a = tokens.criar(u.id, "convite", invalidar_anteriores=False)
+    b = tokens.criar(u.id, "convite", invalidar_anteriores=False)
+    assert tokens.redefinir_com_token(a, "senha-do-convidado-1") == u.id
+    assert tokens.redefinir_com_token(b, "senha-do-convidado-2") is None

@@ -20,10 +20,10 @@
         <section class="subs-panel" aria-labelledby="ct-perfil-titulo">
           <h2 class="subs-panel-title" id="ct-perfil-titulo">Perfil</h2>
           <p class="subs-panel-hint">É como você aparece para o administrador e no registro de atividades.</p>
-          <form class="subs-form" id="ct-form-nome" onsubmit="salvarNomeConta(event)" novalidate>
+          <form method="post" class="subs-form" id="ct-form-nome" onsubmit="salvarNomeConta(event)" novalidate>
             <div class="field">
               <label class="field-label" for="ct-nome">Nome</label>
-              <input type="text" id="ct-nome" class="input" maxlength="120" autocomplete="name"
+              <input type="text" id="ct-nome" class="input" maxlength="240" autocomplete="name"
                      aria-describedby="ct-nome-msg" />
             </div>
             <div class="field">
@@ -48,14 +48,14 @@
           <p class="subs-panel-hint">
             Pelo menos 10 caracteres. Trocar a senha encerra as suas outras sessões; este aparelho continua conectado.
           </p>
-          <form class="subs-form" id="ct-form-senha" onsubmit="trocarSenhaConta(event)" novalidate>
+          <form method="post" class="subs-form" id="ct-form-senha" onsubmit="trocarSenhaConta(event)" novalidate>
             <!-- Para o gerenciador de senhas saber de qual conta é a senha nova. -->
             <input type="email" class="ct-usuario-oculto" autocomplete="username" tabindex="-1" aria-hidden="true" style="display:none" />
             <div class="field">
               <label class="field-label" for="ct-senha-atual">Senha atual</label>
               <div class="ct-senha-wrap">
                 <input type="password" id="ct-senha-atual" class="input ct-input-senha" autocomplete="current-password"
-                       autocapitalize="off" spellcheck="false" maxlength="256" />
+                       autocapitalize="off" spellcheck="false" maxlength="1024" />
                 <button type="button" class="login-eye" onclick="alternarSenhaConta(this)" aria-controls="ct-senha-atual" aria-label="Mostrar senha" title="Mostrar senha">
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                 </button>
@@ -65,7 +65,7 @@
               <label class="field-label" for="ct-senha-nova">Senha nova</label>
               <div class="ct-senha-wrap">
                 <input type="password" id="ct-senha-nova" class="input ct-input-senha" autocomplete="new-password"
-                       autocapitalize="off" spellcheck="false" maxlength="256" aria-describedby="ct-senha-nova-hint" />
+                       autocapitalize="off" spellcheck="false" maxlength="1024" aria-describedby="ct-senha-nova-hint" />
                 <button type="button" class="login-eye" onclick="alternarSenhaConta(this)" aria-controls="ct-senha-nova" aria-label="Mostrar senha" title="Mostrar senha">
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                 </button>
@@ -76,7 +76,7 @@
               <label class="field-label" for="ct-senha-repetir">Repita a senha nova</label>
               <div class="ct-senha-wrap">
                 <input type="password" id="ct-senha-repetir" class="input ct-input-senha" autocomplete="new-password"
-                       autocapitalize="off" spellcheck="false" maxlength="256" />
+                       autocapitalize="off" spellcheck="false" maxlength="1024" />
                 <button type="button" class="login-eye" onclick="alternarSenhaConta(this)" aria-controls="ct-senha-repetir" aria-label="Mostrar senha" title="Mostrar senha">
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                 </button>
@@ -109,7 +109,7 @@
           <div class="pub-msg ct-msg" id="ct-2fa-msg" role="status" aria-live="polite"></div>
 
           <!-- Etapa: confirmar com a senha (ativar, trocar de aparelho, códigos novos, desativar) -->
-          <form class="ct-etapa" id="ct-2fa-senha" hidden tabindex="-1" onsubmit="confirmarSenha2faConta(event)" novalidate
+          <form method="post" class="ct-etapa" id="ct-2fa-senha" hidden tabindex="-1" onsubmit="confirmarSenha2faConta(event)" novalidate
                 aria-labelledby="ct-2fa-senha-titulo" aria-describedby="ct-2fa-senha-desc">
             <h3 class="ct-etapa-titulo" id="ct-2fa-senha-titulo"></h3>
             <p class="ct-etapa-desc" id="ct-2fa-senha-desc"></p>
@@ -119,7 +119,7 @@
                 <label class="field-label" for="ct-2fa-senha-campo">Sua senha</label>
                 <div class="ct-senha-wrap">
                   <input type="password" id="ct-2fa-senha-campo" class="input ct-input-senha" autocomplete="current-password"
-                         autocapitalize="off" spellcheck="false" maxlength="256" aria-describedby="ct-2fa-senha-msg" />
+                         autocapitalize="off" spellcheck="false" maxlength="1024" aria-describedby="ct-2fa-senha-msg" />
                   <button type="button" class="login-eye" onclick="alternarSenhaConta(this)" aria-controls="ct-2fa-senha-campo" aria-label="Mostrar senha" title="Mostrar senha">
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                   </button>
@@ -159,7 +159,7 @@
                 </p>
               </div>
             </div>
-            <form class="subs-form" id="ct-2fa-codigo-form" onsubmit="confirmar2faConta(event)" novalidate>
+            <form method="post" class="subs-form" id="ct-2fa-codigo-form" onsubmit="confirmar2faConta(event)" novalidate>
               <div class="field">
                 <label class="field-label" for="ct-2fa-codigo">Código que o aplicativo mostra agora</label>
                 <input type="text" id="ct-2fa-codigo" class="input ct-input-codigo" inputmode="numeric"
@@ -170,7 +170,8 @@
               <small class="field-hint" id="ct-2fa-codigo-hint">
                 A verificação só passa a ser exigida depois que este código for aceito. Se você fechar agora,
                 continua entrando como antes. Ao confirmar, as outras sessões desta conta são encerradas;
-                esta continua aberta.
+                esta continua aberta. Na troca de aparelho, confirmar também gera uma lista nova de códigos
+                de recuperação, e a anterior deixa de valer.
               </small>
               <div class="ct-acoes" style="margin-top:0">
                 <button type="submit" class="btn btn-primary" id="ct-2fa-codigo-btn">Confirmar e ativar</button>
@@ -201,7 +202,7 @@
             <summary>Se você trocar ou perder o telefone</summary>
             <div class="subs-more-body">
               <ul>
-                <li>Trocou de telefone e ainda tem o antigo: use <strong>Trocar de aparelho</strong>. O código do aparelho antigo continua valendo até o novo ser confirmado.</li>
+                <li>Trocou de telefone e ainda tem o antigo: use <strong>Trocar de aparelho</strong>. O código do aparelho antigo continua valendo até o novo ser confirmado; ao confirmar, sai uma lista nova de códigos de recuperação e a antiga deixa de valer.</li>
                 <li>Perdeu o telefone: entre com um código de recuperação e refaça o cadastro nesta tela.</li>
                 <li>Perdeu o telefone e os códigos: fale com o administrador. Não há como recuperar sozinho — é o que impede que um pedido por e-mail derrube a sua verificação.</li>
               </ul>
@@ -219,7 +220,7 @@
             Não reconhece alguma? Encerre e troque a senha.
           </p>
           <div class="pub-msg ct-msg" id="ct-sessoes-msg" role="status" aria-live="polite"></div>
-          <div class="integ-list" id="ct-sessoes-lista" aria-live="polite">
+          <div class="integ-list" id="ct-sessoes-lista">
             <div class="ct-carregando">Carregando…</div>
           </div>
           <div class="ct-acoes">

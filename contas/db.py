@@ -195,14 +195,18 @@ CREATE TRIGGER auditoria_sem_delete_recente BEFORE DELETE ON auditoria
 #                         em andamento — trocar de aparelho não derruba o antigo
 #                         até o novo ser confirmado. `totp_ultimo_contador` é a
 #                         última janela aceita (anti-reuso, GC 009).
-# sessoes / desafios / tokens / codigos: só sha256. Quem lê o banco — um backup, um
-#                         dump — não consegue se passar por ninguém (GC security.py).
+# sessoes / desafios / tokens: só sha256 (256 bits de CSPRNG). Quem lê o banco — um
+#                         backup, um dump — não consegue se passar por ninguém (GC security.py).
+# codigos_recuperacao     HMAC-SHA256 com subchave da chave mestra (`h1:…`): o código
+#                         tem só 32 bits, e sha256 puro sairia do dump por força bruta.
 # tokens_senha            recuperação E convite num mecanismo só (GC 036).
 # convites.envios         JSON com os horários dos envios: o teto por hora é decidido
 #                         dentro da transação, sem tabela extra.
-# tentativas_login.conta  0 = tentativa que a trava já barrou: fica registrada mas
-#                         não conta, senão cada clique de quem está trancado empurra
-#                         a soltura para a frente (lição do GC, texto_trancado).
+# tentativas_login.conta  0 = tentativa que a trava já barrou. Não é mais gravada
+#                         (tentativas.registrar_barrada): não contava — senão cada
+#                         clique de quem está trancado empurrava a soltura (GC,
+#                         texto_trancado) — e ninguém a lia. A coluna fica pelo
+#                         esquema da migração 1.
 # auditoria               somente inserção, garantido pelo BANCO (triggers), não pelo
 #                         código: nem um bug reescreve histórico. Sem FK no ator: a
 #                         linha sobrevive à remoção da conta, com o nome congelado.
@@ -260,29 +264,103 @@ def _split(script: str) -> list[str]:
     return comandos
 
 
+def _versao_mais_nova(conn: sqlite3.Connection, atual: int) -> RuntimeError:
+    # Código mais velho que o banco (voltou uma versão do app): seguir
+    # gravaria com um esquema que este código não conhece.
+    return RuntimeError(
+        f"O banco de contas ({conn.execute('PRAGMA database_list').fetchone()[2]}) "
+        f"está na versão {atual}, mais nova que a deste código ({SCHEMA_VERSION}). "
+        "Atualize o app em vez de voltar a versão.")
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     atual = conn.execute("PRAGMA user_version").fetchone()[0]
     if atual > SCHEMA_VERSION:
-        # Código mais velho que o banco (voltou uma versão do app): seguir
-        # gravaria com um esquema que este código não conhece.
-        raise RuntimeError(
-            f"O banco de contas ({conn.execute('PRAGMA database_list').fetchone()[2]}) "
-            f"está na versão {atual}, mais nova que a deste código ({SCHEMA_VERSION}). "
-            "Atualize o app em vez de voltar a versão.")
-    for versao in range(atual, SCHEMA_VERSION):
+        raise _versao_mais_nova(conn, atual)
+    if atual >= SCHEMA_VERSION:
+        return
+    # FK DESLIGADO durante as migrações, e só religado no fim. Uma migração
+    # que mude coluna ou constraint de `usuarios` segue o padrão de rebuild do
+    # SQLite (CREATE nova / INSERT SELECT / DROP / RENAME); com FK ligado, o
+    # DROP TABLE faz um DELETE implícito que dispara todos os ON DELETE CASCADE
+    # — sessões, módulos, tokens, convites e códigos sumiam sem erro nenhum. O
+    # PRAGMA não tem efeito dentro de transação, por isso vem ANTES do BEGIN.
+    # A integridade continua conferida: `foreign_key_check` antes do COMMIT.
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        _migrar_passos(conn, atual)
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrar_passos(conn: sqlite3.Connection, atual: int) -> None:
+    while atual < SCHEMA_VERSION:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            # A versão é RELIDA depois de pegar a trava de escrita: outro
+            # PROCESSO (o app subindo junto com um `contas.cli criar-admin`) pode
+            # ter migrado entre a leitura de fora e o BEGIN IMMEDIATE. Sem a
+            # releitura, este rodava o CREATE TABLE de novo e estourava "table
+            # usuarios already exists".
+            atual = conn.execute("PRAGMA user_version").fetchone()[0]
+            if atual > SCHEMA_VERSION:
+                raise _versao_mais_nova(conn, atual)
+            if atual == SCHEMA_VERSION:
+                conn.execute("COMMIT")
+                break
             # comando a comando: executescript() faria COMMIT implícito no meio
-            for stmt in _split(MIGRATIONS[versao]):
+            for stmt in _split(MIGRATIONS[atual]):
                 conn.execute(stmt)
             ruins = conn.execute("PRAGMA foreign_key_check").fetchall()
             if ruins:
-                raise RuntimeError(f"migração {versao + 1} deixou referências quebradas: {ruins[:3]}")
-            conn.execute(f"PRAGMA user_version = {versao + 1}")
+                raise RuntimeError(f"migração {atual + 1} deixou referências quebradas: {ruins[:3]}")
+            conn.execute(f"PRAGMA user_version = {atual + 1}")
             conn.execute("COMMIT")
+            atual += 1
         except Exception:
             conn.execute("ROLLBACK")
             raise
+
+
+# `UPDATE … RETURNING` (tokens, 2FA, convites) só existe a partir do SQLite
+# 3.35.0 (março de 2021). Sem esta conferência, um Python ligado a um sqlite de
+# sistema mais velho (Ubuntu 20.04 traz 3.31) criava o banco e o login sem 2FA
+# funcionava — e o 2FA, os convites e a recuperação quebravam com "near
+# RETURNING: syntax error" só na hora de usar.
+SQLITE_MINIMO = (3, 35, 0)
+
+
+def _conferir_sqlite() -> None:
+    versao = tuple(sqlite3.sqlite_version_info)
+    if versao < SQLITE_MINIMO:
+        raise RuntimeError(
+            f"O SQLite deste Python é {sqlite3.sqlite_version}; as contas precisam de "
+            f"{'.'.join(map(str, SQLITE_MINIMO))} ou mais novo (UPDATE … RETURNING). "
+            "Use um Python mais novo (3.10+ de python.org, Homebrew ou do sistema "
+            "Ubuntu 22.04/Debian 12 em diante).")
+
+
+def _modo_wal(conn: sqlite3.Connection) -> None:
+    """`PRAGMA journal_mode = WAL`, com novas tentativas se o banco estiver ocupado.
+
+    Na PRIMEIRA abertura de um arquivo novo por dois processos ao mesmo tempo, a
+    troca de modo de um esbarra no outro e falha NA HORA com "database is
+    locked" — o busy_timeout não vale para este passo. Medido: 6 processos
+    abrindo juntos uma pasta nova, 20 de 120 aberturas caíam aqui.
+    """
+    espera = 0.02
+    fim = time.monotonic() + 10
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                raise
+            if time.monotonic() >= fim:
+                raise
+            time.sleep(espera)
+            espera = min(espera * 2, 0.25)
 
 
 def _proteger(path: str) -> None:
@@ -299,11 +377,12 @@ def _ensure(path: str) -> None:
         # mesmo caminho faria o cache dizer "pronto" para um banco vazio.
         if path in _ready and os.path.exists(path):
             return
+        _conferir_sqlite()
         with _write_lock:
             _criar_arquivo(path)
             conn = _open(path)
             try:
-                conn.execute("PRAGMA journal_mode = WAL")
+                _modo_wal(conn)
                 _migrate(conn)
             finally:
                 conn.close()

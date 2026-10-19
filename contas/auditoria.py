@@ -15,6 +15,7 @@ nome depois, o histórico continua legível ("Maria criou a conta de…" não vi
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import time
 
@@ -32,6 +33,25 @@ _UA_MAX = 300
 _IP_MAX = 100
 LIMITE_MAX = 500
 RETENCAO_DIAS = 90      # o mesmo prazo do trigger auditoria_sem_delete_recente
+
+
+# IP e navegador da requisição HTTP em curso (o middleware do whisper-app põe
+# e tira). Como no GC (audit.record com has_request_context): toda linha gravada
+# DENTRO de uma requisição sai com o IP e o user agent dela, mesmo quando quem
+# grava (usuarios.criar/atualizar/remover, modulos.definir, convites.enviar)
+# não recebeu esses dados. Fora de requisição (CLI, thread do "esqueci") o
+# valor é None e nada muda. Valor passado explicitamente vence.
+_requisicao: "contextvars.ContextVar[tuple[str | None, str | None] | None]" = \
+    contextvars.ContextVar("contas_auditoria_requisicao", default=None)
+
+
+def na_requisicao(ip: "str | None", user_agent: "str | None"):
+    """Marca o IP/UA da requisição em curso. Devolve o token para `fim_da_requisicao`."""
+    return _requisicao.set((ip or None, user_agent or None))
+
+
+def fim_da_requisicao(token) -> None:
+    _requisicao.reset(token)
 
 
 def _nome_do_ator(ator) -> tuple[int | None, str | None]:
@@ -64,6 +84,12 @@ def registrar(tipo: str, texto: str, *, ator=None, alvo_id: int | None = None,
         raise ValueError(f"tipo de auditoria desconhecido: {tipo!r}")
     texto = str(texto or "")[:TEXTO_MAX]
     ator_id, ator_nome = _nome_do_ator(ator)
+    contexto = _requisicao.get()
+    if contexto is not None:
+        if ip is None:
+            ip = contexto[0]
+        if user_agent is None:
+            user_agent = contexto[1]
     try:
         with db.write() as c:
             c.execute(

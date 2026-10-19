@@ -28,6 +28,10 @@ let _contaOcupado = false;
 
 const _CONTA_SENHA_MIN = 10;
 const _CONTA_SENHA_MAX = 256;
+// Tamanho em pontos de código — o que o Python conta em len() —, não em
+// unidades UTF-16 (`.length`): um emoji vale 1 lá e 2 aqui. Mesmo critério do
+// auth.js; sem isso, 5 emojis "passavam" do mínimo de 10 nesta tela.
+const _contaTamanho = (s) => Array.from(s || '').length;
 
 // O que a pessoa lê antes de digitar a senha é a única chance de perceber que
 // escolheu o botão errado — por isso um texto por ação, e não um genérico.
@@ -42,8 +46,9 @@ const _CONTA_PEDIDOS = {
   recadastrar: {
     titulo: 'Trocar de aparelho',
     descricao: 'Você vai cadastrar a conta em outro aplicativo; o código do aparelho atual continua valendo '
-      + 'até o novo ser confirmado. A senha é pedida de novo de propósito: uma sessão aberta e esquecida '
-      + 'não pode bastar para apontar a conta para outro telefone.',
+      + 'até o novo ser confirmado. Ao confirmar, sai uma lista nova de códigos de recuperação e a atual '
+      + 'deixa de valer — inclusive a que você imprimiu ou guardou. A senha é pedida de novo de propósito: '
+      + 'uma sessão aberta e esquecida não pode bastar para apontar a conta para outro telefone.',
     botao: 'Continuar',
   },
   novos: {
@@ -223,8 +228,11 @@ async function salvarNomeConta(ev) {
   if (_contaOcupado) return;
   const campo = _contaEl('ct-nome');
   const nome = (campo.value || '').trim();
-  if (nome.length > 120) {
-    _contaMsg('ct-nome-msg', `O nome passou do limite: ${nome.length} caracteres, o máximo é 120.`, 'error');
+  // Conta em pontos de código, como o servidor (len() do Python, com os
+  // espaços colapsados): .length conta UTF-16 e um emoji valia 2.
+  const tamNome = _contaTamanho(nome.split(/\s+/).filter(Boolean).join(' '));
+  if (tamNome > 120) {
+    _contaMsg('ct-nome-msg', `O nome passou do limite: ${tamNome} caracteres, o máximo é 120.`, 'error');
     campo.focus();
     return;
   }
@@ -253,9 +261,10 @@ async function trocarSenhaConta(ev) {
   // Sem trim(): espaço na ponta faz parte da senha (o servidor também não apara).
   const erro = (texto, campo) => { _contaMsg('ct-senha-msg', texto, 'error'); campo.focus(); };
   if (!atual.value) return erro('Digite sua senha atual.', atual);
-  if (nova.value.length < _CONTA_SENHA_MIN) return erro('A senha nova precisa ter pelo menos 10 caracteres.', nova);
-  if (nova.value.length > _CONTA_SENHA_MAX) {
-    return erro(`A senha passou do limite: ${nova.value.length} caracteres, o máximo é 256.`, nova);
+  const tam = _contaTamanho(nova.value);
+  if (tam < _CONTA_SENHA_MIN) return erro('A senha nova precisa ter pelo menos 10 caracteres.', nova);
+  if (tam > _CONTA_SENHA_MAX) {
+    return erro(`A senha passou do limite: ${tam} caracteres, o máximo é 256.`, nova);
   }
   if (nova.value !== rep.value) return erro('As duas senhas novas não são iguais. Digite a mesma nos dois campos.', rep);
 
@@ -270,7 +279,7 @@ async function trocarSenhaConta(ev) {
   }
   atual.value = ''; nova.value = ''; rep.value = '';
   _contaOcultarSenhas(_contaEl('ct-form-senha'));
-  _contaMsg('ct-senha-msg', 'Senha trocada. As outras sessões desta conta foram encerradas; este aparelho continua conectado.', 'ok');
+  _contaMsg('ct-senha-msg', 'Senha trocada. As outras sessões desta conta foram encerradas; este aparelho continua conectado (com uma sessão nova).', 'ok');
   _contaRecarregar();
 }
 
@@ -401,7 +410,10 @@ async function confirmarSenha2faConta(ev) {
   } else {
     _contaRender2fa();
     _contaMsg('ct-2fa-msg', 'Verificação em duas etapas desativada. Os códigos de recuperação antigos deixaram de valer.', 'ok');
-    _contaEl('ct-2fa-titulo').focus();
+    // O botão focado sumiu junto com o formulário: sem tabindex, focus() num
+    // h2 não faz nada e o foco caía no <body> (topo da página).
+    const titulo = _contaEl('ct-2fa-titulo');
+    if (titulo) { titulo.setAttribute('tabindex', '-1'); titulo.focus(); }
   }
 }
 
@@ -474,9 +486,12 @@ async function confirmar2faConta(ev) {
   // O estado novo entra ANTES de a tela trocar: sem isso havia um instante com
   // "Desligada" em cima e a lista de códigos embaixo — duas telas se
   // contradizendo justo quando a pessoa precisa confiar no que lê.
+  // Já estava ativa antes de confirmar = troca de aparelho: a lista de códigos
+  // que a pessoa guardou acabou de morrer, e a tela tem de dizer isso.
+  const eraTroca = !!(_conta && _conta.seguranca && _conta.seguranca.totp_ativo);
   if (r.data.seguranca && _conta) _conta.seguranca = r.data.seguranca;
   _contaFecharCadastro();
-  _contaMostrarCodigos(r.data.codigos_recuperacao || [], 'cadastro');
+  _contaMostrarCodigos(r.data.codigos_recuperacao || [], eraTroca ? 'troca' : 'cadastro');
   // Confirmar derruba as outras sessões: a lista de baixo mudou.
   _contaRecarregar();
 }
@@ -502,11 +517,17 @@ function _contaMostrarCodigos(lista, motivo) {
   _contaCodigos = { lista: lista.slice(), motivo };
   _contaEl('ct-2fa-codigos-titulo').textContent = motivo === 'cadastro'
     ? 'Pronto. Agora guarde os códigos de recuperação'
-    : 'Lista nova de códigos de recuperação';
+    : motivo === 'troca'
+      ? 'Aparelho trocado. Guarde os códigos novos'
+      : 'Lista nova de códigos de recuperação';
   _contaEl('ct-2fa-codigos-desc').textContent = motivo === 'cadastro'
     ? 'A verificação está ativa. As outras sessões desta conta foram encerradas. Se for entrar de novo '
       + 'agora, espere o aplicativo trocar de código: o que você acabou de usar não vale duas vezes.'
-    : 'A lista anterior deixou de valer agora. Guarde esta no lugar dela.';
+    : motivo === 'troca'
+      ? 'Agora vale só o aplicativo novo. A lista anterior de códigos de recuperação deixou de valer agora '
+        + '— inclusive a que você imprimiu ou guardou. Guarde esta no lugar dela. As outras sessões desta '
+        + 'conta foram encerradas.'
+      : 'A lista anterior deixou de valer agora. Guarde esta no lugar dela.';
   const ul = _contaEl('ct-2fa-lista');
   ul.innerHTML = '';
   for (const c of lista) {
@@ -614,6 +635,14 @@ async function encerrarSessaoConta(btn) {
   const r = await _contaApi('/api/conta/sessoes/encerrar', { id });
   if (!r.ok) {
     btn.disabled = false;
+    if (r.status === 404) {
+      // A sessão já caiu (expirou, foi encerrada em outra aba ou por "Encerrar
+      // todas as outras" em outro aparelho): relê a lista, senão a linha velha
+      // ficava na tela e cada clique dava o mesmo erro.
+      await _contaRecarregar();
+      _contaMsg('ct-sessoes-msg', 'Essa sessão já tinha sido encerrada. A lista foi atualizada.', 'ok');
+      return;
+    }
     _contaMsg('ct-sessoes-msg', _contaErro(r, 'Não foi possível encerrar a sessão.'), 'error');
     return;
   }
@@ -638,7 +667,11 @@ async function encerrarOutrasSessoesConta() {
   }
   const n = Number(r.data.encerradas || 0);
   _contaMsg('ct-sessoes-msg', n === 1 ? '1 sessão encerrada.' : `${n} sessões encerradas.`, 'ok');
-  _contaRecarregar();
+  await _contaRecarregar();
+  // Sem outras sessões, o próprio botão (que tinha o foco) some: leva o foco
+  // ao título da seção, como encerrarSessaoConta, em vez de deixá-lo no <body>.
+  const titulo = _contaEl('ct-sessoes-titulo');
+  if (titulo) { titulo.setAttribute('tabindex', '-1'); titulo.focus(); }
 }
 
 PAGE_INIT = async () => {

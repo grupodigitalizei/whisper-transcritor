@@ -456,3 +456,63 @@ def test_desafios_purgar(monkeypatch):
     assert df.desafios_purgar() >= 1
     with db.read() as c:
         assert c.execute("SELECT COUNT(*) FROM desafios_2fa").fetchone()[0] == 0
+
+
+# ── rodada 3, achado 4: código do aparelho antigo durante a troca ──────────
+def test_codigo_do_aparelho_antigo_nao_entra_se_a_troca_confirma_no_meio(monkeypatch):
+    """A troca de aparelho é confirmada entre a leitura do segredo e o UPDATE
+    de `confere`: o código conferido contra o segredo ANTIGO não pode entrar,
+    mesmo com o contador do `confirmar` (janela anterior) abaixo do dele."""
+    u = _usuario()
+    velho = _ligado(u)                       # contador gravado: c-1
+    novo = df.iniciar(u.id)
+    original = totp.contador_de
+    disparou = []
+
+    def gancho(segredo, codigo, em=None):
+        r = original(segredo, codigo, em)
+        if segredo == velho and not disparou:
+            disparou.append(1)
+            monkeypatch.setattr(totp, "contador_de", original)
+            assert df.confirmar(u.id, _cod(novo, -1)) is True   # grava c-1 do novo
+        return r
+
+    monkeypatch.setattr(totp, "contador_de", gancho)
+    assert df.confere(u.id, _cod(velho)) is False
+    assert disparou
+    assert cripto.decifrar(_linha(u.id)["totp_segredo"]) == novo
+    assert df.confere(u.id, _cod(novo)) is True          # o aparelho novo entra
+
+
+# ── rodada 3, achado 24: escritas do 2FA não alcançam outra conta ──────────
+def test_desafio_criar_nao_mata_o_desafio_de_outra_conta():
+    a, b = _usuario("desafio-a@teste.local"), _usuario("desafio-b@teste.local")
+    _ligado(a)
+    sb = _ligado(b)
+    desafio_b = df.desafio_criar(b.id)
+    df.desafio_criar(a.id)
+    df.desafio_criar(a.id)
+    assert df.desafio_resolver(desafio_b, _cod(sb))[0].id == b.id
+
+
+def test_desligar_nao_queima_os_codigos_nem_o_2fa_de_outra_conta():
+    a, b = _usuario("desliga-a@teste.local"), _usuario("desliga-b@teste.local")
+    _ligado(a)
+    sb = _ligado(b)
+    df.gerar_codigos(a.id)
+    cb = df.gerar_codigos(b.id)
+    df.desligar(a.id)
+    assert df.codigos_restantes(b.id) == 8
+    assert usuarios.obter(b.id).totp_ativo is True
+    assert cripto.decifrar(_linha(b.id)["totp_segredo"]) == sb
+    assert df.usar_codigo(b.id, cb[0]) is True
+
+
+def test_gerar_codigos_nao_queima_os_de_outra_conta():
+    a, b = _usuario("gera-a@teste.local"), _usuario("gera-b@teste.local")
+    _ligado(a)
+    _ligado(b)
+    cb = df.gerar_codigos(b.id)
+    df.gerar_codigos(a.id)
+    assert df.codigos_restantes(b.id) == 8
+    assert df.usar_codigo(b.id, cb[0]) is True

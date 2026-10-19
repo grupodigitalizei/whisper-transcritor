@@ -19,7 +19,9 @@ Dois tipos de módulo:
 isso `bloqueio()` é chamado pelo middleware em toda requisição e barra PÁGINA
 e API. A exceção conhecida é o módulo `transcricoes`, que não tem prefixo de
 API próprio (as rotas de transcrição servem o botão do topo e outras abas) —
-ele restringe página e menu, e isso está dito no README. Pelo mesmo motivo,
+ele restringe página e menu, e as AÇÕES que mudam o acervo (apagar, renomear,
+pastas, cancelar, reprocessar: `bloqueio_acao`); ler e transcrever pela API
+continuam abertos, e isso está dito no README. Pelo mesmo motivo,
 Biblioteca e Download deixam de fora as rotas que dividem com outras abas
 (baixar o original, abrir os extras, o download simples do botão do topo).
 
@@ -29,6 +31,7 @@ com `_PAGES`.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -214,6 +217,57 @@ def bloqueio(path: str, modulos: frozenset[str], is_admin: bool) -> str | None:
         return None
     if m.so_admin or m.chave not in (modulos or ()):
         return m.chave
+    return None
+
+
+# Ações que MUDAM o acervo pelas rotas que Transcrições e Biblioteca dividem
+# com o resto do app (e por isso não estão em `prefixos_api`). Ler e transcrever
+# continuam abertos — são usados pelo botão "Transcrever" do topo e por outras
+# abas (ver o README). Mas apagar, renomear, mover, criar pasta, cancelar,
+# pausar e reprocessar só a tela de Transcrições (e, em parte, a da Biblioteca)
+# fazem; sem nenhum desses módulos, quem tinha só Carrosséis — ou nada, e caía
+# em Minha conta — apagava pela API o acervo público da equipe, e o
+# DELETE /api/delete/{arquivo}?scope=media fazia o mesmo que o
+# /api/delete-media/ que o módulo Biblioteca barra.
+#
+# Cada item: (métodos, regex do caminho, módulos — basta ter UM deles).
+_ACOES_DO_ACERVO: tuple[tuple[frozenset, "re.Pattern[str]", tuple[str, ...]], ...] = (
+    # Só a tela de Transcrições apaga por aqui (inclusive o original, pelo
+    # "Excluir o quê?" dela) e renomeia.
+    (frozenset({"DELETE"}), re.compile(r"^/api/delete/"), ("transcricoes",)),
+    (frozenset({"POST"}), re.compile(r"^/api/rename/"), ("transcricoes",)),
+    # Criar pasta, mover, cancelar/pausar/retomar e reprocessar: Transcrições
+    # e Biblioteca (biblioteca.js e transcricoes.js usam as duas telas).
+    # Renomear e apagar pasta NÃO entram aqui: são só do administrador
+    # (`_require_admin` em /api/folders/rename e /delete, como no origin/main);
+    # barrar por módulo antes faria a equipe ler "sem acesso ao módulo" e achar
+    # que liberar o módulo resolvia.
+    (frozenset({"POST"}), re.compile(r"^/api/folders/create$"),
+     ("transcricoes", "biblioteca")),
+    (frozenset({"POST"}), re.compile(r"^/api/move-to-folder$"), ("transcricoes", "biblioteca")),
+    (frozenset({"DELETE"}), re.compile(r"^/api/transcribe/[^/]+$"), ("transcricoes", "biblioteca")),
+    (frozenset({"POST"}), re.compile(r"^/api/transcribe/[^/]+/(pause|resume)$"),
+     ("transcricoes", "biblioteca")),
+    (frozenset({"POST"}), re.compile(r"^/api/retry(/|-batch$)"), ("transcricoes", "biblioteca")),
+    # "Transcrever" da Biblioteca: num arquivo que já tem transcrição, refaz com
+    # o modelo/idioma/tarefa que quem chama escolher — é o retry por outro nome.
+    (frozenset({"POST"}), re.compile(r"^/api/transcribe-existing$"), ("transcricoes", "biblioteca")),
+)
+
+
+def bloqueio_acao(metodo: str, path: str, modulos: frozenset[str], is_admin: bool) -> str | None:
+    """Chave do módulo que falta para esta AÇÃO no acervo, ou None.
+
+    Complementa `bloqueio` (que é por prefixo, sem olhar o método) para as
+    rotas divididas entre abas: ver `_ACOES_DO_ACERVO`.
+    """
+    if is_admin or not isinstance(path, str):
+        return None
+    metodo = str(metodo or "").upper()
+    tem = frozenset(modulos or ())
+    for metodos, padrao, precisa in _ACOES_DO_ACERVO:
+        if metodo in metodos and padrao.match(path):
+            return None if any(m in tem for m in precisa) else precisa[0]
     return None
 
 

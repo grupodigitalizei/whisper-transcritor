@@ -18,6 +18,8 @@ Fernet próprio lendo/criando aquele arquivo, sem tocar na chave real do app.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import os
 import threading
@@ -106,3 +108,39 @@ def decifrar(token: str | None) -> str | None:
         log.warning("segredo do 2FA ilegível: a chave mestra (.carousel_secret) mudou desde "
                     "que ele foi gravado, ou o valor foi corrompido.")
     return claro
+
+
+_derivadas: dict = {}
+
+
+def _bytes_da_chave_mestra() -> tuple[str, bytes]:
+    """(caminho, bytes) da chave mestra; cria o arquivo se ainda não existe."""
+    path = _path
+    if path is None:
+        from carousel import secretbox
+        secretbox._fernet()                  # cria a chave (0600) se faltar
+        path = secretbox.key_path()
+    else:
+        _fernet_proprio(path)
+    with open(path, "rb") as fh:
+        return path, fh.read().strip()
+
+
+def chave_derivada(rotulo: str) -> bytes:
+    """Subchave de 32 bytes da chave mestra, para HMAC (nunca a chave em si).
+
+    Para o que precisa só ser CONFERIDO mas tem pouca entropia — os códigos de
+    recuperação (32 bits): um sha256 sem chave sai de um dump do banco por força
+    bruta em minutos. Com HMAC, o dump sozinho não basta: precisa também do
+    arquivo `.carousel_secret` — a mesma exigência do segredo TOTP. Levanta se
+    a chave não puder ser lida (como `cifrar`).
+    """
+    path, chave = _bytes_da_chave_mestra()
+    marca = (path, rotulo, hashlib.sha256(chave).hexdigest())
+    with _lock:
+        sub = _derivadas.get(marca)
+        if sub is None:
+            sub = hmac.new(chave, ("contas:" + rotulo).encode("utf-8"), hashlib.sha256).digest()
+            _derivadas.clear()
+            _derivadas[marca] = sub
+    return sub

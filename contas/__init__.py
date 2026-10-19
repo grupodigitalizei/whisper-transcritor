@@ -132,6 +132,60 @@ def config() -> Config:
     )
 
 
+# ── Hosts aceitos no cabeçalho Host ─────────────────────────────────────────
+# A regra mora aqui (e não só no whisper-app) para a CLI poder conferir o
+# PUBLIC_URL com a MESMA regra do porteiro: um link de convite ou de recuperação
+# cujo host o porteiro recusa (421) é um e-mail que saiu e não abre.
+HOSTS_PERMITIDOS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
+SUFIXOS_PERMITIDOS = (".ts.net",)
+
+
+def _nome_do_host(host_header: str) -> str:
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):                      # [::1]:7860
+        return host[1:].split("]", 1)[0]
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+
+def host_permitido(host_header: str) -> bool:
+    """O host deste cabeçalho Host passa no porteiro? (loopback, *.ts.net ou
+    WHISPER_ALLOWED_HOSTS). Cabeçalho vazio passa: não é o cenário de DNS
+    rebinding — o navegador sempre manda Host, e no ataque ele é o domínio do
+    atacante."""
+    if not (host_header or "").strip():
+        return True
+    nome = _nome_do_host(host_header)
+    if not nome:
+        return False
+    extras = {h.strip().lower() for h in os.environ.get("WHISPER_ALLOWED_HOSTS", "").split(",")
+              if h.strip()}
+    return (nome in HOSTS_PERMITIDOS or nome in extras
+            or any(nome.endswith(suf) for suf in SUFIXOS_PERMITIDOS))
+
+
+def aviso_public_url() -> "str | None":
+    """Frase de aviso quando o host do PUBLIC_URL não passa no porteiro, senão None.
+
+    Sem isso, um PUBLIC_URL em domínio próprio ou IP da rede local (sem
+    WHISPER_ALLOWED_HOSTS) deixava o e-mail sair e o `email-teste` passar, e o
+    link do convite abria em 421 "Host não permitido." — o admin só descobria
+    quando o convidado reclamava."""
+    from urllib.parse import urlsplit
+    url = config().public_url
+    if not url:
+        return None
+    try:
+        host = urlsplit(url).netloc.rsplit("@", 1)[-1]
+    except ValueError:
+        host = ""
+    if host and host_permitido(host):
+        return None
+    nome = _nome_do_host(host) or url
+    return (f"PUBLIC_URL ({url}) aponta para um host que o servidor recusa (421 \"Host não "
+            f"permitido.\"): os links de convite e de recuperação não vão abrir. Ponha "
+            f"WHISPER_ALLOWED_HOSTS={nome} no .env e reinicie o app.")
+
+
 class ContaErro(Exception):
     """Erro de negócio com frase pronta para a tela.
 

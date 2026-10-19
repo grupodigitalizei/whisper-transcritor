@@ -23,7 +23,9 @@ Regras deste módulo:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import secrets
+from dataclasses import dataclass
 
 from . import ContaErro, config
 from . import auditoria, cripto, db, tentativas, totp, usuarios
@@ -43,7 +45,22 @@ _GENERICO = "Código inválido ou expirado."
 def _sha(valor: str) -> str:
     # Mesma fórmula de `sessoes.sha`; repetida aqui para o 2FA não depender
     # do módulo de sessões só por uma linha.
-    return hashlib.sha256(valor.encode("utf-8")).hexdigest()
+    return hashlib.sha256(valor.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _hash_codigo(normalizado: str) -> str:
+    """Hash de um código de recuperação: HMAC-SHA256 com subchave da chave mestra.
+
+    NÃO é sha256 puro, de propósito. O token de sessão/desafio tem 256 bits e
+    sha256 basta; o código de recuperação tem 32 bits (8 hex), e uma tabela de
+    2^32 sha256 — meia hora num núcleo, segundos numa GPU — quebraria de uma vez
+    os códigos de TODOS os usuários a partir de um dump do banco. Com HMAC, o
+    dump sozinho não basta: é preciso também o `.carousel_secret`, a mesma
+    chave que protege o segredo TOTP. Prefixo `h1:` para um formato futuro
+    conviver com este sem ambiguidade.
+    """
+    chave = cripto.chave_derivada("codigos_recuperacao")
+    return "h1:" + hmac.new(chave, normalizado.encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def _corta(valor: str | None, limite: int) -> str | None:
@@ -193,14 +210,24 @@ def confere(usuario_id: int, codigo: str) -> bool:
     # janela (ou uma mais nova) no meio do caminho, `RETURNING` volta vazio e
     # o código é recusado. Duas tentativas simultâneas com o mesmo código —
     # o atacante e a pessoa, por exemplo — só podem resultar em uma sessão.
+    #
+    # `AND totp_segredo = ?` (o MESMO texto cifrado que acabou de ser
+    # conferido), como em `confirmar`: se a dona confirmou "Trocar de
+    # aparelho" (ou desligou e religou) entre a leitura e este UPDATE, o
+    # código foi conferido contra o segredo ANTIGO — o do telefone roubado,
+    # no caso para o qual a troca existe. O contador gravado pelo `confirmar`
+    # pode ser menor que a janela deste código (tolerância de ±1), então só a
+    # janela não barrava: a sessão do ladrão nascia depois do `girar` e
+    # sobrevivia à troca.
     with db.write() as c:
         gravou = c.execute(
             """UPDATE usuarios SET totp_ultimo_contador = ?
                 WHERE id = ?
                   AND totp_confirmado_em IS NOT NULL
+                  AND totp_segredo = ?
                   AND (totp_ultimo_contador IS NULL OR totp_ultimo_contador < ?)
             RETURNING id""",
-            (contador, usuario_id, contador)).fetchone()
+            (contador, usuario_id, linha["totp_segredo"], contador)).fetchone()
     return bool(gravou)
 
 
@@ -224,8 +251,8 @@ def _normaliza_codigo(codigo: str) -> str:
 def gerar_codigos(usuario_id: int) -> list[str]:
     """Gera códigos novos e devolve em CLARO — única vez que eles existem.
 
-    Guardamos só o hash, como nas sessões: um dump do banco não permite
-    entrar. Gerar de novo invalida os anteriores, porque a lista impressa
+    Guardamos só o HMAC (`_hash_codigo`): um dump do banco, sem o arquivo
+    da chave mestra, não permite entrar. Gerar de novo invalida os anteriores, porque a lista impressa
     antiga deixou de valer no instante em que a nova foi criada.
 
     Tudo numa transação: se a geração morrer no meio, a pessoa não fica com
@@ -257,7 +284,7 @@ def gerar_codigos(usuario_id: int) -> list[str]:
                    ON CONFLICT (usuario_id, codigo_hash)
                    DO UPDATE SET usado_em = NULL, criado_em = excluded.criado_em
                    RETURNING id""",
-                (usuario_id, _sha(bruto), agora)).fetchone()
+                (usuario_id, _hash_codigo(bruto), agora)).fetchone()
             if linha:
                 vistos.add(bruto)
                 codigos.append(f"{bruto[:4]}-{bruto[4:]}")
@@ -278,7 +305,7 @@ def usar_codigo(usuario_id: int, codigo: str) -> bool:
             """UPDATE codigos_recuperacao SET usado_em = ?
                 WHERE usuario_id = ? AND codigo_hash = ? AND usado_em IS NULL
             RETURNING id""",
-            (db.agora(), usuario_id, _sha(alvo))).fetchone()
+            (db.agora(), usuario_id, _hash_codigo(alvo))).fetchone()
     return bool(linha)
 
 
@@ -325,7 +352,7 @@ def estado(usuario) -> dict:
 # =============================================================================
 
 def desafio_criar(usuario_id: int, *, ip: str | None = None,
-                  user_agent: str | None = None) -> str:
+                  user_agent: str | None = None, desde: "float | None" = None) -> str:
     """Abre o intervalo entre a senha e o código. Devolve o token em claro.
 
     Guardamos só o sha256, como nas sessões e nos tokens de senha: um dump do
@@ -335,10 +362,17 @@ def desafio_criar(usuario_id: int, *, ip: str | None = None,
     quem errasse o código cinco vezes voltaria à tela, digitaria a senha de
     novo e ganharia mais cinco chutes — e mais cinco, sem fim. O teto só vale
     se o desafio anterior morrer.
+
+    `desde`: o instante em que a conferência da senha COMEÇOU (antes do
+    scrypt). Vira o `criado_em` do desafio, que é o que `desafio_resolver`
+    compara com `senha_trocada_em`. Com o instante da criação (depois do
+    scrypt), uma troca de senha feita durante o scrypt ficava "antes" do
+    desafio, e o meio-login com a senha antiga sobrevivia à troca.
     """
     token = secrets.token_urlsafe(32)
     agora = db.agora()
     expira = agora + config().desafio_minutos * 60
+    criado = agora if desde is None else min(agora, float(desde))
     # As duas escritas na MESMA transação, e o índice único parcial
     # (`idx_desafio_um_por_usuario`) garantindo o resto.
     #
@@ -357,7 +391,7 @@ def desafio_criar(usuario_id: int, *, ip: str | None = None,
         c.execute("""INSERT INTO desafios_2fa
                          (token_hash, usuario_id, criado_em, expira_em, ip, user_agent)
                      VALUES (?, ?, ?, ?, ?, ?)""",
-                  (_sha(token), usuario_id, agora, expira,
+                  (_sha(token), usuario_id, criado, expira,
                    _corta(ip, _IP_MAX), _corta(user_agent, _USER_AGENT_MAX)))
     return token
 
@@ -365,6 +399,31 @@ def desafio_criar(usuario_id: int, *, ip: str | None = None,
 def desafio_resolver(token: str, codigo: str, *, ip: str | None = None,
                      user_agent: str | None = None):
     """Segundo passo: devolve `(usuario, por_recuperacao)` ou levanta ContaErro.
+
+    Para abrir a sessão, a rota usa `desafio_resolver_para_sessao`, que devolve
+    também o que `sessoes.abrir` precisa reconferir (ver lá)."""
+    usuario, por_recuperacao, _conta = desafio_resolver_para_sessao(
+        token, codigo, ip=ip, user_agent=user_agent)
+    return usuario, por_recuperacao
+
+
+@dataclass(frozen=True)
+class ContaDoDesafio:
+    """O estado da conta que o desafio conferiu, para `sessoes.abrir` reler.
+
+    O desafio é consumido numa transação e a sessão nasce em outra, depois
+    (com auditoria e contagem de códigos no meio). Uma troca de senha ou de
+    aparelho — com o `girar` dela — ou uma desativação que caia nesse
+    intervalo não acha a sessão do login para derrubar, porque ela ainda não
+    existe. Por isso `abrir` confere, na MESMA transação do INSERT, que a
+    senha não mudou depois de `criado_em` e que o segredo do 2FA é o mesmo."""
+    criado_em: float
+    totp_segredo: str
+
+
+def desafio_resolver_para_sessao(token: str, codigo: str, *, ip: str | None = None,
+                                 user_agent: str | None = None):
+    """Como `desafio_resolver`, devolvendo `(usuario, por_recuperacao, ContaDoDesafio)`.
 
     Aceita o código do aplicativo OU um código de recuperação — a pessoa que
     perdeu o telefone entra pelo papel, e é o mesmo campo na tela.
@@ -394,94 +453,104 @@ def desafio_resolver(token: str, codigo: str, *, ip: str | None = None,
     th = _sha(str(token))
     agora = db.agora()
 
+    # `senha_trocada_em <= d.criado_em`: o desafio é a prova de que a pessoa
+    # acertou a senha — a senha que valia QUANDO ele nasceu. Trocar a senha
+    # (link de redefinição, Minha conta, CLI) é a reação a "alguém sabe a minha
+    # senha"; um desafio aberto com a senha antiga não pode sobreviver a isso.
+    # As trocas já matam os desafios pendentes na mesma transação
+    # (`tokens.redefinir_com_token`, `usuarios.definir_senha`); a condição fica
+    # aqui também, para um caminho novo de troca que esqueça de matá-los.
     with db.read() as c:
         linha = c.execute(
-            """SELECT u.* FROM desafios_2fa d
+            """SELECT u.*, d.criado_em AS d_criado_em FROM desafios_2fa d
                  JOIN usuarios u ON u.id = d.usuario_id
                 WHERE d.token_hash = ?
                   AND d.usado_em IS NULL
                   AND d.expira_em > ?
-                  AND u.ativo = 1""", (th, agora)).fetchone()
+                  AND u.ativo = 1
+                  AND (u.senha_trocada_em IS NULL OR u.senha_trocada_em <= d.criado_em)""",
+            (th, agora)).fetchone()
     if not linha:
         raise ContaErro(_GENERICO, 401)
     usuario = usuarios.de_linha(linha)
+    conta = ContaDoDesafio(criado_em=float(linha["d_criado_em"]),
+                           totp_segredo=linha["totp_segredo"])
 
-    # A trava por e-mail vale TAMBÉM aqui, não só na abertura do desafio.
+    # Trava por e-mail, teto do desafio e a falha PROVISÓRIA — tudo decidido
+    # numa transação só (BEGIN IMMEDIATE serializa os escritores).
     #
-    # Sem esta checagem, um desafio aberto antes da trava continuava
-    # conferindo código depois dela: errar 5 no desafio A, entrar de novo
-    # (5 < 8, abre o B) e errar mais 5 dava 10 chutes — os dois últimos com o
-    # e-mail já trancado, conferindo TOTP de verdade. Se um deles acertasse, a
-    # sessão abria durante a trava, contra a regra de contas/tentativas.py
-    # ("trancado inclusive para a senha certa"); o teto efetivo subia de 8
-    # para até 12 chutes por janela.
+    # A trava por e-mail vale TAMBÉM aqui, não só na abertura do desafio: sem
+    # ela, um desafio aberto antes da trava continuava conferindo código
+    # depois dela (errar 5 no desafio A, entrar de novo — 5 < 8, abre o B — e
+    # errar mais 5 dava 10 chutes, os últimos com o e-mail já trancado).
     #
-    # Trancado: registra como barrada (não conta, como no login), mata o
-    # desafio — passada a espera, a pessoa entra de novo pela senha — e diz
-    # quantos minutos faltam.
-    if tentativas.travado(usuario.email):
-        tentativas.registrar_barrada(usuario.email)
-        with db.write() as c:
+    # E ela tem de ser decidida JUNTO com a contagem: lida solta, N pedidos
+    # simultâneos liam "livre" antes de qualquer falha ser gravada e todos
+    # conferiam TOTP de verdade — 7 falhas + 5 em paralelo terminavam com 12
+    # contadas, teto 8. Por isso a falha entra ANTES de conferir
+    # (`tentativas.reservar`) e sai se o código estiver certo.
+    #
+    # O teto do desafio: no GC era SELECT → compara → UPDATE, e oito chutes
+    # simultâneos passavam todos pela comparação. `WHERE tentativas < ?
+    # RETURNING` decide e conta de uma vez; quem não recebe linha de volta já
+    # passou do teto (ou o desafio morreu no meio do caminho — a segunda
+    # consulta, na MESMA transação, separa os dois casos).
+    teto = config().desafio_tentativas
+    trancado = esgotado = False
+    provisoria = None
+    with db.write() as c:
+        if tentativas.travado(usuario.email):
+            # Trancado: barrada (não conta nem grava, como no login), mata
+            # o desafio — passada a espera, a pessoa entra de novo pela senha.
+            trancado = True
+            tentativas.registrar_barrada(usuario.email)
             c.execute("UPDATE desafios_2fa SET usado_em = ? WHERE token_hash = ? AND usado_em IS NULL",
                       (agora, th))
-        espera = tentativas.frase_espera(usuario.email) or "Aguarde alguns minutos e entre novamente."
-        raise ContaErro(f"Muitas tentativas. {espera}", 429,
-                        retry_after=max(1, tentativas.segundos_restantes(usuario.email)))
-
-    # O teto de chutes, decidido e contado num comando só.
-    #
-    # No GC era SELECT → compara → UPDATE, em três idas ao banco: oito chutes
-    # simultâneos liam `tentativas` antes de qualquer incremento, todos
-    # passavam pela comparação, e o contador terminava em 8 com teto 5. Num
-    # espaço de um milhão de códigos, multiplicar chutes por paralelismo é
-    # exatamente o que o teto existe para impedir.
-    #
-    # `WHERE tentativas < ? RETURNING` decide e conta de uma vez: quem não
-    # recebe linha de volta já passou do teto (ou o desafio morreu no meio do
-    # caminho — a segunda consulta, na MESMA transação, separa os dois casos).
-    teto = config().desafio_tentativas
-    esgotado = False
-    with db.write() as c:
-        contou = c.execute(
-            """UPDATE desafios_2fa SET tentativas = tentativas + 1
-                WHERE token_hash = ? AND usado_em IS NULL AND expira_em > ?
-                  AND tentativas < ?
-            RETURNING tentativas""", (th, agora, teto)).fetchone()
-        if not contou:
-            vivo = c.execute(
-                """SELECT 1 FROM desafios_2fa
-                    WHERE token_hash = ? AND usado_em IS NULL AND expira_em > ?""",
-                (th, agora)).fetchone()
-            if vivo:
+        else:
+            contou = c.execute(
+                """UPDATE desafios_2fa SET tentativas = tentativas + 1
+                    WHERE token_hash = ? AND usado_em IS NULL AND expira_em > ?
+                      AND tentativas < ?
+                RETURNING tentativas""", (th, agora, teto)).fetchone()
+            if not contou:
+                vivo = c.execute(
+                    """SELECT 1 FROM desafios_2fa
+                        WHERE token_hash = ? AND usado_em IS NULL AND expira_em > ?""",
+                    (th, agora)).fetchone()
+                if not vivo:
+                    # Desafio usado ou vencido entre a leitura e a escrita.
+                    raise ContaErro(_GENERICO, 401)
                 esgotado = True
                 c.execute("UPDATE desafios_2fa SET usado_em = ? WHERE token_hash = ?",
                           (agora, th))
+                # Este pedido não confere código nenhum — as falhas que
+                # esgotaram o desafio já foram contadas uma a uma. Entra como
+                # "barrada": não conta, sem empurrar a soltura da trava.
+                tentativas.registrar_barrada(usuario.email)
+            else:
+                provisoria = tentativas.reservar(usuario.email)
+
+    if trancado:
+        espera = tentativas.frase_espera(usuario.email) or "Aguarde alguns minutos e entre novamente."
+        raise ContaErro(f"Muitas tentativas. {espera}", 429,
+                        retry_after=max(1, tentativas.segundos_restantes(usuario.email)))
     if esgotado:
-        # Este pedido não conferiu código nenhum — as falhas que esgotaram o
-        # desafio já foram contadas uma a uma. Entra como "barrada" (conta=0),
-        # que fica no registro sem empurrar a soltura da trava.
-        tentativas.registrar_barrada(usuario.email)
         # A saída oferecida tem de ser uma saída ABERTA.
         #
-        # Errar o código conta na MESMA trava por e-mail que a senha usa
-        # (ver abaixo). Então mandar "entre novamente com e-mail e senha"
-        # depois de N falhas pode mandar a pessoa para uma porta que as
-        # próprias falhas trancaram: a senha certa volta 429 e não há mais
-        # nada a fazer na tela. Medido no GC com o teto de fábrica (8 na
-        # trava, 5 no desafio): quem já tinha errado 3 senhas antes de
-        # acertar fecha os 8 no quinto código errado.
+        # Errar o código conta na MESMA trava por e-mail que a senha usa.
+        # Então mandar "entre novamente com e-mail e senha" depois de N falhas
+        # pode mandar a pessoa para uma porta que as próprias falhas trancaram:
+        # a senha certa volta 429 e não há mais nada a fazer na tela. Medido no
+        # GC com o teto de fábrica (8 na trava, 5 no desafio): quem já tinha
+        # errado 3 senhas antes de acertar fecha os 8 no quinto código errado.
         #
         # Quando a senha TAMBÉM está bloqueada, a frase diz quantos minutos
-        # faltam. Quando não está — o caso comum —, a instrução continua
-        # certa e continua sendo dada.
+        # faltam. Quando não está — o caso comum —, a instrução continua certa.
         espera = tentativas.frase_espera(usuario.email)
         if espera:
             raise ContaErro(f"Muitas tentativas. {espera}", 429,
                             retry_after=tentativas.segundos_restantes(usuario.email))
         raise ContaErro("Muitas tentativas. Entre novamente com e-mail e senha.", 429)
-    if not contou:
-        # Desafio usado ou vencido entre a leitura e a escrita.
-        raise ContaErro(_GENERICO, 401)
 
     ok = confere(usuario.id, codigo)
     por_recuperacao = False
@@ -491,31 +560,42 @@ def desafio_resolver(token: str, codigo: str, *, ip: str | None = None,
     if not ok:
         # Achado D-2 do GC: o teto de 5 é por DESAFIO, e nada impede abrir
         # desafios sem fim — (login + 5 chutes), repetido, dava chutes
-        # ilimitados nos seis dígitos para quem já tem a senha. Gravando a
-        # falha na MESMA trava por e-mail que a senha usa, errar o código
-        # conta igual a errar a senha: passado o limite, o próprio login para
-        # de abrir desafio novo.
-        #
-        # A falha e a linha de auditoria vão na MESMA transação: são um fato só
-        # (e a auditoria, aninhada, vira SAVEPOINT — se ela falhar, a falha da
-        # trava continua gravada). Com `ator`: aqui se sabe de quem era o desafio.
-        with db.write():
-            tentativas.registrar_falha(usuario.email)
-            auditoria.registrar("Acesso", "Código de verificação incorreto", ator=usuario,
-                                alvo_id=usuario.id, ip=ip, user_agent=user_agent)
+        # ilimitados nos seis dígitos para quem já tem a senha. A falha (já
+        # gravada, provisória, em `tentativas.reservar`) fica valendo na MESMA
+        # trava por e-mail que a senha usa: errar o código conta igual a errar a
+        # senha, e passado o limite o próprio login para de abrir desafio novo.
+        auditoria.registrar("Acesso", "Código de verificação incorreto", ator=usuario,
+                            alvo_id=usuario.id, ip=ip, user_agent=user_agent)
         raise ContaErro(_GENERICO, 401)
 
-    # Consome o desafio — condicional: dois pedidos simultâneos com códigos
-    # válidos diferentes (o do aplicativo e um do papel, por exemplo) não
-    # abrem duas sessões com o mesmo passe.
+    # Acertou: a falha provisória sai, e o desafio é consumido — condicional:
+    # dois pedidos simultâneos com códigos válidos diferentes (o do aplicativo
+    # e um do papel, por exemplo) não abrem duas sessões com o mesmo passe.
     with db.write() as c:
+        tentativas.anular(provisoria)
         consumiu = c.execute(
             """UPDATE desafios_2fa SET usado_em = ?
                 WHERE token_hash = ? AND usado_em IS NULL
             RETURNING usuario_id""", (db.agora(), th)).fetchone()
     if not consumiu:
         raise ContaErro(_GENERICO, 401)
-    return usuario, por_recuperacao
+    return usuario, por_recuperacao, conta
+
+
+def emails_com_segredo_ilegivel() -> list[str]:
+    """E-mails das contas com 2FA ativo cujo segredo a chave mestra atual não lê.
+
+    Para o aviso de boot. Se o `.carousel_secret` sumiu (apagado, backup
+    restaurado sem arquivos ocultos), o app cria outra chave sem avisar, e com
+    ela morrem o TOTP E os códigos de recuperação (HMAC com subchave da mesma
+    chave): toda conta com 2FA passa a receber "Código inválido ou expirado"
+    sem pista nenhuma. Decifrar o segredo de cada uma é barato e pega os dois
+    casos — chave nova ou chave trocada."""
+    with db.read() as c:
+        linhas = c.execute("SELECT email, totp_segredo FROM usuarios"
+                           " WHERE totp_segredo IS NOT NULL AND totp_confirmado_em IS NOT NULL"
+                           " ORDER BY id").fetchall()
+    return [l["email"] for l in linhas if cripto.decifrar(l["totp_segredo"]) is None]
 
 
 def desafios_purgar() -> int:

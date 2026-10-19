@@ -121,15 +121,26 @@ def test_tentativa_barrada_nao_empurra_a_soltura(monkeypatch):
     cfg = config()
     relogio = _relogio(monkeypatch)
     u = criar_usuario("admin", email="barrada@teste.local", senha=_SENHA)
-    for _ in range(cfg.login_max_tentativas):
-        tentativas.registrar_falha(u.email)
+    # Falhas ESPALHADAS: metade no instante 0, metade 5 min depois. Com todas no
+    # mesmo instante, a janela deslizante soltava a trava no minuto 15 de
+    # qualquer jeito, e o teste passava mesmo se a barrada contasse.
+    metade = cfg.login_max_tentativas // 2
     inicio = relogio["agora"]
+    for _ in range(metade):
+        tentativas.registrar_falha(u.email)
+    relogio["agora"] = inicio + 5 * 60
+    for _ in range(cfg.login_max_tentativas - metade):
+        tentativas.registrar_falha(u.email)
     # Insistência durante a trava: barrada (429), mas não conta como falha nova.
     relogio["agora"] = inicio + (cfg.trava_minutos - 1) * 60
     for _ in range(3):
         assert _login(u.email, "chute-durante-a-trava")[0] == 429
     assert _login(u.email, _SENHA)[0] == 429
-    # A soltura é contada das falhas de verdade, não da última barrada.
+    relogio["agora"] = inicio + cfg.trava_minutos * 60 - 1
+    assert tentativas.travado(u.email)
+    # A soltura é contada das falhas de verdade, não das barradas: saem da janela
+    # as do instante 0 e sobram só as do minuto 5 — abaixo do teto. Se as 4
+    # barradas do minuto 14 contassem, seriam 8 na janela e a trava seguiria.
     relogio["agora"] = inicio + cfg.trava_minutos * 60 + 1
     assert not tentativas.travado(u.email)
     st, _hd, j = _login(u.email, _SENHA)
@@ -278,10 +289,12 @@ def test_host_extra_por_variavel(monkeypatch):
 
 
 def test_cabecalhos_de_seguranca_em_toda_resposta():
-    for path in ("/login", "/api/me"):
+    # As telas de login são mais estritas (DENY + CSP, revisão do login por
+    # contas); o resto do app fica em SAMEORIGIN.
+    for path, frame in (("/login", "DENY"), ("/api/me", "SAMEORIGIN")):
         _st, h, _c = chamar(wa.app, "GET", path)
         assert h.get("x-content-type-options") == "nosniff"
-        assert h.get("x-frame-options") == "SAMEORIGIN"
+        assert h.get("x-frame-options") == frame
 
 
 @pytest.mark.parametrize("nome,esperado", [

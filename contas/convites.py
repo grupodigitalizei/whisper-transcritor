@@ -24,7 +24,8 @@ nem auditoria — ele só existe em variáveis locais daqui até o corpo do e-ma
 Vem da tabela `convites` e é calculado na LEITURA, sem varredor:
 
     nenhum    nunca foi convidada (ou o envio foi reservado e nem chegou a sair)
-    enviado   o último envio saiu e o link ainda está na validade
+    enviado   o último envio saiu (ou PODE ter saído: resposta ambígua do Resend,
+              link mantido) e o link ainda está na validade
     expirado  saiu há mais de `convite_horas` e a pessoa não criou a senha
     falhou    o último envio não saiu (a pessoa ficou sem link novo)
     aceito    a pessoa definiu a senha pelo link (`tokens.redefinir_com_token`)
@@ -55,8 +56,21 @@ log = logging.getLogger("contas.convites")
 
 LIMITE_POR_HORA = 3
 
+# O "esqueci" de um convidado reenvia o próprio convite (ver `_esqueci_em_segundo_plano`
+# em rotas.py). Esse pedido é ANÔNIMO — qualquer um que saiba o e-mail — e por isso
+# tem um teto PRÓPRIO, em memória, separado do `envios` que o botão do admin e a CLI
+# usam: no mesmo teto, 3 pedidos anônimos por hora barravam o "Reenviar convite" do
+# admin para sempre. E como esse reenvio não mata os links anteriores
+# (`manter_anteriores`), ele também para quando a pessoa já tem
+# `LINKS_VIVOS_ESQUECI` convites valendo: a caixa dela já tem esses e-mails.
+LIMITE_ESQUECI_POR_HORA = 3
+LINKS_VIVOS_ESQUECI = 5
+POR_ESQUECI = "esqueci"
+_esqueci_trava = threading.Lock()
+_esqueci_envios: "dict[tuple[str, int], list[float]]" = {}
+
 NAO_CONFIGURADO = ("O e-mail não está configurado neste servidor. Gere o link pelo terminal: "
-                   "python -m contas.cli convite <e-mail>")
+                   "./venv/bin/python -m contas.cli convite <e-mail>")
 TETO = ("Já foram enviados {n} convites para esta pessoa na última hora. "
         "Espere um pouco antes de enviar de novo.")
 
@@ -65,11 +79,17 @@ _ERRO_INTERNO = "Erro interno ao preparar o e-mail."
 
 @dataclass(frozen=True)
 class Envio:
-    """Resultado de `enviar`. `barrado` = o teto recusou; nada foi tentado."""
+    """Resultado de `enviar`. `barrado` = o teto recusou; nada foi tentado.
+
+    `incerto` (com ok=False): o Resend não confirmou nem recusou (timeout de
+    leitura, conexão caída no meio, 409 de pedido em andamento). O link fica
+    valendo e o estado vai para "enviado"; quem mostra o resultado (tela, CLI)
+    não pode dizer "não saiu"."""
     ok: bool
     mensagem: str
     barrado: bool = False
     id: str | None = None
+    incerto: bool = False
 
 
 def configurado() -> bool:
@@ -129,6 +149,25 @@ def estados(ids: Iterable[int]) -> dict[int, dict]:
     return {i: _estado_da_linha(linhas.get(i), agora, horas) for i in lista}
 
 
+def registrar_entrega_manual(usuario_id: int) -> None:
+    """O admin gerou o link de convite no terminal e vai entregá-lo à mão.
+
+    A tela de Usuários lê o estado do convite desta tabela; sem esta linha ela
+    seguia em "Sem senha ainda" (ou "falhou", com o motivo de um envio antigo)
+    com um convite válido já entregue. Não mexe no teto (`envios`): ele conta
+    e-mails, e aqui nenhum saiu.
+    """
+    agora = db.agora()
+    with db.write() as c:
+        c.execute(
+            """INSERT INTO convites (usuario_id, enviado_em, enviado_por, atualizado_em)
+               VALUES (?, ?, 'terminal', ?)
+               ON CONFLICT (usuario_id) DO UPDATE
+                  SET enviado_em = excluded.enviado_em, ultimo_erro = NULL,
+                      enviado_por = 'terminal', atualizado_em = excluded.atualizado_em""",
+            (int(usuario_id), agora, agora))
+
+
 # -------------------------------------------------------------------- teto --
 
 def reservar(usuario_id: int, por: str | None) -> bool:
@@ -164,6 +203,27 @@ def reservar(usuario_id: int, por: str | None) -> bool:
     return linha is not None
 
 
+def _reservar_esqueci(usuario_id: int) -> bool:
+    """Vaga no teto do reenvio pedido pelo "esqueci". False = barrado.
+
+    A chave leva o caminho do banco: cada teste usa um banco próprio, e em
+    produção o caminho é um só."""
+    agora = db.agora()
+    chave = (db.db_path(), int(usuario_id))
+    with _esqueci_trava:
+        for k in list(_esqueci_envios):
+            vivos = [t for t in _esqueci_envios[k] if t > agora - 3600]
+            if vivos:
+                _esqueci_envios[k] = vivos
+            else:
+                del _esqueci_envios[k]
+        lista = _esqueci_envios.setdefault(chave, [])
+        if len(lista) >= LIMITE_ESQUECI_POR_HORA:
+            return False
+        lista.append(agora)
+        return True
+
+
 # ------------------------------------------------------------------- envio --
 
 def _ator(por: str | None):
@@ -181,7 +241,8 @@ def _auditar(tipo: str, frase: str, *, ator=None, alvo_id: int | None = None) ->
         log.error("convites: falha ao gravar a auditoria (%s)", type(exc).__name__)
 
 
-def enviar(usuario, *, por: str | None = None, por_nome: str | None = None) -> Envio:
+def enviar(usuario, *, por: str | None = None, por_nome: str | None = None,
+           manter_anteriores: bool = False) -> Envio:
     """Manda o convite (SÍNCRONO) e registra o resultado. NUNCA levanta.
 
     `usuario`: o `Usuario` convidado. `por`: id de quem pediu (texto) ou "terminal".
@@ -190,39 +251,61 @@ def enviar(usuario, *, por: str | None = None, por_nome: str | None = None) -> E
     A ordem importa (GC): confere a configuração ANTES de criar token (sem e-mail
     nenhum token nasce — criar invalidaria o link que o administrador gerou no
     terminal e entregou à mão), reserva a vaga do teto, cria o token, envia, grava.
+
+    O token novo nasce SEM matar os anteriores e só os mata se o e-mail sair
+    (`_enviar_com_token`): com o Resend recusando (chave inválida, cota, 5xx),
+    o convite que já estava na caixa da pessoa continua valendo.
+
+    `manter_anteriores=True` (o "esqueci" de um convidado, pedido por qualquer
+    anônimo que saiba o e-mail): o convite novo sai SEM matar os anteriores,
+    nem quando o e-mail sai — quem pediu não pode derrubar o link que a pessoa
+    (ou o admin, à mão) já tem.
+
+    `por="esqueci"` (`POR_ESQUECI`): o teto é o próprio do "esqueci"
+    (`_reservar_esqueci`), não o do admin; um envio que falha não marca o
+    convite como "falhou" (o anterior continua valendo); e a auditoria diz que
+    foi o "esqueci a senha", não um admin.
     """
+    pelo_esqueci = por == POR_ESQUECI
     try:
         if not configurado():
             return Envio(False, NAO_CONFIGURADO)
-        if not reservar(usuario.id, por):
+        if pelo_esqueci:
+            if (tokens.contar_links_vivos(usuario.id, "convite") >= LINKS_VIVOS_ESQUECI
+                    or not _reservar_esqueci(usuario.id)):
+                return Envio(False, TETO.format(n=LIMITE_ESQUECI_POR_HORA), barrado=True)
+        elif not reservar(usuario.id, por):
             return Envio(False, TETO.format(n=LIMITE_POR_HORA), barrado=True)
     except Exception as exc:                                     # noqa: BLE001
         log.error("convite: falha ao reservar o envio (%s)", type(exc).__name__)
         return Envio(False, f"O convite não saiu: {_ERRO_INTERNO} Tente de novo mais tarde.")
 
-    try:
-        cfg = contas.config()
-        token = tokens.criar(usuario.id, tipo="convite")
-        exige_2fa = bool(usuario.is_admin and cfg.dois_fatores_admin)
-        assunto, html, texto = email_modelos.convite(
-            usuario.nome, por_nome or "", tokens.link(token, convite=True),
-            cfg.convite_horas, exige_2fa=exige_2fa)
-        r = email_resend.enviar(
-            usuario.email, assunto, html, texto,
-            tags=[{"name": "tipo", "value": "convite"}])
-    except Exception as exc:                                     # noqa: BLE001
-        # Só o NOME da exceção: a mensagem poderia citar o corpo ou o link.
-        log.error("convite: falha ao preparar o e-mail (%s)", type(exc).__name__)
-        r = email_resend.Resultado(False, motivo=_ERRO_INTERNO)
+    cfg = contas.config()
+    exige_2fa = bool(usuario.is_admin and cfg.dois_fatores_admin)
+    r = _enviar_com_token(
+        usuario, "convite", "convite",
+        lambda link: email_modelos.convite(usuario.nome, por_nome or "", link,
+                                           cfg.convite_horas, exige_2fa=exige_2fa),
+        manter_anteriores=manter_anteriores)
 
     agora = db.agora()
     try:
         with db.write() as c:
-            if r.ok:
-                c.execute("UPDATE convites SET enviado_em = ?, ultimo_erro = NULL, "
-                          "atualizado_em = ? WHERE usuario_id = ?",
-                          (agora, agora, usuario.id))
-            else:
+            if r.ok or getattr(r, "incerto", False):
+                # Incerto (timeout depois de mandar, 409): o link fica valendo
+                # e pode estar na caixa da pessoa, então NÃO é "falhou" ("a
+                # pessoa ficou sem link novo"). Conta como enviado agora — é
+                # daqui que o link vale `convite_horas` —; a dúvida vai na
+                # mensagem para o admin e na auditoria.
+                # Upsert: o reenvio do "esqueci" não passa por `reservar`, e o
+                # convite entregue à mão por `tokens.criar` pode não ter linha.
+                c.execute("""INSERT INTO convites (usuario_id, enviado_em, enviado_por, atualizado_em)
+                             VALUES (?, ?, ?, ?)
+                             ON CONFLICT (usuario_id) DO UPDATE
+                                SET enviado_em = excluded.enviado_em, ultimo_erro = NULL,
+                                    atualizado_em = excluded.atualizado_em""",
+                          (usuario.id, agora, por, agora))
+            elif not pelo_esqueci:
                 c.execute("UPDATE convites SET ultimo_erro = ?, atualizado_em = ? "
                           "WHERE usuario_id = ?",
                           (r.motivo, agora, usuario.id))
@@ -234,16 +317,76 @@ def enviar(usuario, *, por: str | None = None, por_nome: str | None = None) -> E
         frase = f"Enviou convite para {usuario.email}"
         mensagem = f"Convite enviado para {usuario.email}."
         log.info("convite enviado para %s (id %s)", email_resend.mascarar(usuario.email), r.id)
+    elif getattr(r, "incerto", False):
+        frase = f"Convite para {usuario.email} pode não ter saído: {r.motivo}"
+        mensagem = (f"Não deu para confirmar o envio do convite: {r.motivo} Se a pessoa "
+                    "recebeu, o link funciona; se não chegar em alguns minutos, reenvie — "
+                    "os links anteriores continuam valendo.")
     else:
         frase = f"Convite para {usuario.email} não saiu: {r.motivo}"
         mensagem = (f"O convite não saiu: {r.motivo} Nada foi perdido: tente de novo mais "
-                    "tarde ou gere o link pelo terminal: python -m contas.cli convite <e-mail>")
+                    "tarde ou gere o link pelo terminal: ./venv/bin/python -m contas.cli convite <e-mail>")
         log.warning("convite NÃO saiu para %s: %s", email_resend.mascarar(usuario.email), r.motivo)
-    _auditar("Admin", frase, ator=_ator(por), alvo_id=usuario.id)
-    return Envio(r.ok, mensagem, id=r.id)
+    if pelo_esqueci:
+        # Quem pediu foi um anônimo pela tela de "esqueci a senha": a linha não
+        # pode dizer "Admin: Enviou convite" sem ator, como se um admin tivesse
+        # mandado. Fica em Acesso, com a própria pessoa como referência.
+        _auditar("Acesso", f"{frase} (reenvio pedido pelo \"esqueci a senha\")",
+                 ator=usuario, alvo_id=usuario.id)
+    else:
+        _auditar("Admin", frase, ator=_ator(por), alvo_id=usuario.id)
+    return Envio(r.ok, mensagem, id=r.id, incerto=bool(getattr(r, "incerto", False)) and not r.ok)
 
 
-def enviar_recuperacao(usuario) -> None:
+def _enviar_com_token(usuario, tipo: str, tag: str, montar, *,
+                      manter_anteriores: bool = False) -> "email_resend.Resultado":
+    """Cria o token, manda o e-mail e só então decide qual link vale. Nunca levanta.
+
+    O token nasce sem invalidar os anteriores (`tokens.criar(...,
+    invalidar_anteriores=False)`). Saiu → `tokens.efetivar` mata os outros (o
+    e-mail mais novo é o que a pessoa vai abrir). Não saiu → `tokens.descartar`
+    joga fora o novo, que ninguém recebeu, e o link que a pessoa já tinha
+    continua valendo. Invalidar antes de enviar, como era, deixava a pessoa sem
+    link nenhum sempre que o Resend recusava — e qualquer anônimo, pelo
+    "esqueci", matava o link que o admin acabara de entregar à mão.
+
+    Isso vale para o envio que FALHA. Quando o pedido vem de qualquer anônimo
+    (o "esqueci", `manter_anteriores=True`), nem o envio que sai mata os
+    anteriores: senão quem soubesse o e-mail derrubava, até 6 vezes por hora,
+    o link de `cli link-recuperacao` que o admin entregou à mão — justamente
+    para quem não está lendo aquela caixa. Os links pendentes morrem sozinhos
+    ao vencer, ou todos juntos quando a pessoa usa qualquer um deles
+    (`tokens.redefinir_com_token`).
+
+    `montar(link)` devolve (assunto, html, texto).
+    """
+    token = None
+    try:
+        token = tokens.criar(usuario.id, tipo=tipo, invalidar_anteriores=False)
+        assunto, html, texto = montar(tokens.link(token, convite=(tipo == "convite")))
+        r = email_resend.enviar(usuario.email, assunto, html, texto,
+                                tags=[{"name": "tipo", "value": tag}])
+    except Exception as exc:                                     # noqa: BLE001
+        # Só o NOME da exceção: a mensagem poderia citar o corpo ou o link.
+        log.error("%s: falha ao preparar o e-mail (%s)", tipo, type(exc).__name__)
+        r = email_resend.Resultado(False, motivo=_ERRO_INTERNO)
+    if token is not None:
+        try:
+            if r.ok:
+                if not manter_anteriores:
+                    tokens.efetivar(usuario.id, token)
+            elif not getattr(r, "incerto", False):
+                tokens.descartar(token)
+            # Incerto (timeout depois de mandar, 409 de pedido em andamento): o
+            # e-mail pode estar na caixa da pessoa com ESTE link. Nem descarta
+            # (seria um link morto no e-mail mais novo) nem efetiva (pode não
+            # ter saído): os dois valem até vencer.
+        except Exception as exc:                                 # noqa: BLE001
+            log.error("%s: falha ao acertar os links pendentes (%s)", tipo, type(exc).__name__)
+    return r
+
+
+def enviar_recuperacao(usuario, *, manter_anteriores: bool = True) -> None:
     """Cria o token de recuperação, manda o e-mail e REGISTRA o resultado. Nunca levanta.
 
     Roda fora da requisição (`disparar`): a resposta de `/api/auth/esqueci` é a mesma
@@ -257,19 +400,20 @@ def enviar_recuperacao(usuario) -> None:
 
     Sem e-mail configurado, nenhum token nasce (criar mataria o link que o
     administrador pode ter gerado no terminal, sem que ninguém recebesse outro).
+    Com e-mail, os links anteriores continuam valendo (`manter_anteriores`,
+    ver `_enviar_com_token`): este envio é pedido por qualquer anônimo.
     """
     try:
         if not configurado():
             log.info("recuperação de senha: e-mail não configurado; gere o link com "
-                     "python -m contas.cli link-recuperacao <e-mail>")
+                     "./venv/bin/python -m contas.cli link-recuperacao <e-mail>")
             return
         cfg = contas.config()
-        token = tokens.criar(usuario.id, tipo="recuperacao")
-        assunto, html, texto = email_modelos.recuperacao_de_senha(
-            usuario.nome, tokens.link(token), cfg.reset_minutos)
-        resultado = email_resend.enviar(
-            usuario.email, assunto, html, texto,
-            tags=[{"name": "tipo", "value": "recuperacao_de_senha"}])
+        resultado = _enviar_com_token(
+            usuario, "recuperacao", "recuperacao_de_senha",
+            lambda link: email_modelos.recuperacao_de_senha(usuario.nome, link,
+                                                            cfg.reset_minutos),
+            manter_anteriores=manter_anteriores)
     except Exception as exc:                                     # noqa: BLE001
         log.error("recuperação de senha: falha ao preparar o e-mail (%s)", type(exc).__name__)
         resultado = email_resend.Resultado(False, motivo=_ERRO_INTERNO)

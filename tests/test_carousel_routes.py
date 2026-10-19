@@ -617,10 +617,20 @@ def test_middleware_fecha_configuracoes_de_ia_para_a_equipe(path, monkeypatch):
 
 @pytest.mark.parametrize("path", ["/api/carousel-share/tok", "/api/carousel-share/tok/assets/a.png",
                                   "/api/carousel-share/tok/copy"])
-def test_middleware_libera_share_para_qualquer_sessao(path, monkeypatch):
+def test_middleware_libera_share_para_quem_tem_o_modulo_carrosseis(path, monkeypatch):
+    """O link compartilhado (/api/carousel-share/*) abre para o admin e para
+    quem tem o módulo Carrosséis — não mais para "qualquer sessão": com os
+    módulos por conta, quem não tem a aba recebe 403 aqui também (de propósito,
+    plano seção 2: o /c/<token> é página do módulo)."""
+    from contas import modulos as contas_modulos
     for role in ("public", "admin"):
-        resp, chegou = _guard(path, role, monkeypatch)
+        resp, chegou = _guard(path, role, monkeypatch, modulos=["carrosseis"])
         assert chegou and resp == "OK", role
+    sem = [m for m in contas_modulos.PADRAO_NOVO_USUARIO if m != "carrosseis"]
+    for mods in ([], sem):
+        resp, chegou = _guard(path, "public", monkeypatch, modulos=mods)
+        assert not chegou and resp.status_code == 403
+        assert "Carrosséis" in json.loads(resp.body)["detail"]
 
 
 @pytest.mark.parametrize("path", ["/api/carousel", "/api/carousel/abcdef012345",

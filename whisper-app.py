@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Whisper Transcritor — FastAPI + HTML frontend"""
 from __future__ import annotations
-import asyncio, hashlib, os, sys, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools
+import asyncio, base64, hashlib, os, sys, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools, shlex
 from urllib.parse import urlparse, quote, urljoin, urlencode
 from html.parser import HTMLParser
 from html import unescape as html_unescape
@@ -71,7 +71,8 @@ import auth            # só os papéis (ROLE_ADMIN/ROLE_PUBLIC) e utilitários 
 import contas
 from contas import db as contas_db, sessoes as contas_sessoes, modulos as contas_modulos, \
                    rotas as contas_rotas, usuarios as contas_usuarios, \
-                   dois_fatores as contas_2fa, convites as contas_convites
+                   dois_fatores as contas_2fa, convites as contas_convites, \
+                   auditoria as contas_auditoria
 import apikeys          # chaves de API (bearer) da API pública v1
 import webhooks         # webhooks da API: assinatura, fila e retentativas
 import carousel                                    # aba Carrosséis (pacote próprio)
@@ -157,27 +158,14 @@ ALLOWED_ORIGIN_HOSTS = {"127.0.0.1:7860", "localhost:7860"}
 # mesmo, porque o CSRF compara Origin com o próprio Host. Vale: loopback, o
 # domínio do Tailscale (*.ts.net, onde o Funnel publica) e o que vier em
 # WHISPER_ALLOWED_HOSTS (lista separada por vírgula) para outro proxy/domínio.
-_ALLOWED_HOSTNAMES = {"127.0.0.1", "localhost", "::1", "testserver"}
-_ALLOWED_HOST_SUFFIXES = (".ts.net",)
+_ALLOWED_HOSTNAMES = contas.HOSTS_PERMITIDOS
+_ALLOWED_HOST_SUFFIXES = contas.SUFIXOS_PERMITIDOS
 
 
 def _host_permitido(host_header: str) -> bool:
-    host = (host_header or "").strip().lower()
-    if not host:
-        # Sem Host (HTTP/1.0, chamadas internas): não é o cenário de DNS
-        # rebinding — o navegador sempre manda Host, e no ataque ele é o domínio
-        # do atacante.
-        return True
-    if host.startswith("["):                      # [::1]:7860
-        nome = host[1:].split("]", 1)[0]
-    else:
-        nome = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
-    if not nome:
-        return False
-    extras = {h.strip().lower() for h in os.environ.get("WHISPER_ALLOWED_HOSTS", "").split(",")
-              if h.strip()}
-    return (nome in _ALLOWED_HOSTNAMES or nome in extras
-            or any(nome.endswith(suf) for suf in _ALLOWED_HOST_SUFFIXES))
+    # A regra mora em `contas.host_permitido`, para a CLI e o aviso de boot
+    # conferirem o PUBLIC_URL contra a MESMA regra do porteiro.
+    return contas.host_permitido(host_header)
 
 # ── Área pública ───────────────────────────────────────────────
 # Cada item de history.json / media.json carrega um campo `visibility`:
@@ -249,6 +237,26 @@ def _role_of(request: Request) -> str:
 def _is_admin(request: Request) -> bool:
     return _role_of(request) == auth.ROLE_ADMIN
 
+def _exigir_modulo(request: Request, chave: str) -> None:
+    """403 se quem chama (não admin) não tem o módulo `chave`.
+
+    Para a decisão que o porteiro não consegue tomar pelo caminho: a mesma rota
+    vale para um módulo ou outro conforme o ITEM (ex.: /api/delete/ de um
+    arquivo que só existe na Biblioteca). A mensagem é a do porteiro."""
+    if _is_admin(request):
+        return
+    if chave in (getattr(request.state, "modulos", None) or frozenset()):
+        return
+    info = contas_modulos.obter(chave)
+    rotulo = info.rotulo if info is not None else chave
+    raise HTTPException(403, f"Você não tem acesso ao módulo {rotulo}.")
+
+def _no_historico(filename: str) -> bool:
+    return any(h.get("file") == filename for h in _load_history())
+
+def _na_midia(filename: str) -> bool:
+    return any(m.get("file") == filename for m in _load_media())
+
 def _require_admin(request: Request) -> None:
     if not _is_admin(request):
         raise HTTPException(403, "Apenas o administrador pode fazer isso.")
@@ -270,7 +278,30 @@ def _require_file_access(filename: str, request: Request) -> None:
     simplesmente não existe — não confirmamos nem a existência do arquivo."""
     if _is_admin(request):
         return
-    if _visibility_for_file(filename) != VIS_PUBLIC:
+    history, media = _load_history(), _load_media()
+    if _visibility_for_file(filename, history, media) != VIS_PUBLIC:
+        raise HTTPException(404, "Arquivo não encontrado")
+    # Resultado (results/<stem>/), extras (<stem>.capa.jpg, .meta.json…) e a
+    # remoção de transcrição são achados pelo STEM, não pelo nome exato. Um
+    # download que trocou de extensão (formato "Original", Google Drive,
+    # imagem, redes sociais) deixa um segundo nome com o mesmo stem — o
+    # provisório, às vezes ainda marcado público. Se QUALQUER entrada com esse
+    # stem for privada, o nome pedido também é: senão o provisório lia e
+    # apagava a transcrição do item que o admin despublicou.
+    #
+    # Fica de fora só a entrada provisória presa em "processando" sem arquivo
+    # no disco (restos de downloads antigos): ela não guarda nada, e contá-la
+    # trancava para a equipe um item que o admin publicou depois.
+    stem = os.path.splitext(filename)[0]
+    for entry in list(history) + list(media):
+        outro = entry.get("file") or ""
+        if outro == filename or os.path.splitext(outro)[0] != stem:
+            continue
+        if _vis_of(entry) == VIS_PUBLIC:
+            continue
+        if (entry.get("status") == "processing"
+                and not os.path.exists(os.path.join(UPLOAD_DIR, outro))):
+            continue
         raise HTTPException(404, "Arquivo não encontrado")
 
 def _atomic_write_json(path: str, data) -> None:
@@ -1377,6 +1408,12 @@ def _remove_media_entry(filename: str) -> None:
         new = [m for m in media if m.get("file") != filename]
         if len(new) != len(media):
             _atomic_write_json(MEDIA_FILE, new)
+    # A marca pendente do nome provisório sai junto: sem catálogo nenhum, era
+    # ela que respondia por esse nome (público) até o restart — e o nome
+    # provisório divide o stem com o final (resultado e extras são achados pelo
+    # stem). Sem marca e sem entrada, o nome cai no privado (fail-closed).
+    with _pending_vis_lock:
+        _pending_vis.pop(filename, None)
 
 def _update_history_status(filename: str, status: str,
                            error: str | None = None, **extra):
@@ -1641,9 +1678,42 @@ def _contas_no_boot() -> None:
     login com contas). O comando impresso não carrega segredo nenhum — a senha
     é digitada no próprio terminal, pela CLI."""
     contas_db.schema_version()
-    if contas_usuarios.contar_admins() == 0:
-        print("Nenhuma conta de administrador. Crie a sua: "
-              "python -m contas.cli criar-admin seu@email")
+
+    def avisar(texto: str) -> None:
+        # flush: com a saída redirecionada para arquivo (nohup, launchd), o
+        # stdout tem buffer de bloco e um aviso curto ficava preso nele até o
+        # processo sair — o dono nunca via o comando de criar-admin nem o aviso
+        # da chave do 2FA no log.
+        print(texto, flush=True)
+
+    aviso_url = contas.aviso_public_url()
+    if aviso_url:
+        avisar("ATENÇÃO: " + aviso_url)
+    try:
+        from contas import dois_fatores as _df
+        ilegiveis = _df.emails_com_segredo_ilegivel()
+    except Exception as exc:   # noqa: BLE001 — o aviso não pode impedir o boot
+        avisar(f"[contas] não deu para conferir a chave do 2FA ({type(exc).__name__})")
+        ilegiveis = []
+    if ilegiveis:
+        cli = f"cd {shlex.quote(SCRIPT_DIR)} && {shlex.quote(sys.executable)} -m contas.cli"
+        avisar("ATENÇÃO: a chave mestra (.whisper_data/.carousel_secret) não é a que cifrou o "
+               f"2FA de {len(ilegiveis)} conta(s) — o arquivo sumiu ou foi trocado. Para elas, o "
+               "código do aplicativo E os códigos de recuperação deixaram de valer. Restaure o "
+               "arquivo do backup e reinicie; ou desligue o 2FA de cada uma "
+               f"({cli} desligar-2fa <e-mail>) para ela cadastrar de novo: "
+               + ", ".join(ilegiveis[:10]) + (" …" if len(ilegiveis) > 10 else ""))
+    if contas_usuarios.contar_admins_que_entram() == 0:
+        # O comando sai com o Python e a pasta DESTE processo: "python" puro
+        # não existe em todo Mac, e o python3 do sistema (LibreSSL) nem tem
+        # hashlib.scrypt. Fora da raiz, `-m contas.cli` não acha o pacote.
+        cli = f"cd {shlex.quote(SCRIPT_DIR)} && {shlex.quote(sys.executable)} -m contas.cli"
+        if contas_usuarios.contar_admins() == 0:
+            avisar(f"Nenhuma conta de administrador. Crie a sua: {cli} criar-admin seu@email")
+        else:
+            avisar("Nenhum administrador consegue entrar: os que existem ainda não criaram a "
+                   f"senha (convite pendente). Defina uma: {cli} definir-senha <e-mail>  "
+                   f"(ou gere um convite novo: {cli} convite <e-mail>)")
 
 
 # Schema/Swagger internos desligados: a equipe (login público) veria o schema de
@@ -1879,6 +1949,8 @@ _BEARER_FORBIDDEN_PREFIXES = ("/api/auth/", "/api/integracoes/", "/api/admin/ia"
                               # Uma chave de API vale como admin — se entrasse aqui,
                               # um script vazado criaria contas e desligaria 2FA.
                               "/api/conta")
+_V1_COOKIE_ESCRITA = ("Pela sessão do navegador, a API v1 só lê. Para criar, alterar ou "
+                      "apagar, use Authorize com uma chave de API (Integrações).")
 _COOKIE_ADMIN_ONLY_PREFIXES = ("/api/v1/", "/api/integracoes/",
                                # Admin > Usuários. As rotas também conferem sozinhas
                                # (e exigem 2FA); aqui é a segunda tranca, por prefixo,
@@ -2045,9 +2117,20 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     # dois chega. O cabeçalho, outro site não consegue pôr. As rotas isentas são as que
     # ainda não têm sessão (entrar, esqueci, redefinir); o Origin continua valendo
     # para elas.
+    # A folga do `girar` (o token velho vale mais alguns segundos depois da
+    # troca de senha/2FA) é só para LEITURA: os pedidos que já estavam no ar
+    # são o auto-sync e o poll, GETs. Escrita com o token girado volta o mesmo
+    # 403 de CSRF — o common.js renova o CSRF e repete com o cookie NOVO, que a
+    # aba já recebeu; a cópia roubada do cookie velho não cria admin nem
+    # derruba a sessão nova ("encerrar todas" poupava justamente o hash velho).
     if (sessao is not None and request.method in ("POST", "PUT", "PATCH", "DELETE")
             and path not in contas_rotas.CSRF_ISENTOS
-            and not _csrf_valido(request, sessao)):
+            and (getattr(sessao, "em_folga", False) or not _csrf_valido(request, sessao))):
+        if path.startswith("/api/v1/"):
+            # A referência interativa (/api/v1/docs) não carrega o common.js, que
+            # é quem põe o X-WT-CSRF: pela sessão do navegador ela só lê. Dizer
+            # "recarregue a página" ali mandava a pessoa repetir o que não resolve.
+            return _guard_error(path, 403, _V1_COOKIE_ESCRITA)
         return _guard_error(path, 403, "Requisição inválida (CSRF). Recarregue a página.")
 
     if sessao is None and not _is_open_path(path):
@@ -2079,7 +2162,8 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     # Caminho que não pertence a módulo nenhum passa daqui; as checagens de
     # admin de cada rota continuam valendo.
     if role == auth.ROLE_PUBLIC:
-        mod = contas_modulos.bloqueio(path, modulos, False)
+        mod = (contas_modulos.bloqueio(path, modulos, False)
+               or contas_modulos.bloqueio_acao(request.method, path, modulos, False))
         if mod:
             if path.startswith("/api/"):
                 info = contas_modulos.obter(mod)
@@ -2096,6 +2180,94 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     if grande is not None:
         return grande
     return await call_next(request)
+
+@app.middleware("http")
+async def _contexto_da_auditoria(request: Request, call_next):
+    """IP e navegador da requisição para TODA linha de auditoria gravada nela.
+
+    Registrado depois do porteiro, então fica por fora dele: vale para as rotas
+    e para o que elas chamam (usuarios.criar/atualizar/remover, modulos.definir,
+    convites.enviar), que não recebem IP/UA. Sem isso, justamente "Removeu a
+    conta de…" e "Desativou a conta de…" saíam sem dizer de onde vieram."""
+    token = contas_auditoria.na_requisicao(contas_rotas.ip_de(request),
+                                           request.headers.get("user-agent") or None)
+    try:
+        return await call_next(request)
+    finally:
+        contas_auditoria.fim_da_requisicao(token)
+
+
+# ── Teto de corpo das rotas de conta (GC SEGURANCA.md §6: 413 antes de ler) ──
+# As rotas de login são anônimas e recebem JSON de poucos bytes. Sem teto, o
+# FastAPI bufferizava e decodificava o corpo INTEIRO antes de o handler cortar o
+# e-mail em 120 caracteres: um POST /api/auth/login de 300 MB, sem cookie nem
+# credencial, levou o processo de 98 MB a 1,3 GB — alguns em paralelo pelo
+# túnel derrubariam a máquina que também roda o Whisper. Aqui o corpo é
+# recusado com 413 pelo Content-Length declarado e, sem ele (chunked), lido com
+# teto: passou do limite, a leitura para ali.
+#
+# Vale para /api/auth/*, as telas abertas e as rotas de Minha conta e de
+# Admin > Usuários (todas de corpo minúsculo). Middleware ASGI puro, registrado
+# DEPOIS do porteiro — logo, por FORA dele: o corpo grande nem chega a custar a
+# consulta de sessão.
+_CORPO_MAX_CONTAS = 64 * 1024
+_PREFIXOS_CORPO_PEQUENO = ("/api/auth/", "/api/conta/", "/api/contas/")
+_METODOS_SEM_CORPO = ("GET", "HEAD", "OPTIONS")
+
+
+def _corpo_pequeno(path: str) -> bool:
+    return (path in contas_rotas.CAMINHOS_ABERTOS or path == "/api/conta"
+            or path.startswith(_PREFIXOS_CORPO_PEQUENO))
+
+
+class _TetoDeCorpo:
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    async def _recusar(scope, receive, send):
+        resp = JSONResponse({"detail": "O pedido é grande demais."}, status_code=413,
+                            headers={"Cache-Control": "no-store", "Connection": "close"})
+        await resp(scope, receive, send)
+
+    async def __call__(self, scope, receive, send):
+        if (scope.get("type") != "http" or scope.get("method") in _METODOS_SEM_CORPO
+                or not _corpo_pequeno(scope.get("path") or "")):
+            return await self.app(scope, receive, send)
+        for nome, valor in scope.get("headers") or ():
+            if nome == b"content-length":
+                try:
+                    declarado = int(valor)
+                except ValueError:
+                    declarado = 0
+                if declarado > _CORPO_MAX_CONTAS:
+                    return await self._recusar(scope, receive, send)
+        partes, total = [], 0
+        while True:
+            msg = await receive()
+            if msg.get("type") == "http.disconnect":
+                return                      # o cliente foi embora: nada a responder
+            corpo = msg.get("body", b"") or b""
+            total += len(corpo)
+            if total > _CORPO_MAX_CONTAS:
+                return await self._recusar(scope, receive, send)
+            partes.append(corpo)
+            if not msg.get("more_body", False):
+                break
+        inteiro = b"".join(partes)
+        entregue = False
+
+        async def de_novo():
+            nonlocal entregue
+            if not entregue:
+                entregue = True
+                return {"type": "http.request", "body": inteiro, "more_body": False}
+            return await receive()
+
+        return await self.app(scope, de_novo, send)
+
+
+app.add_middleware(_TetoDeCorpo)
 
 # Registrado DEPOIS do porteiro de autenticação: no Starlette o último
 # middleware registrado é o mais externo, então estes cabeçalhos valem também
@@ -2236,9 +2408,30 @@ def _conta_do_request(request: Request) -> dict:
     return {"usuario": getattr(request.state, "usuario", None),
             "modulos": getattr(request.state, "modulos", None)}
 
+# Minha conta mostra em claro o segredo TOTP, a URI otpauth:// e os códigos de
+# recuperação; Admin > Usuários administra as contas. As duas ganham a política
+# das telas de login (contas/rotas.py `_csp`), no que o layout permite: ele usa
+# atributos onclick/style em dezenas de lugares, então script/style continuam
+# com 'unsafe-inline'. O que a política fecha aqui é a SAÍDA — connect-src,
+# img-src, form-action e base-uri só na própria origem: um script injetado não
+# manda o segredo para outro host por fetch, imagem ou formulário. E ninguém
+# embute estas telas (frame-ancestors 'none' / DENY), nem o endereço vaza no
+# Referer para fora.
+_CSP_TELAS_DE_CONTA = ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                       "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                       "font-src 'self'; connect-src 'self'; media-src 'self' blob:; "
+                       "object-src 'none'; base-uri 'none'; form-action 'self'; "
+                       "frame-ancestors 'none'")
+_PAGINAS_DE_CONTA = frozenset({"conta", "usuarios"})
+
 def _registrar_pagina(pid: str, rota: str):
     async def _pagina(request: Request):
-        return _render_page(pid, _role_of(request), **_conta_do_request(request))
+        resp = _render_page(pid, _role_of(request), **_conta_do_request(request))
+        if pid in _PAGINAS_DE_CONTA:
+            resp.headers["Content-Security-Policy"] = _CSP_TELAS_DE_CONTA
+            resp.headers["Referrer-Policy"] = "same-origin"
+            resp.headers["X-Frame-Options"] = "DENY"
+        return resp
     _pagina.__name__ = f"pagina_{pid.replace('-', '_')}"
     app.get(rota, response_class=HTMLResponse)(_pagina)
 
@@ -3090,6 +3283,34 @@ _SIDECAR_MIME = {
 }
 
 
+async def _zip_em_thread(montar, zip_path: str):
+    """Monta o ZIP numa thread (como /api/kb/zip), sem parar o laço de eventos.
+    Se a montagem falhar, o ZIP pela metade não fica para trás em DATA_DIR."""
+    try:
+        return await asyncio.to_thread(montar)
+    except BaseException:
+        _safe_remove(zip_path)
+        raise
+
+
+def _so_navegacao_da_casa(request: Request) -> None:
+    """Recusa o GET de download pesado que veio de OUTRO site.
+
+    Os ZIPs por GET (`download-all`, `download-media-full`,
+    `download-with-original`, `kb/zip`) são disparáveis por um link ou um
+    `location.href` de qualquer página: o cookie de sessão é SameSite=Lax e
+    vai junto numa navegação de topo, e o porteiro só confere Origin/CSRF em
+    POST/PUT/PATCH/DELETE. A resposta é um anexo, então a página do atacante
+    continua aberta e pode repetir — cada disparo comprimindo o acervo ou um
+    vídeo de GBs. Aceita `same-origin` (o botão da tela) e `none` (endereço
+    digitado, favorito); navegador sem Sec-Fetch (muito antigo) não manda o
+    cabeçalho e continua sendo atendido, como em /api/auth/csrf.
+    """
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if site and site not in ("same-origin", "none"):
+        raise HTTPException(403, "Download só pela própria tela do app.")
+
+
 @app.get("/api/download-media-full/{filename}")
 async def api_download_media_full(filename: str, request: Request):
     """A mídia + tudo que veio com ela, num ZIP só.
@@ -3098,6 +3319,7 @@ async def api_download_media_full(filename: str, request: Request):
     metadados e a transcrição ficavam de fora, cada um atrás de um caminho
     diferente. Aqui sai o pacote completo do item.
     """
+    _so_navegacao_da_casa(request)
     filename = _safe_filename(filename)
     _require_file_access(filename, request)
     caminho = os.path.join(UPLOAD_DIR, filename)
@@ -3107,20 +3329,27 @@ async def api_download_media_full(filename: str, request: Request):
     exibicao = _original_media_name_for(filename) or filename
     base_exibicao = os.path.splitext(exibicao)[0]
     zip_path = os.path.join(DATA_DIR, f"midia_{uuid.uuid4().hex[:8]}.zip")
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.write(caminho, exibicao)
-        for sc_path, sc_ext in _sidecars_for(filename):
-            zf.write(sc_path, base_exibicao + sc_ext)
-        # A transcrição é do MESMO item — se existe, vai junto. Quem baixa "tudo"
-        # não quer descobrir depois que o texto ficou noutra aba.
-        dir_result = os.path.join(RESULTS_DIR, _result_base(filename))
-        if os.path.isdir(dir_result):
-            _ensure_markdown(filename)
-            base = _result_base(filename)
-            for nome in sorted(os.listdir(dir_result)):
-                if nome.startswith(base):
-                    zf.write(os.path.join(dir_result, nome),
-                             os.path.join("transcricao", base_exibicao + nome[len(base):]))
+
+    # A transcrição é do MESMO item — se existe, vai junto. Quem baixa "tudo"
+    # não quer descobrir depois que o texto ficou noutra aba.
+    dir_result = os.path.join(RESULTS_DIR, _result_base(filename))
+    if os.path.isdir(dir_result):
+        _ensure_markdown(filename)
+
+    # Fora do laço de eventos: comprimir um vídeo de GBs parava o servidor
+    # inteiro (fila, Whisper, todas as abas) até o ZIP ficar pronto.
+    def _montar():
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(caminho, exibicao)
+            for sc_path, sc_ext in _sidecars_for(filename):
+                zf.write(sc_path, base_exibicao + sc_ext)
+            if os.path.isdir(dir_result):
+                base = _result_base(filename)
+                for nome in sorted(os.listdir(dir_result)):
+                    if nome.startswith(base):
+                        zf.write(os.path.join(dir_result, nome),
+                                 os.path.join("transcricao", base_exibicao + nome[len(base):]))
+    await _zip_em_thread(_montar, zip_path)
     return FileResponse(zip_path, filename=f"{base_exibicao}_completo.zip",
                         background=BackgroundTask(_safe_remove, zip_path))
 
@@ -3307,19 +3536,22 @@ async def api_download_media_zip(request: Request, files: str = Form(...),
     # compartilham a mesma legenda/capa. Sem este controle, o mesmo .meta.json
     # entraria duas vezes (como "… (2)"), sugerindo metadados diferentes.
     sidecars_feitos: set[str] = set()
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
-        for fn, path, display in entries:
-            stem_exibicao = os.path.splitext(_unique(display))[0]
-            zf.write(path, stem_exibicao + os.path.splitext(display)[1])
-            if not want_meta:
-                continue
-            for sc_path, sc_ext in _sidecars_for(fn):
-                if sc_path in sidecars_feitos:
+
+    def _montar():
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+            for fn, path, display in entries:
+                stem_exibicao = os.path.splitext(_unique(display))[0]
+                zf.write(path, stem_exibicao + os.path.splitext(display)[1])
+                if not want_meta:
                     continue
-                sidecars_feitos.add(sc_path)
-                # Mesmo nome-base do vídeo + sufixo do sidecar, para que legenda,
-                # métricas e capa fiquem visivelmente atreladas ao arquivo certo.
-                zf.write(sc_path, _unique(stem_exibicao + sc_ext))
+                for sc_path, sc_ext in _sidecars_for(fn):
+                    if sc_path in sidecars_feitos:
+                        continue
+                    sidecars_feitos.add(sc_path)
+                    # Mesmo nome-base do vídeo + sufixo do sidecar, para que legenda,
+                    # métricas e capa fiquem visivelmente atreladas ao arquivo certo.
+                    zf.write(sc_path, _unique(stem_exibicao + sc_ext))
+    await _zip_em_thread(_montar, zip_path)
 
     return FileResponse(zip_path, filename="midias_selecionadas.zip",
                         background=BackgroundTask(_safe_remove, zip_path))
@@ -3594,12 +3826,26 @@ async def api_transcribe_existing(request: Request,
 
         task_id = str(uuid.uuid4())
         nome_exibicao = _original_media_name_for(filename) or filename
-        _set_task(task_id, status="queued", progress=0,
-                  name=nome_exibicao, filename=filename)
+        ja_no_historico = any(h.get("file") == filename for h in _load_history())
+        if not ja_no_historico:
+            # A entrada nova do histórico herda a visibilidade que o arquivo JÁ
+            # tem na Biblioteca. Sem a marca, nascia com o padrão (privado) — e,
+            # como o histórico ganha da mídia em _visibility_for_file, um item
+            # público virava privado inteiro: sumia da equipe e o original
+            # passava a dar 404. A marca é da memória e some no restart, por
+            # isso é posta aqui, a cada pedido.
+            _mark_pending_visibility(filename, _visibility_for_file(filename))
+        # Pasta: só na PRIMEIRA gravação. Para um item que já está no histórico,
+        # "" tirava o item da pasta e qualquer outro valor o movia — e mover é
+        # ação do administrador (/api/move-to-folder). Quem não é admin não
+        # muda a pasta por aqui; vazio preserva a de sempre para todos.
+        pasta = folder or None
+        if ja_no_historico and not _is_admin(request):
+            pasta = None
         # Entra no histórico já como "queued" para aparecer na lista antes de
         # a thread começar — o mesmo que o upload faz.
         _save_to_history(filename, {}, model, status="queued", task_id=task_id,
-                         original_name=_result_base(nome_exibicao), folder=folder,
+                         original_name=_result_base(nome_exibicao), folder=pasta,
                          source="library", task_type=task,
                          filter_fillers=(filter_fillers == "true"))
         _save_media(filename, nome_exibicao, is_transcribed=True, status="queued")
@@ -3803,6 +4049,7 @@ async def api_download_with_original(filename: str, request: Request):
     original audio/video upload — if it's still on disk. Lets the user grab the
     transcription AND the source media in a single download. If the original was
     already cleaned up, the ZIP still contains the transcription files."""
+    _so_navegacao_da_casa(request)
     filename = _safe_filename(filename)
     _require_file_access(filename, request)
     base = _result_base(filename)
@@ -3820,21 +4067,24 @@ async def api_download_with_original(filename: str, request: Request):
 
     zip_name = f"{base}_completo_{uuid.uuid4().hex[:8]}.zip"
     zip_path = os.path.join(DATA_DIR, zip_name)
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        # Transcription files: rename from internal base to the friendly display name
-        for fname in sorted(os.listdir(d)):
-            if fname.startswith(base):
-                suffix = fname[len(base):]              # ".txt", ".srt", "_timestamps.txt", ...
-                zf.write(os.path.join(d, fname), display + suffix)
-        # Original media, only if it's still present inside UPLOAD_DIR
-        upload_path = os.path.join(UPLOAD_DIR, filename)
-        if (os.path.commonpath([os.path.realpath(upload_path), os.path.realpath(UPLOAD_DIR)])
-                == os.path.realpath(UPLOAD_DIR) and os.path.exists(upload_path)):
-            zf.write(upload_path, media_name)
-        # Capa, legendas e metadados que vieram no mesmo download. Levam o
-        # nome-base de exibição, para no ZIP ficar óbvio de qual mídia são.
-        for sc_path, sc_ext in _sidecars_for(filename):
-            zf.write(sc_path, display + sc_ext)
+
+    def _montar():
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            # Transcription files: rename from internal base to the friendly display name
+            for fname in sorted(os.listdir(d)):
+                if fname.startswith(base):
+                    suffix = fname[len(base):]              # ".txt", ".srt", "_timestamps.txt", ...
+                    zf.write(os.path.join(d, fname), display + suffix)
+            # Original media, only if it's still present inside UPLOAD_DIR
+            upload_path = os.path.join(UPLOAD_DIR, filename)
+            if (os.path.commonpath([os.path.realpath(upload_path), os.path.realpath(UPLOAD_DIR)])
+                    == os.path.realpath(UPLOAD_DIR) and os.path.exists(upload_path)):
+                zf.write(upload_path, media_name)
+            # Capa, legendas e metadados que vieram no mesmo download. Levam o
+            # nome-base de exibição, para no ZIP ficar óbvio de qual mídia são.
+            for sc_path, sc_ext in _sidecars_for(filename):
+                zf.write(sc_path, display + sc_ext)
+    await _zip_em_thread(_montar, zip_path)
 
     # Delete the temp ZIP once it's been streamed to the client (finding #4)
     return FileResponse(zip_path, filename=f"{display}_completo.zip",
@@ -3842,6 +4092,7 @@ async def api_download_with_original(filename: str, request: Request):
 
 @app.get("/api/download-all")
 async def api_download_all(request: Request):
+    _so_navegacao_da_casa(request)
     # Unique temp name so concurrent requests don't corrupt each other's ZIP
     # (finding #4); deleted after the response is streamed.
     zip_path = os.path.join(DATA_DIR, f"todas_transcricoes_{uuid.uuid4().hex[:8]}.zip")
@@ -3851,14 +4102,17 @@ async def api_download_all(request: Request):
     allowed_dirs = {_result_base(h.get("file") or "")
                     for h in _scope_entries(_load_history(), _role_of(request))}
     allowed_dirs.discard("")
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for d in os.listdir(RESULTS_DIR):
-            if d not in allowed_dirs:
-                continue
-            full_d = os.path.join(RESULTS_DIR, d)
-            if os.path.isdir(full_d):
-                for fname in os.listdir(full_d):
-                    zf.write(os.path.join(full_d, fname), os.path.join(d, fname))
+
+    def _montar():
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for d in os.listdir(RESULTS_DIR):
+                if d not in allowed_dirs:
+                    continue
+                full_d = os.path.join(RESULTS_DIR, d)
+                if os.path.isdir(full_d):
+                    for fname in os.listdir(full_d):
+                        zf.write(os.path.join(full_d, fname), os.path.join(d, fname))
+    await _zip_em_thread(_montar, zip_path)
     return FileResponse(zip_path, filename="todas_transcricoes.zip",
                         background=BackgroundTask(_safe_remove, zip_path))
 
@@ -3945,26 +4199,30 @@ async def api_download_selected_zip(request: Request, files: str = Form(...),
 
     zip_name = f"transcricoes_selecionadas_{uuid.uuid4().hex[:8]}.zip"
     zip_path = os.path.join(DATA_DIR, zip_name)
-    files_written = 0
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for base, d, display in entries:
-            for fname in os.listdir(d):
-                # Only include files whose suffix (relative to base) matches the
-                # user's chosen formats. e.g. base="abc12345_aula",
-                # fname="abc12345_aula_timestamps.txt" -> suffix="_timestamps.txt".
-                if fname.startswith(base):
-                    suffix = fname[len(base):]
-                    if suffix not in allowed_suffixes:
+    def _montar() -> int:
+        escritos = 0
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for base, d, display in entries:
+                for fname in os.listdir(d):
+                    # Only include files whose suffix (relative to base) matches the
+                    # user's chosen formats. e.g. base="abc12345_aula",
+                    # fname="abc12345_aula_timestamps.txt" -> suffix="_timestamps.txt".
+                    if fname.startswith(base):
+                        suffix = fname[len(base):]
+                        if suffix not in allowed_suffixes:
+                            continue
+                        out_name = _unique_name(display, suffix)
+                    else:
+                        # Unexpected file — skip entirely; we can't safely apply a suffix
                         continue
-                    out_name = _unique_name(display, suffix)
-                else:
-                    # Unexpected file — skip entirely; we can't safely apply a suffix
-                    continue
-                # Flat layout: no enclosing folder in the ZIP
-                zf.write(os.path.join(d, fname), out_name)
-                files_written += 1
+                    # Flat layout: no enclosing folder in the ZIP
+                    zf.write(os.path.join(d, fname), out_name)
+                    escritos += 1
+        return escritos
 
+    files_written = await _zip_em_thread(_montar, zip_path)
     if not files_written:
+        _safe_remove(zip_path)
         raise HTTPException(404, "Nenhum arquivo dos formatos escolhidos foi encontrado")
     return FileResponse(zip_path, filename="transcricoes_selecionadas.zip",
                         background=BackgroundTask(_safe_remove, zip_path))
@@ -3988,6 +4246,12 @@ async def api_delete(filename: str, request: Request, scope: str = "both"):
     _require_file_access(filename, request)
     if scope not in ("both", "transcription", "media"):
         scope = "both"
+    # Item que só existe na Biblioteca (mídia baixada sem transcrever): apagar
+    # o original por aqui é o /api/delete-media/ por outro caminho, e o porteiro
+    # só exige Transcrições nesta rota. A tela de Transcrições só lista itens do
+    # histórico, então quem não tem a Biblioteca não tem por que chegar nele.
+    if scope in ("both", "media") and not _no_historico(filename):
+        _exigir_modulo(request, "biblioteca")
 
     # Excluir um item que uma thread ainda está processando não funcionava: a
     # thread seguia até o fim e _save_to_history RECRIAVA a entrada (ela sempre
@@ -4709,8 +4973,18 @@ def _retry_item_core(filename: str) -> dict:
             fmt_kwargs = {"container": real if real in _VALID_CONTAINERS else "auto"}
         else:
             fmt_kwargs = {"audio_format": real if real in _VALID_AUDIO_FORMATS else "auto"}
+        # Visibilidade, pasta e grupo do item vão junto. Sem isto os caminhos
+        # de rede social e de imagem gravavam o nome final com o padrão
+        # (privado, sem pasta): o "Tentar novamente" da equipe num item público
+        # o escondia dela mesma — e só o admin muda a visibilidade de volta.
+        for chave in ("group", "group_name", "group_index"):
+            if media_entry.get(chave) is not None:
+                fmt_kwargs[chave] = media_entry.get(chave)
         res = _kickoff_download_only(url, media_type, "best",
-                                     existing_filename=filename, **fmt_kwargs)
+                                     existing_filename=filename,
+                                     visibility=_vis_of(media_entry),
+                                     folder=media_entry.get("folder") or "",
+                                     **fmt_kwargs)
         return {"kind": "download", "task_id": res["task_id"]}
 
     raise HTTPException(404, "Item não encontrado em histórico nem em mídia.")
@@ -5285,6 +5559,7 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
 
 
         actual_path = upload_path if os.path.exists(upload_path) else upload_path.replace(f'.{ext}', '') + f'.{ext}'
+        provisorio = filename
         if not os.path.exists(actual_path):
             # Busca pelo stem do FILENAME (não do task_id) — outtmpl foi construído
             # a partir do filename, que num retry é reaproveitado sob um task_id novo.
@@ -5294,6 +5569,15 @@ def _run_download_only(task_id: str, url: str, media_type: str, quality: str,
                     actual_path = os.path.join(UPLOAD_DIR, f)
                     filename = f
                     break
+        if filename != provisorio:
+            # Extensão nativa ("Original": .m4a, .webm…): o nome final nunca foi
+            # marcado, e o _save_media abaixo o gravaria com o padrão (privado),
+            # deixando para trás a entrada provisória em "processando" para
+            # sempre. O nome final herda a visibilidade da provisória (que já
+            # carrega a do request, ou a do item num retry), e a provisória sai
+            # do catálogo — como no caminho de imagem.
+            _mark_pending_visibility(filename, _visibility_for_file(provisorio))
+            _remove_media_entry(provisorio)
 
         # A extensão REAL pode não ser a que pedimos: com container/audio_format
         # "original" não há remux, então o yt-dlp entrega o container nativo do
@@ -5471,15 +5755,27 @@ def _resolve_playlist_urls(url: str) -> tuple[list[str], str | None]:
             urls.append(u)
     return urls[:_ADVANCED_MAX_PLAYLIST_ITEMS], (info or {}).get('title')
 
-@app.get("/api/resolve-playlist")
-async def api_resolve_playlist(url: str):
+class _ResolvePlaylistBody(BaseModel):
+    url: str = Field("", max_length=4096)
+
+
+@app.post("/api/resolve-playlist")
+async def api_resolve_playlist(body: _ResolvePlaylistBody):
     """Deixa a UI mostrar 'N vídeos encontrados' e pedir confirmação antes de
-    disparar vários downloads de uma vez."""
+    disparar vários downloads de uma vez.
+
+    POST, e não GET: a rota faz o servidor buscar na rede uma URL escolhida por
+    quem chama. Como GET, um link em outro site bastava (o cookie Lax vai junto
+    numa navegação de topo): a vítima logada clicava e o servidor ia buscar a
+    URL do atacante, revelando o IP real da máquina. Como POST, passa pelo
+    Origin e pelo X-WT-CSRF do porteiro. E a busca roda numa thread: o yt-dlp
+    é síncrono (socket_timeout 60 x 3 tentativas), e no laço de eventos um
+    alvo lento parava o app inteiro para todo mundo."""
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado.")
-    url = _validate_media_url(url)
+    url = await run_in_threadpool(_validate_media_url, body.url)
     try:
-        urls, playlist_title = _resolve_playlist_urls(url)
+        urls, playlist_title = await run_in_threadpool(_resolve_playlist_urls, url)
     except Exception as e:
         raise HTTPException(400, f"Não foi possível ler a URL: {e}")
     return {
@@ -5917,6 +6213,14 @@ async def api_move_to_folder(request: Request, filename: str = Form(...),
     filename = _safe_filename(filename)
     _require_file_access(filename, request)
     folder   = _validate_folder_name(folder)
+    # O porteiro libera a rota para Transcrições OU Biblioteca; o ITEM decide
+    # (mesma regra de /api/delete e /api/rename): o que só existe na Biblioteca
+    # é da Biblioteca, o que só existe no histórico é de Transcrições.
+    no_hist, na_midia = _no_historico(filename), _na_midia(filename)
+    if na_midia and not no_hist:
+        _exigir_modulo(request, "biblioteca")
+    elif no_hist and not na_midia:
+        _exigir_modulo(request, "transcricoes")
 
     # Auto-create ancestor folders in folders.json so the UI tree keeps them visible
     _ensure_folder_tree(folder)
@@ -5973,6 +6277,9 @@ async def api_rename(filename: str, request: Request, new_name: str = Form(...))
     filename = _safe_filename(filename)
     _require_file_access(filename, request)
     new_name = _validate_display_name(new_name)
+    # Mesmo raciocínio do /api/delete/: item só da Biblioteca é da Biblioteca.
+    if not _no_historico(filename):
+        _exigir_modulo(request, "biblioteca")
 
     updated = False
     with _history_lock:
@@ -6320,6 +6627,9 @@ async def api_kb_set_folder(request: Request, folder: str = Form(...),
 @app.get("/api/kb/zip")
 async def api_kb_zip(request: Request, folder: str):
     """A base de uma pasta (fontes, pendentes e o que a rotina gerou) em ZIP."""
+    # Outro GET que monta um ZIP novo a cada chamada: mesma guarda dos outros
+    # (ver `_so_navegacao_da_casa`).
+    _so_navegacao_da_casa(request)
     _require_admin(request)
     folder = _validate_folder_name(folder)
     if not folder:
@@ -8902,7 +9212,16 @@ def _v1_idem_key(request: Request, header) -> "str | None":
     if not _V1_IDEM_KEY_RE.match(header):
         raise _V1HTTPError(400, "invalid_request",
                            "Idempotency-Key deve ter de 1 a 255 caracteres ASCII visíveis.")
-    return f"{getattr(request.state, 'api_key_id', None) or 'cookie'}:{header}"
+    # Escopo da chave: a chave de API, ou a CONTA da sessão. Antes do login
+    # por pessoa havia um admin só e "cookie" bastava; com várias contas de
+    # admin no mesmo escopo, o admin B recebia o job do admin A (corpo igual)
+    # ou um 409 idempotency_mismatch por um pedido que não era dele.
+    kid = getattr(request.state, "api_key_id", None)
+    if kid:
+        return f"{kid}:{header}"
+    usuario = getattr(request.state, "usuario", None)
+    escopo = f"u{usuario.id}" if usuario is not None else "cookie"
+    return f"{escopo}:{header}"
 
 def _v1_fingerprint(*campos) -> str:
     return hashlib.sha256(json.dumps(campos, ensure_ascii=False, sort_keys=True,
@@ -9259,10 +9578,54 @@ async def v1_openapi():
             routes=v1_router.routes))
     return JSONResponse(_v1_openapi_cache)
 
+# O Swagger UI roda na MESMA origem do app, para o admin: um script de fora
+# ali lê o `wt_csrf` (o cookie não é HttpOnly, de propósito) e age como ele —
+# cria chave de API, convida admin, desliga 2FA. Por isso a versão é EXATA
+# (o padrão do FastAPI, `swagger-ui-dist@5`, pega qualquer 5.x novo publicado
+# no npm), cada arquivo leva o SRI (o navegador recusa um byte diferente) e a
+# página sai com CSP: só esses dois arquivos, o script inline pelo hash e
+# `connect-src 'self'` (nada sai para outro host).
+# Para trocar de versão: pegar os hashes em
+# https://data.jsdelivr.com/v1/packages/npm/swagger-ui-dist@<versão>?structure=flat
+# (campo "hash") e conferir com https://unpkg.com/swagger-ui-dist@<versão>/?meta.
+_SWAGGER_VERSAO = "5.33.3"
+_SWAGGER_JS = f"https://cdn.jsdelivr.net/npm/swagger-ui-dist@{_SWAGGER_VERSAO}/swagger-ui-bundle.js"
+_SWAGGER_CSS = f"https://cdn.jsdelivr.net/npm/swagger-ui-dist@{_SWAGGER_VERSAO}/swagger-ui.css"
+_SWAGGER_SRI = {
+    _SWAGGER_JS: "sha256-OGHsTMjnufqfJQKA2pNQQ25BgTd4goLHU7mirF+3vS8=",
+    _SWAGGER_CSS: "sha256-GsMk99zSfkuThrS9ZCEnHsFH6SKiLAW6JLEVFemqYyE=",
+}
+
+
+def _swagger_html() -> tuple[str, str]:
+    """(html, csp) da referência da API."""
+    html = get_swagger_ui_html(openapi_url="/api/v1/openapi.json",
+                               title="Whisper Transcritor API — Swagger",
+                               swagger_js_url=_SWAGGER_JS, swagger_css_url=_SWAGGER_CSS,
+                               swagger_favicon_url="/static/favicon.svg").body.decode("utf-8")
+    for url, sri in _SWAGGER_SRI.items():
+        alvo = (f'<script src="{url}">' if url.endswith(".js") else f'href="{url}">')
+        if alvo not in html:
+            # O FastAPI mudou o formato do HTML: melhor sem a página do que com
+            # o script de fora rodando sem SRI.
+            raise HTTPException(503, "Referência da API indisponível nesta versão.")
+        html = html.replace(alvo, alvo[:-1] + f' integrity="{sri}" crossorigin="anonymous">')
+    hashes = " ".join(
+        "'sha256-" + base64.b64encode(hashlib.sha256(m.encode("utf-8")).digest()).decode("ascii") + "'"
+        for m in re.findall(r"<script>(.*?)</script>", html, re.S))
+    csp = (f"default-src 'none'; script-src {_SWAGGER_JS} {hashes}; "
+           f"style-src {_SWAGGER_CSS} 'unsafe-inline'; img-src 'self' data:; "
+           "font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+           "form-action 'self'; frame-ancestors 'none'")
+    return html, csp
+
+
 @v1_router.get("/docs", include_in_schema=False)
 async def v1_docs():
-    return get_swagger_ui_html(openapi_url="/api/v1/openapi.json",
-                               title="Whisper Transcritor API — Swagger")
+    html, csp = _swagger_html()
+    return HTMLResponse(html, headers={"Content-Security-Policy": csp,
+                                       "X-Frame-Options": "DENY",
+                                       "Referrer-Policy": "same-origin"})
 
 # ── Integrações: gerenciamento (só sessão de admin) ────────────
 # O middleware já barra bearer (403) e equipe (403) em /api/integracoes/*; o
@@ -9283,6 +9646,19 @@ def _validar_base_publica(url: str) -> str:
             or pu.query or pu.fragment:
         raise ValueError("URL pública deve ser http(s)://host, sem usuário, query ou fragmento.")
     return url
+
+async def _auditar_integracao(request: Request, texto: str) -> None:
+    """Linha de auditoria (tipo Admin) com QUEM fez, para as integrações.
+
+    A chave de API vale como administrador e não morre quando a conta de quem
+    a criou é removida — então o mínimo é ficar escrito quem criou/revogou e
+    quando (Usuários > Auditoria). Nunca o texto da chave nem o segredo.
+    """
+    from contas import auditoria as _aud
+    usuario = getattr(request.state, "usuario", None)
+    await run_in_threadpool(_aud.registrar, "Admin", texto, ator=usuario,
+                            ip=contas_rotas.ip_de(request),
+                            user_agent=request.headers.get("user-agent"))
 
 @app.get("/api/integracoes/info")
 async def api_integracoes_info(request: Request):
@@ -9312,6 +9688,8 @@ async def api_integracoes_chaves_criar(request: Request, name: str = Form(...),
         rec, chave = apikeys.create_key(name, description)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    await _auditar_integracao(request, f"Criou a chave de API \u201c{rec.get('name')}\u201d "
+                                       f"({rec.get('prefix')})")
     return JSONResponse({"key": chave, "record": rec}, headers=_NO_STORE)
 
 @app.post("/api/integracoes/chaves/{kid}/revogar")
@@ -9319,6 +9697,7 @@ async def api_integracoes_chaves_revogar(kid: str, request: Request):
     _require_admin(request)
     if not apikeys.revoke(kid):
         raise HTTPException(404, "Chave não encontrada.")
+    await _auditar_integracao(request, f"Revogou a chave de API {apikeys.KEY_PREFIX}{kid}"[:300])
     return JSONResponse({"ok": True}, headers=_NO_STORE)
 
 @app.get("/api/integracoes/webhook")
@@ -9344,6 +9723,9 @@ async def api_integracoes_webhook_salvar(request: Request):
         cfg = webhooks.set_config(**kw)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    if kw:
+        await _auditar_integracao(request, "Alterou a configuração do webhook ("
+                                  + ", ".join(sorted(kw)) + ")")
     return JSONResponse({**cfg, "insecure_local": _insecure_local_on()}, headers=_NO_STORE)
 
 @app.post("/api/integracoes/webhook/segredo")
@@ -9351,6 +9733,7 @@ async def api_integracoes_webhook_segredo(request: Request):
     """Gera (ou rotaciona) o segredo. Aparece uma única vez, nesta resposta."""
     _require_admin(request)
     segredo = webhooks.rotate_secret()
+    await _auditar_integracao(request, "Gerou um novo segredo do webhook")
     return JSONResponse({"secret": segredo, "hint": webhooks.secret_hint(segredo),
                          **webhooks.public_config()}, headers=_NO_STORE)
 

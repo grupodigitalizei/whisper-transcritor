@@ -26,6 +26,10 @@ _DADOS = os.path.join(_RAIZ, ".whisper_data")
 _REAL = os.path.join(_DADOS, "carousels")
 _REAL_VIDEOS = os.path.join(_DADOS, "videos")
 _REAL_CONTAS = os.path.join(_DADOS, "contas")
+# Arquivos de pastas do acervo: só mudam por ação de quem usa o app, então uma
+# mudança durante a suíte é teste gravando no dado real (ex.: um teste mandando
+# {"folder": "Outra"} sem isolar FOLDERS_FILE punha "Outra" na barra de Pastas).
+_REAIS_PASTAS = (os.path.join(_DADOS, "folders.json"), os.path.join(_DADOS, "public_folders.json"))
 
 
 def _listar(pasta=_REAL):
@@ -54,6 +58,17 @@ def _assinatura(pasta, com_pasta=False):
 
 def _assinatura_videos():
     return _assinatura(_REAL_VIDEOS)
+
+
+def _assinatura_pastas():
+    out = set()
+    for p in _REAIS_PASTAS:
+        try:
+            st = os.stat(p)
+            out.add((os.path.basename(p), st.st_size, st.st_mtime))
+        except OSError:
+            out.add((os.path.basename(p), None, None))
+    return out
 
 
 def _esperar_jobs(timeout=20.0):
@@ -122,6 +137,7 @@ def _dados_reais_intocados():
     antes = _listar()
     antes_videos = _assinatura_videos()
     antes_contas = _assinatura(_REAL_CONTAS, com_pasta=True)
+    antes_pastas = _assinatura_pastas()
     yield
     _esperar_jobs()
     novos = _listar() - antes
@@ -130,3 +146,5 @@ def _dados_reais_intocados():
     assert not mudou, f"a suíte mexeu na pasta real de Vídeos salvos: {sorted(mudou)[:5]}"
     mudou = _assinatura(_REAL_CONTAS, com_pasta=True) ^ antes_contas
     assert not mudou, f"a suíte mexeu na pasta real de contas (login): {sorted(mudou)[:5]}"
+    mudou = _assinatura_pastas() ^ antes_pastas
+    assert not mudou, f"a suíte mexeu nas pastas reais do acervo (folders.json): {sorted(mudou)}"

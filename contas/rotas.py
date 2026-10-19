@@ -24,15 +24,18 @@ Handlers são `def` síncronos: o FastAPI os roda no threadpool, então o scrypt
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
 import os
+import re
 import threading
 from collections import deque
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 import contas
 from contas import ContaErro, COOKIE_SESSAO, COOKIE_CSRF, COOKIE_LEGADO
@@ -133,8 +136,21 @@ def cookie_seguro(request: Request) -> bool:
         return proto == "https"
     if request.url.scheme == "https":
         return True
-    host = (request.headers.get("host") or "").split(":")[0].lower()
-    return host not in ("127.0.0.1", "localhost", "::1", "[::1]", "")
+    return nome_do_host(request.headers.get("host") or "") not in ("127.0.0.1", "localhost",
+                                                                    "::1", "")
+
+
+def nome_do_host(host_header: str) -> str:
+    """O nome do cabeçalho Host, sem a porta, em minúsculas.
+
+    Mesmo parser de `whisper-app._host_permitido`: IPv6 vem entre colchetes
+    (`[::1]:7860`), e um `split(":")` ingênuo devolvia "[" — o acesso por
+    http://[::1] ganhava cookie Secure numa origem http.
+    """
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):
+        return host[1:].split("]", 1)[0]
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
 
 
 def _atributos_cookie(request: Request) -> dict:
@@ -244,9 +260,15 @@ def _purgar_silencioso() -> None:
     Falha aqui nunca derruba o login: a pessoa já acertou a senha, e uma tabela
     de tentativas um pouco maior não justifica deixá-la do lado de fora.
     """
+    # Links de senha usados/vencidos (7 dias) e a retenção de 90 dias da
+    # auditoria entram aqui também: sem isso as duas funções existiam e nada
+    # as chamava, e as tabelas cresciam para sempre. (O `./venv/bin/python -m contas.cli
+    # podar` faz o mesmo à mão.) As duas consultas usam índice, custam pouco.
     for nome, fn in (("sessoes", sessoes.purgar),
                      ("desafios", dois_fatores.desafios_purgar),
-                     ("tentativas", tentativas.purgar)):
+                     ("tentativas", tentativas.purgar),
+                     ("tokens", tokens.purgar),
+                     ("auditoria", auditoria.purgar)):
         try:
             fn()
         except Exception as exc:                                  # noqa: BLE001
@@ -260,48 +282,76 @@ def _purgar_silencioso() -> None:
 # mostrar. Tipo errado (número no lugar de texto) continua 422: aí é cliente
 # quebrado, não pessoa digitando.
 
-class _Login(BaseModel):
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _sem_surrogate(valor):
+    """Troca surrogate solto (\\ud800…) por U+FFFD.
+
+    O json do Python aceita o escape de surrogate sem par, e o pydantic deixa
+    passar como str. Esse texto não codifica em UTF-8: estourava 500 no scrypt,
+    no sha256 do desafio/link e no bind do SQLite — antes da trava, sem custo
+    de hash e com um traceback inteiro no log por pedido. Trocado aqui, na
+    borda, o pedido segue o caminho de sempre (401 com custo e trava, ou 400).
+    """
+    if isinstance(valor, str):
+        return _SURROGATE.sub("\ufffd", valor)
+    if isinstance(valor, list):
+        return [_sem_surrogate(v) for v in valor]
+    return valor
+
+
+class _Corpo(BaseModel):
+    """Base dos corpos das rotas de conta: nenhum texto chega com surrogate solto."""
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _limpa_surrogate(cls, v):
+        return _sem_surrogate(v)
+
+
+class _Login(_Corpo):
     email: str = ""
     senha: str = ""
 
 
-class _DoisFatores(BaseModel):
+class _DoisFatores(_Corpo):
     desafio: str = ""
     codigo: str = ""
 
 
-class _Email(BaseModel):
+class _Email(_Corpo):
     email: str = ""
 
 
-class _Redefinir(BaseModel):
+class _Redefinir(_Corpo):
     token: str = ""
     senha: str = ""
 
 
-class _Nome(BaseModel):
+class _Nome(_Corpo):
     nome: str = ""
 
 
-class _TrocaSenha(BaseModel):
+class _TrocaSenha(_Corpo):
     senha_atual: str = ""
     senha_nova: str = ""
 
 
-class _EncerrarSessoes(BaseModel):
+class _EncerrarSessoes(_Corpo):
     id: str = ""
     todas: bool = False
 
 
-class _Senha(BaseModel):
+class _Senha(_Corpo):
     senha: str = ""
 
 
-class _Codigo(BaseModel):
+class _Codigo(_Corpo):
     codigo: str = ""
 
 
-class _NovoUsuario(BaseModel):
+class _NovoUsuario(_Corpo):
     email: str = ""
     nome: str = ""
     is_admin: bool = False
@@ -309,26 +359,54 @@ class _NovoUsuario(BaseModel):
     enviar_convite: bool = True
 
 
-class _EditarUsuario(BaseModel):
+class _EditarUsuario(_Corpo):
     nome: "str | None" = None
     is_admin: "bool | None" = None
     ativo: "bool | None" = None
 
 
-class _Modulos(BaseModel):
+class _Modulos(_Corpo):
     modulos: "list[str]" = []
 
 
 # ── 7.1 Páginas sem sessão ──────────────────────────────────────────────
+
+_SCRIPT_INLINE = re.compile(r"<script>(.*?)</script>", re.S)
+
+
+def _csp(html: str) -> str:
+    """CSP fechado para as telas que recebem senha e token (GC SEGURANCA.md §6).
+
+    `script-src` sem 'unsafe-inline': o único script inline (o do tema, que
+    roda antes do CSS) entra pelo hash, calculado do próprio HTML a cada
+    request — editar o tema não quebra a tela por esquecer de trocar o hash.
+    `form-action 'self'`: um formulário injetado não posta a senha em outro
+    host. `frame-ancestors 'none'`: ninguém embute a tela de login.
+    """
+    hashes = " ".join(
+        "'sha256-" + base64.b64encode(hashlib.sha256(m.encode("utf-8")).digest()).decode("ascii") + "'"
+        for m in _SCRIPT_INLINE.findall(html))
+    return ("default-src 'self'; "
+            f"script-src 'self'{(' ' + hashes) if hashes else ''}; "
+            "style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+            "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
 
 def _pagina(nome: str, **headers) -> HTMLResponse:
     """Lê o HTML a CADA request, sem cache em memória.
 
     São três arquivos pequenos; reler custa nada e evita a pegadinha de editar
     a tela e ela não mudar até reiniciar o servidor.
+
+    Saem com CSP, `X-Frame-Options: DENY` e `Referrer-Policy: same-origin` (a
+    de /redefinir-senha, `no-referrer`, vem de quem chama e prevalece).
     """
     with open(os.path.join(TEMPLATES_DIR, nome), encoding="utf-8") as fh:
-        return HTMLResponse(fh.read(), headers=headers or None)
+        html = fh.read()
+    cabecalhos = {"Content-Security-Policy": _csp(html), "X-Frame-Options": "DENY",
+                  "Referrer-Policy": "same-origin"}
+    cabecalhos.update(headers)
+    return HTMLResponse(html, headers=cabecalhos)
 
 
 @router.get("/login", response_class=HTMLResponse)
@@ -361,10 +439,17 @@ def pagina_redefinir(request: Request):
 
 # ── 7.2 API sem sessão ──────────────────────────────────────────────────
 
-def _entrar(request: Request, usuario, extra: "dict | None" = None) -> JSONResponse:
-    """Abre a sessão e devolve a resposta com os cookies. O fim das duas etapas."""
+def _entrar(request: Request, usuario, extra: "dict | None" = None, *,
+            senha_ate: "float | None" = None, sem_2fa: bool = False,
+            totp_segredo: "str | None" = None) -> JSONResponse:
+    """Abre a sessão e devolve a resposta com os cookies. O fim das duas etapas.
+
+    `senha_ate`/`sem_2fa`: ver `sessoes.abrir` — a sessão só nasce se a conta
+    continua como estava quando a conferência da senha começou."""
     ip, ua = ip_de(request), _ua(request)
-    token, csrf = sessoes.abrir(usuario.id, ip=ip, user_agent=ua)
+    token, csrf = sessoes.abrir(usuario.id, ip=ip, user_agent=ua,
+                                senha_ate=senha_ate, sem_2fa=sem_2fa,
+                                totp_segredo=totp_segredo)
     usuarios.marcar_login(usuario.id)
     auditoria.registrar("Acesso", "Entrou no sistema", ator=usuario,
                         ip=ip, user_agent=ua)
@@ -393,6 +478,10 @@ def api_login(request: Request, corpo: "_Login | None" = None):
     if not senha:
         raise ContaErro("Digite sua senha para entrar.", 400)
 
+    # Antes da conferência: a linha da conta é lida e o scrypt roda depois
+    # disto. O que mudar na conta a partir daqui (senha trocada, 2FA ligado)
+    # não pode valer para este login — ver `sessoes.abrir`.
+    inicio = db.agora()
     try:
         # Mensagem e custo uniformes, trava por e-mail, serialização do hash e
         # a linha de auditoria da tentativa inválida: tudo em `acesso`. IP e
@@ -413,12 +502,17 @@ def api_login(request: Request, corpo: "_Login | None" = None):
         # quem só tem a senha não deve sair da primeira etapa sabendo mais do
         # que já sabia. O desafio é curto, de uso único e com teto de chutes.
         ip, ua = ip_de(request), _ua(request)
-        desafio = dois_fatores.desafio_criar(usuario.id, ip=ip, user_agent=ua)
+        desafio = dois_fatores.desafio_criar(usuario.id, ip=ip, user_agent=ua, desde=inicio)
         auditoria.registrar("Acesso", "Passou pela senha, aguardando o código",
                             ator=usuario, ip=ip, user_agent=ua)
-        return JSONResponse({"precisa_2fa": True, "desafio": desafio})
+        # `minutos`: quanto o desafio vale. A tela usa para, passado o prazo,
+        # voltar à senha em vez de deixar a pessoa digitando códigos certos que
+        # o servidor recusa ("Código inválido ou expirado") sem fim. Não diz
+        # nada sobre a conta: é a configuração do servidor, igual para todos.
+        return JSONResponse({"precisa_2fa": True, "desafio": desafio,
+                             "minutos": contas.config().desafio_minutos})
 
-    return _entrar(request, usuario)
+    return _entrar(request, usuario, senha_ate=inicio, sem_2fa=True)
 
 
 @router.post("/api/auth/2fa")
@@ -430,7 +524,7 @@ def api_login_2fa(request: Request, corpo: "_DoisFatores | None" = None):
     # para desafio de verdade (ver a docstring de lá). Auditar aqui, em todo
     # ContaErro, gravava uma linha que não se apaga por 90 dias para cada POST
     # anônimo com um desafio inventado — sem custo nem teto para quem manda.
-    usuario, por_recuperacao = dois_fatores.desafio_resolver(
+    usuario, por_recuperacao, conta = dois_fatores.desafio_resolver_para_sessao(
         corpo.desafio, corpo.codigo, ip=ip, user_agent=ua)
 
     extra = None
@@ -443,43 +537,92 @@ def api_login_2fa(request: Request, corpo: "_DoisFatores | None" = None):
         # e quem não for lembrado disso descobre que os códigos acabaram no dia
         # em que precisar do último.
         extra = {"usou_recuperacao": True, "codigos_restantes": restantes}
-    return _entrar(request, usuario, extra)
+    # A conta é relida na transação do INSERT da sessão: senha trocada depois
+    # do desafio, aparelho trocado ou conta desativada no intervalo entre o
+    # consumo do desafio e este ponto → 401 CONTA_MUDOU (ver `sessoes.abrir`).
+    return _entrar(request, usuario, extra, senha_ate=conta.criado_em,
+                   totp_segredo=conta.totp_segredo)
 
 
 # Limites do "esqueci", em memória e SILENCIOSOS.
 #
 # Não há limite por IP (todo request chega como 127.0.0.1 atrás do túnel), então
-# o freio é por e-mail e um teto global. "Silencioso" é o ponto: o resultado
-# NÃO muda a resposta. Devolver 429 aqui diria "este e-mail existe e alguém
-# andou pedindo link para ele" — exatamente o oráculo que a resposta igual
-# existe para fechar. O que o limite segura é a caixa de entrada da vítima (e a
-# cota do Resend), não a resposta HTTP.
+# o freio é por conta e um teto global. "Silencioso" é o ponto: o resultado NÃO
+# muda a resposta. Devolver 429 aqui diria "este e-mail existe e alguém andou
+# pedindo link para ele" — exatamente o oráculo que a resposta igual existe para
+# fechar. O que o limite segura é a caixa de entrada da vítima (e a cota do
+# Resend), não a resposta HTTP.
 #
-# O teto por e-mail é o dobro do usual: uma pessoa de verdade pede de novo por
+# Os tetos de ENVIO contam só conta que existe e está ativa, e são decididos em
+# segundo plano, depois da busca da conta. Antes eles ficavam na requisição e
+# descontavam QUALQUER e-mail bem formado: 30 pedidos por hora com e-mails
+# inventados enchiam o teto global, e a recuperação de todo mundo ficava muda —
+# 200 {ok:true} na tela, nenhum e-mail, nenhuma linha de log. Em segundo plano
+# eles não mexem no tempo de resposta. Ainda dá para encher o global com 5
+# contas REAIS × 6 pedidos — mas aí é preciso saber os e-mails, e o log avisa.
+#
+# Na requisição sobra só um teto de tarefas NO AR ao mesmo tempo
+# (`_ESQUECI_EM_VOO_MAX`), igual para qualquer e-mail: é o que segura quantas
+# threads um script anônimo abre. A tarefa de e-mail inventado termina em
+# milissegundos, então encher esse teto exige uma enxurrada contínua.
+#
+# O teto por conta é o dobro do usual: uma pessoa de verdade pede de novo por
 # ter fechado a aba, e ela não pode pagar pelo que um atacante fez.
 _ESQUECI_POR_EMAIL = 6
 _ESQUECI_TOTAL = 30
 _ESQUECI_JANELA_S = 3600
+_ESQUECI_EM_VOO_MAX = 8
 _esqueci_trava = threading.Lock()
 _esqueci_total: "deque[float]" = deque()
-_esqueci_por_email: "dict[str, deque]" = {}
+_esqueci_por_email: "dict[int, deque]" = {}
+_esqueci_avisado: "dict[object, float]" = {}
 _esqueci_banco: "str | None" = None
+_esqueci_em_voo = 0
 
 
-def _esqueci_pode(email: str) -> bool:
-    global _esqueci_banco
+def _esqueci_mesmo_banco() -> None:
+    """Zera o estado se o banco mudou (chamar com `_esqueci_trava`).
+
+    O estado é do BANCO em uso: cada teste usa um banco próprio em tmp. Em
+    produção o caminho é um só e isto nunca dispara; sem isso, a soma de pedidos
+    de toda a suíte passaria do teto e os testes do fim veriam um "esqueci" mudo.
+    """
+    global _esqueci_banco, _esqueci_em_voo
+    caminho = db.db_path()
+    if caminho != _esqueci_banco:
+        _esqueci_banco = caminho
+        _esqueci_total.clear()
+        _esqueci_por_email.clear()
+        _esqueci_avisado.clear()
+        _esqueci_em_voo = 0
+
+
+def _esqueci_vaga() -> bool:
+    """Reserva uma vaga de tarefa no ar. Não depende de o e-mail existir."""
+    global _esqueci_em_voo
+    with _esqueci_trava:
+        _esqueci_mesmo_banco()
+        if _esqueci_em_voo >= _ESQUECI_EM_VOO_MAX:
+            return False
+        _esqueci_em_voo += 1
+        return True
+
+
+def _esqueci_soltar() -> None:
+    global _esqueci_em_voo
+    with _esqueci_trava:
+        _esqueci_em_voo = max(0, _esqueci_em_voo - 1)
+
+
+def _esqueci_pode(usuario_id: int) -> "str | None":
+    """Conta um envio para esta conta. None = pode; senão, qual teto barrou.
+
+    Chamado só em segundo plano e só para conta que existe e está ativa. As
+    chaves são ids de conta, então o dicionário tem no máximo uma por pessoa.
+    """
     agora = db.agora()
     with _esqueci_trava:
-        # O estado é do BANCO em uso: se o caminho mudou (cada teste usa um
-        # banco próprio em tmp), recomeça do zero. Em produção o caminho é um
-        # só e isto nunca dispara; sem isso, a soma de pedidos de toda a suíte
-        # passaria do teto e os testes do fim veriam um "esqueci" mudo.
-        caminho = db.db_path()
-        if caminho != _esqueci_banco:
-            _esqueci_banco = caminho
-            _esqueci_total.clear()
-            _esqueci_por_email.clear()
-
+        _esqueci_mesmo_banco()
         limite = agora - _ESQUECI_JANELA_S
         while _esqueci_total and _esqueci_total[0] <= limite:
             _esqueci_total.popleft()
@@ -489,19 +632,26 @@ def _esqueci_pode(email: str) -> bool:
                 fila.popleft()
             if not fila:
                 del _esqueci_por_email[chave]
-
-        # A chave é o hash do e-mail: o dicionário não guarda endereço nenhum
-        # e não cresce com e-mails gigantes. E só entra quem passou do teto
-        # global, então ele tem no máximo `_ESQUECI_TOTAL` chaves vivas.
-        chave = sessoes.sha(email)
-        fila = _esqueci_por_email.get(chave)
-        if len(_esqueci_total) >= _ESQUECI_TOTAL:
-            return False
+        fila = _esqueci_por_email.get(int(usuario_id))
         if fila is not None and len(fila) >= _ESQUECI_POR_EMAIL:
-            return False
+            return "por_conta"
+        if len(_esqueci_total) >= _ESQUECI_TOTAL:
+            return "global"
         _esqueci_total.append(agora)
-        _esqueci_por_email.setdefault(chave, deque()).append(agora)
-        return True
+        _esqueci_por_email.setdefault(int(usuario_id), deque()).append(agora)
+        return None
+
+
+def _esqueci_avisar(chave, texto: str, *args) -> None:
+    """log.warning no máximo uma vez por janela para a mesma chave: sob uma
+    enxurrada, o aviso diz o que está acontecendo sem afogar o log."""
+    agora = db.agora()
+    with _esqueci_trava:
+        ultimo = _esqueci_avisado.get(chave)
+        if ultimo is not None and agora - ultimo < _ESQUECI_JANELA_S:
+            return
+        _esqueci_avisado[chave] = agora
+    log.warning(texto, *args)
 
 
 def _esqueci_em_segundo_plano(email: str, ip: "str | None", ua: "str | None") -> None:
@@ -510,11 +660,50 @@ def _esqueci_em_segundo_plano(email: str, ip: "str | None", ua: "str | None") ->
         usuario = usuarios.por_email(email)
         if usuario is None or not usuario.ativo:
             return
+        mascarado = email_resend.mascarar(usuario.email)
+        barrou = _esqueci_pode(usuario.id)
+        if barrou:
+            # Conta REAL barrada: nada é enviado, e o log diz — antes o pedido
+            # sumia sem rastro nenhum. Sem auditoria: a linha não se apaga por
+            # 90 dias, e cada pedido de um script viraria uma.
+            if barrou == "por_conta":
+                _esqueci_avisar(("conta", usuario.id),
+                                "Recuperação de senha pedida por %s: já foram %d pedidos na "
+                                "última hora para esta conta; nada enviado.",
+                                mascarado, _ESQUECI_POR_EMAIL)
+            else:
+                _esqueci_avisar("global",
+                                "Recuperação de senha pedida por %s NÃO foi enviada: o teto "
+                                "global de %d envios por hora foi atingido. Se ninguém da "
+                                "equipe pediu tantos links, alguém está pedindo em nome de "
+                                "várias contas.", mascarado, _ESQUECI_TOTAL)
+            return
         # O pedido antes do resultado do envio (que `enviar_recuperacao`
         # registra), para a auditoria ler na ordem em que aconteceu.
         auditoria.registrar("Acesso", "Pediu link de recuperação de senha",
                             ator=usuario, ip=ip, user_agent=ua)
-        mascarado = email_resend.mascarar(usuario.email)
+        if not usuario.tem_senha and tokens.tem_link_vivo(usuario.id, "convite"):
+            # Convidado que ainda não criou a senha e tem um convite na
+            # validade: quem pede quase sempre apagou ou nunca achou o e-mail
+            # do convite. Sai o PRÓPRIO convite de novo — um link de
+            # recuperação no lugar mataria o convite e a tela de Usuários
+            # seguiria dizendo "enviado". Sai sem matar os anteriores
+            # (`manter_anteriores`): quem sabe o e-mail do convidado não
+            # derruba o link que ele já tem. O teto é o PRÓPRIO do "esqueci"
+            # (`convites.LIMITE_ESQUECI_POR_HORA`, e nada sai com
+            # `LINKS_VIVOS_ESQUECI` convites valendo), separado do teto do
+            # botão do admin: senão três pedidos anônimos por hora barravam o
+            # "Reenviar convite" da tela e da CLI.
+            if not convites.configurado():
+                log.info("Recuperação de senha pedida por %s, que tem um convite válido "
+                         "pendente; o e-mail não está configurado: nada enviado.", mascarado)
+                return
+            envio = convites.enviar(usuario, por=convites.POR_ESQUECI, manter_anteriores=True)
+            if envio.barrado:
+                log.info("Recuperação de senha pedida por %s, que tem um convite válido "
+                         "pendente: o teto de convites da hora foi atingido; nada enviado.",
+                         mascarado)
+            return
         if convites.configurado():
             log.info("Recuperação de senha pedida por %s: link sendo enviado por e-mail.",
                      mascarado)
@@ -528,12 +717,19 @@ def _esqueci_em_segundo_plano(email: str, ip: "str | None", ua: "str | None") ->
             log.warning(
                 "Recuperação de senha pedida por %s. O e-mail não está configurado "
                 "e o link NÃO vai para o log: gere um com "
-                "`python -m contas.cli link-recuperacao <e-mail>` (o endereço "
+                "`./venv/bin/python -m contas.cli link-recuperacao <e-mail>` (o endereço "
                 "completo está em Usuários > Auditoria) e entregue pelo canal de "
                 "sempre (vale %d min).",
                 mascarado, contas.config().reset_minutos)
     except Exception as exc:                                      # noqa: BLE001
         log.error("esqueci a senha: falha em segundo plano (%s)", type(exc).__name__)
+
+
+def _esqueci_tarefa(email: str, ip: "str | None", ua: "str | None") -> None:
+    try:
+        _esqueci_em_segundo_plano(email, ip, ua)
+    finally:
+        _esqueci_soltar()
 
 
 @router.post("/api/auth/esqueci")
@@ -558,20 +754,23 @@ def api_esqueci(request: Request, corpo: "_Email | None" = None):
         raise ContaErro("Informe um e-mail válido.", 400)
 
     # Tudo o que depende de o e-mail existir roda em segundo plano: a busca da
-    # conta, o envio, o log e a linha de auditoria. Antes a auditoria (um
-    # BEGIN IMMEDIATE + COMMIT, disputando o lock de escrita com o envio que
-    # acabava de sair) era gravada AQUI só para conta existente — milissegundos
-    # a mais que se medem pela rede com amostras repetidas, o oráculo que a
-    # resposta igual existe para fechar. Agora o pedido faz o mesmo trabalho
-    # para qualquer e-mail: validar, consultar o limite em memória e, se
-    # couber, disparar a tarefa.
-    #
-    # O limite fica do lado de cá de propósito: ele não depende de o e-mail
-    # existir, e é o que segura quantas threads um script anônimo consegue
-    # abrir (no máximo `_ESQUECI_TOTAL` por hora).
-    if _esqueci_pode(email):
+    # conta, os tetos de envio, o envio, o log e a linha de auditoria. Gravar a
+    # auditoria AQUI só para conta existente custava milissegundos a mais que se
+    # medem pela rede com amostras repetidas — o oráculo que a resposta igual
+    # existe para fechar. O pedido faz o mesmo trabalho para qualquer e-mail:
+    # validar, reservar uma vaga de tarefa no ar e, se houver, disparar.
+    if _esqueci_vaga():
         ip, ua = ip_de(request), _ua(request)
-        convites.disparar(lambda: _esqueci_em_segundo_plano(email, ip, ua))
+        try:
+            convites.disparar(lambda: _esqueci_tarefa(email, ip, ua))
+        except Exception as exc:                                  # noqa: BLE001
+            _esqueci_soltar()
+            log.error("esqueci a senha: não deu para disparar a tarefa (%s)",
+                      type(exc).__name__)
+    else:
+        _esqueci_avisar("em_voo", "Pedidos de recuperação de senha chegando mais rápido do "
+                        "que o servidor despacha (%d no ar); os excedentes foram ignorados.",
+                        _ESQUECI_EM_VOO_MAX)
 
     return JSONResponse({"ok": True, "minutos": contas.config().reset_minutos})
 
@@ -584,7 +783,8 @@ def api_redefinir(request: Request, corpo: "_Redefinir | None" = None):
     # custar o link), e a troca derruba todas as sessões — se o pedido veio de
     # um acesso indevido, sessões antigas vivas não adiantariam nada. Não loga
     # sozinho: entrar continua exigindo e-mail, senha e o segundo fator.
-    usuario_id = tokens.redefinir_com_token(corpo.token, corpo.senha)
+    usuario_id = tokens.redefinir_com_token(corpo.token, corpo.senha,
+                                            ip=ip_de(request), user_agent=_ua(request))
     if not usuario_id:
         raise ContaErro("Link inválido ou expirado. Peça um novo.", 400)
     return JSONResponse({"ok": True})
@@ -611,7 +811,17 @@ def api_csrf(request: Request):
     CSRF (cookie apagado à mão, aba aberta de antes de um deploy) e repete a
     requisição. GET de propósito: é a única forma de pedir um token sem já ter
     um. Quem não está logado recebe 401 do middleware.
+
+    Só para pedido da PRÓPRIA origem (`Sec-Fetch-Site: same-origin`). É o único
+    GET que muda estado de segurança — a renovação invalida o token anterior na
+    hora —, e o cookie Lax vai junto numa navegação de topo vinda de outro site:
+    um link ou `window.open` para cá trocava o token da vítima. O atacante não
+    lê o token novo, mas também não tem por que poder mexer nele. Navegador sem
+    Sec-Fetch (muito antigo) não manda o cabeçalho e continua sendo atendido.
     """
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if site and site != "same-origin":
+        raise ContaErro("Requisição inválida (CSRF). Recarregue a página.", 403)
     _usuario, sessao = _logado(request)
     csrf = sessoes.renovar_csrf(sessao.token_hash)
     resp = JSONResponse({"ok": True})
@@ -652,16 +862,21 @@ def api_conta_senha(request: Request, corpo: "_TrocaSenha | None" = None):
     if not corpo.senha_atual:
         raise ContaErro("Digite sua senha para confirmar.", 400)
     senhas.valida(corpo.senha_nova)
-    acesso.conferir_senha_atual(usuario, corpo.senha_atual)
+    ip, ua = ip_de(request), _ua(request)
+    acesso.conferir_senha_atual(usuario, corpo.senha_atual, acao="a troca de senha",
+                                ip=ip, user_agent=ua)
     usuarios.definir_senha(usuario.id, corpo.senha_nova)
-    # As OUTRAS sessões caem; esta fica. Trocar a senha é, quase sempre, reação
-    # a uma suspeita — e a sessão aberta por quem sabia a senha antiga anularia
-    # a troca.
-    sessoes.encerrar_todas(usuario.id, exceto_token_hash=sessao.token_hash,
-                           motivo="senha")
+    # Todas as sessões caem — as OUTRAS e o token desta também —, e quem pediu
+    # segue logado com um token novo (`sessoes.girar`). Trocar a senha é, quase
+    # sempre, reação a uma suspeita: a sessão aberta por quem sabia a senha
+    # antiga, ou uma cópia do cookie desta, anularia a troca.
+    token, csrf = sessoes.girar(usuario.id, motivo="senha", ip=ip, user_agent=ua,
+                                token_atual_hash=sessao.token_hash)
     auditoria.registrar("Conta", "Trocou a própria senha", ator=usuario,
-                        ip=ip_de(request), user_agent=_ua(request))
-    return JSONResponse({"ok": True})
+                        ip=ip, user_agent=ua)
+    resp = JSONResponse({"ok": True})
+    definir_cookies(resp, token, csrf, request)
+    return resp
 
 
 @router.post("/api/conta/sessoes/encerrar")
@@ -699,7 +914,9 @@ def api_2fa_iniciar(request: Request, corpo: "_Senha | None" = None):
     """
     corpo = corpo or _Senha()
     usuario, _sessao = _logado(request)
-    acesso.conferir_senha_atual(usuario, corpo.senha)
+    acesso.conferir_senha_atual(usuario, corpo.senha,
+                                acao="o cadastro da verificação em duas etapas",
+                                ip=ip_de(request), user_agent=_ua(request))
     segredo = dois_fatores.iniciar(usuario.id)
     uri = totp.uri_para_aplicativo(segredo, usuario.email,
                                    contas.config().emissor_totp)
@@ -715,19 +932,44 @@ def api_2fa_confirmar(request: Request, corpo: "_Codigo | None" = None):
     """Fecha o cadastro e entrega os códigos de recuperação — uma única vez."""
     corpo = corpo or _Codigo()
     usuario, sessao = _logado(request)
-    if not dois_fatores.confirmar(usuario.id, corpo.codigo):
+    ip, ua = ip_de(request), _ua(request)
+    # O código errado conta na MESMA trava por e-mail do login. Sem isso esta
+    # rota aceitava chutes sem limite (2000 em 1,5 s): quem tem só a sessão e o
+    # CSRF — sem a senha, que `iniciar` exige — não abre um cadastro, mas
+    # chutava o que a dona deixou pendente ("Ativar" ou "Trocar de aparelho"
+    # sem terminar). Acertando, ligava o 2FA com o aplicativo DELA, levava os
+    # códigos de recuperação e derrubava as outras sessões. A falha entra antes
+    # de conferir (`tentativas.reservar`), para pedidos em paralelo não
+    # passarem todos pela trava.
+    if not _fresco(usuario).totp_pendente:
+        # Nada em cadastro (clique duplo depois de confirmar, aba velha): não há
+        # o que chutar, então não conta na trava.
         raise ContaErro("Código inválido. Confira o horário do telefone e tente "
                         "o próximo código.", 400)
+    provisoria = tentativas.reservar(usuario.email)
+    if provisoria is None:
+        raise acesso._erro_trava(usuario.email)
+    if not dois_fatores.confirmar(usuario.id, corpo.codigo):
+        auditoria.registrar("Acesso", "Código incorreto ao ativar a verificação em duas etapas",
+                            ator=usuario, alvo_id=usuario.id, ip=ip, user_agent=ua)
+        tentativas.purgar_se_preciso()
+        raise ContaErro("Código inválido. Confira o horário do telefone e tente "
+                        "o próximo código.", 400)
+    tentativas.anular(provisoria)
     codigos = dois_fatores.gerar_codigos(usuario.id)
     auditoria.registrar("Conta", "Ativou a verificação em duas etapas",
-                        ator=usuario, ip=ip_de(request), user_agent=_ua(request))
-    # As OUTRAS sessões caem. Ligar o segundo fator é, quase sempre, reação a
-    # uma suspeita — e deixar viva a sessão de quem entrou só com a senha
-    # anularia o que acabou de ser ligado.
-    sessoes.encerrar_todas(usuario.id, exceto_token_hash=sessao.token_hash,
-                           motivo="2fa")
-    return JSONResponse({"ok": True, "codigos_recuperacao": codigos,
+                        ator=usuario, ip=ip, user_agent=ua)
+    # Todas as sessões caem — as OUTRAS e o token desta também — e quem pediu
+    # segue logado com um token novo (`sessoes.girar`). Ligar o segundo fator
+    # é, quase sempre, reação a uma suspeita: deixar viva a sessão de quem
+    # entrou só com a senha, ou uma cópia do cookie desta, anularia o que
+    # acabou de ser ligado.
+    token, csrf = sessoes.girar(usuario.id, motivo="2fa", ip=ip, user_agent=ua,
+                                token_atual_hash=sessao.token_hash)
+    resp = JSONResponse({"ok": True, "codigos_recuperacao": codigos,
                          "seguranca": dois_fatores.estado(_fresco(usuario))})
+    definir_cookies(resp, token, csrf, request)
+    return resp
 
 
 @router.post("/api/conta/2fa/cancelar")
@@ -748,7 +990,9 @@ def api_2fa_cancelar(request: Request):
 def api_2fa_desligar(request: Request, corpo: "_Senha | None" = None):
     corpo = corpo or _Senha()
     usuario, _sessao = _logado(request)
-    acesso.conferir_senha_atual(usuario, corpo.senha)
+    acesso.conferir_senha_atual(usuario, corpo.senha,
+                                acao="o desligamento da verificação em duas etapas",
+                                ip=ip_de(request), user_agent=_ua(request))
     dois_fatores.desligar(usuario.id)
     auditoria.registrar("Conta", "Desativou a verificação em duas etapas",
                         ator=usuario, ip=ip_de(request), user_agent=_ua(request))
@@ -761,7 +1005,9 @@ def api_2fa_recuperacao(request: Request, corpo: "_Senha | None" = None):
     """Gera códigos novos. Os anteriores deixam de valer no mesmo instante."""
     corpo = corpo or _Senha()
     usuario, _sessao = _logado(request)
-    acesso.conferir_senha_atual(usuario, corpo.senha)
+    acesso.conferir_senha_atual(usuario, corpo.senha,
+                                acao="a geração de novos códigos de recuperação",
+                                ip=ip_de(request), user_agent=_ua(request))
     atual = _fresco(usuario)
     if not atual.totp_ativo:
         raise ContaErro("Ative a verificação em duas etapas antes de gerar "
@@ -780,14 +1026,18 @@ def api_2fa_recuperacao(request: Request, corpo: "_Senha | None" = None):
 # assim transformaria uma sessão de admin roubada em passe para TODAS as contas.
 
 def _resposta_envio(envio) -> dict:
+    # `incerto`: o Resend não confirmou nem recusou. A tela não pode dizer "não
+    # saiu" (a pílula diz "enviado" e o link vale); mostra a dúvida como aviso.
     return {"ok": bool(envio.ok), "mensagem": envio.mensagem,
-            "barrado": bool(getattr(envio, "barrado", False))}
+            "barrado": bool(getattr(envio, "barrado", False)),
+            "incerto": bool(getattr(envio, "incerto", False))}
 
 
 def _convidar(alvo, admin) -> dict:
     if not convites.configurado():
         # Mesma frase de `convites.NAO_CONFIGURADO`: diz o caminho do terminal.
-        return {"ok": False, "mensagem": convites.NAO_CONFIGURADO, "barrado": False}
+        return {"ok": False, "mensagem": convites.NAO_CONFIGURADO, "barrado": False,
+                "incerto": False}
     # Síncrono, de propósito (diferente do "esqueci"): quem pede é o admin, que
     # quer saber na hora se saiu — e não há oráculo a esconder dele.
     return _resposta_envio(convites.enviar(alvo, por=str(admin.id),
@@ -890,7 +1140,9 @@ def api_admin_2fa_desligar(request: Request, usuario_id: int,
     # A senha é a DO ADMIN: desligar o segundo fator de alguém tira a proteção
     # inteira daquela conta, e uma sessão de admin esquecida aberta não pode
     # bastar para isso. Erro aqui conta na trava do próprio admin.
-    acesso.conferir_senha_atual(admin, corpo.senha)
+    acesso.conferir_senha_atual(admin, corpo.senha,
+                                acao=f"o desligamento do 2FA de {alvo.email}",
+                                ip=ip_de(request), user_agent=_ua(request))
     dois_fatores.desligar(alvo.id)
     auditoria.registrar("Admin",
                         f"Desligou a verificação em duas etapas de {alvo.email}",

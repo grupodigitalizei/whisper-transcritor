@@ -58,6 +58,7 @@ níveis (leve/médio/forte); o diálogo mostra a estimativa real antes de confir
 
 - macOS (testado) ou Linux
 - Python 3.10+ (o `yt-dlp-ejs`, usado para baixar do YouTube, exige 3.10+) — `./install.sh` detecta e instala isso automaticamente
+- SQLite **3.35+** ligado a esse Python (as contas usam `UPDATE … RETURNING`). O dos Pythons de python.org/Homebrew e o do Ubuntu 22.04/Debian 12 em diante servem; o do Ubuntu 20.04 (3.31) não. `./install.sh` confere e o app se recusa a abrir o banco de contas com um mais velho
 - ffmpeg — `./install.sh` também cuida disso
 - **[ego lite](https://lite.ego.app)** — opcional, necessário **apenas** para a aba **Redes Sociais** (Instagram). Instale e faça login no instagram.com uma vez.
 
@@ -202,8 +203,15 @@ desativada sozinha, e você escolhe quais abas ela vê.
 
 No dia da troca, ninguém consegue entrar até você criar a sua conta:
 
-1. Atualize o código e reinicie o app. O terminal mostra
-   `Nenhuma conta de administrador. Crie a sua: python -m contas.cli criar-admin seu@email`.
+1. Atualize o código, reinstale as dependências (entrou o `segno`, do QR code
+   do 2FA) e reinicie o app:
+   ```bash
+   ./venv/bin/python -m pip install -r requirements.txt
+   ```
+   O terminal mostra
+   `Nenhuma conta de administrador. Crie a sua: cd <pasta do app> && <python do venv> -m contas.cli criar-admin seu@email`
+   (com os caminhos reais desta máquina: o `python3` do sistema no macOS não tem
+   `hashlib.scrypt` e não serve).
    A senha antiga e as sessões antigas deixam de valer (o cookie mudou de nome).
 2. Da raiz do repositório, crie a sua conta (a senha é pedida no terminal, duas vezes):
    ```bash
@@ -221,7 +229,11 @@ No dia da troca, ninguém consegue entrar até você criar a sua conta:
 5. `.whisper_data/auth.json` e `.whisper_data/sessions.json` (do login antigo)
    ficam parados no disco e são ignorados. Nada é apagado automaticamente —
    apague-os à mão quando quiser. Se existir `.whisper_data/senhas-iniciais.txt`
-   (senhas geradas pela versão antiga), apague também.
+   (senhas geradas pela versão antiga), apague também. E apague **onde mais você
+   tiver anotado as duas senhas compartilhadas antigas** (admin e equipe) — um
+   `.env.senhas` ou outro arquivo `.env.*` na pasta do app (fica fora do git, então
+   não aparece no `git status`), uma nota, o gerenciador de senhas. Elas não abrem
+   mais o app, mas continuam valendo onde tiverem sido reaproveitadas.
 
 ### E-mail (convite e "esqueci minha senha")
 
@@ -235,10 +247,33 @@ Os e-mails saem pela API do [Resend](https://resend.com). Preencha no `.env`
 | `PUBLIC_URL` | endereço que a equipe abre, sem barra final (ex. `https://mac.tailnet.ts.net`) — vai nos links |
 | `EMAIL_REPLY_TO` | opcional: para onde vão as respostas |
 
+**Depois de mudar o `.env`, reinicie o app.** O servidor só lê o `.env` no
+boot; a CLI lê a cada comando. Então o `contas.cli email-teste` pode passar
+enquanto *Admin → Usuários* ainda diz "E-mail não configurado", até o restart.
+
+Se o `PUBLIC_URL` não for `*.ts.net` (domínio próprio atrás de outro proxy, IP
+da rede local), ponha o mesmo host em `WHISPER_ALLOWED_HOSTS` (lista separada
+por vírgula). Sem isso o servidor recusa o host com 421 "Host não permitido." e
+o link do e-mail não abre. O boot, o `email-teste`, o `convite` e o
+`link-recuperacao` avisam quando o host do `PUBLIC_URL` vai ser recusado.
+
 Sem e-mail configurado o app funciona igual: o convite e o link de
 recuperação saem **só pelo terminal** (o servidor nunca devolve link de senha
 numa resposta HTTP). O link de recuperação vale 30 min (`WHISPER_RESET_MIN`) e o
-de convite 72 h (`WHISPER_CONVITE_HORAS`); gerar um novo mata os anteriores.
+de convite 72 h (`WHISPER_CONVITE_HORAS`). Gerar um link no terminal mata os
+anteriores. O mandado por e-mail pelo admin (tela ou `--enviar`) só mata os
+anteriores **se o e-mail sair**: com o Resend recusando, o link que a pessoa já
+tinha continua valendo. Os enviados pelo "esqueci minha senha" **nunca** matam os
+anteriores, nem quando o e-mail sai: quem pede pode ser qualquer um que saiba o
+e-mail, e não pode derrubar o link que a pessoa já tem. Então, pelo "esqueci",
+podem existir vários links valendo ao mesmo tempo, até vencerem. Usar qualquer
+um deles, ou trocar a senha por qualquer caminho, mata todos os pendentes.
+
+Quem foi convidado e ainda tem o convite na validade recebe pelo "esqueci" o
+**próprio convite de novo** (e não um link de recuperação), até 3 vezes por
+hora. Esse reenvio tem teto próprio e para quando a pessoa já tem 5 convites
+valendo; ele não gasta os 3 envios por hora do "Reenviar convite" do menu
+Ações.
 
 Outras variáveis (todas opcionais, com o padrão): `WHISPER_SESSAO_DIAS=30`,
 `WHISPER_2FA_ADMIN=1`, `WHISPER_LOGIN_MAX_TENTATIVAS=8`,
@@ -248,6 +283,13 @@ Outras variáveis (todas opcionais, com o padrão): `WHISPER_SESSAO_DIAS=30`,
 
 O QR code do 2FA usa o pacote opcional `segno` (está no `requirements.txt`).
 Sem ele, a tela mostra o segredo para digitar no aplicativo autenticador.
+
+> **Backup: a chave mestra entra junto com o banco.** O segredo do 2FA e os
+> códigos de recuperação dependem do arquivo `.whisper_data/.carousel_secret`
+> (oculto, 0600). Sem ele, o app cria outra chave e **todas as contas com 2FA
+> deixam de conseguir entrar** — nem pelo aplicativo, nem pelos códigos de papel.
+> O boot avisa no terminal quando isso acontece, com a lista das contas; a saída
+> é restaurar o arquivo do backup ou rodar `desligar-2fa` para cada uma.
 
 ### Linha de comando (`python -m contas.cli`)
 
@@ -262,10 +304,11 @@ servidor já tem acesso a tudo, por isso só ela imprime link de senha.
 | `definir-senha <email> [--senha-stdin]` | Troca a senha da pessoa e derruba as sessões dela |
 | `link-recuperacao <email> [--enviar]` | Imprime o link de redefinir senha (ou manda por e-mail com `--enviar`) |
 | `convite <email> [--nome N] [--admin] [--enviar]` | Cria a conta (sem senha) se não existir e imprime o link de convite (ou manda por e-mail) |
-| `listar` | Lista as contas: admin, ativa, 2FA, último login, módulos |
+| `listar` | Lista as contas: admin, ativa, senha (ou convite pendente), 2FA, último login, módulos |
 | `desligar-2fa <email>` | Desliga a verificação em duas etapas de quem perdeu o telefone e os códigos |
 | `desativar <email>` / `ativar <email>` | Bloqueia ou libera a conta (o último administrador ativo não pode ser desativado) |
 | `email-teste <destino>` | Manda um e-mail de teste para conferir a configuração do Resend |
+| `podar` | Aplica as retenções: auditoria com mais de 90 dias, links de senha usados/vencidos, sessões e desafios encerrados, tentativas antigas (o login já faz isso sozinho; o comando é para rodar à mão ou num cron) |
 
 `--senha-stdin` lê a senha de uma linha da entrada padrão (para scripts); sem
 ele, a senha é pedida duas vezes sem aparecer na tela.
@@ -284,19 +327,28 @@ Sem o módulo, a aba some do menu, a página leva para a primeira tela liberada
 e a API do módulo responde `403`.
 
 > **Limitação conhecida — módulo Transcrições.** Ele esconde a **página e o
-> menu** de Transcrições, mas **não** barra as APIs de transcrição
+> menu** de Transcrições, mas **não** barra as APIs de LEITURA e de transcrever
 > (`/api/history`, `/api/transcribe`…): elas são usadas também pelo botão
 > "Transcrever" do topo e por outras abas (Biblioteca, Download). Quem não tem o
 > módulo ainda consegue, pela API, listar e transcrever itens públicos.
+> As ações que **mudam o acervo** por essas rotas divididas são barradas
+> (`403`): apagar (`DELETE /api/delete/…`, inclusive o original) e renomear
+> exigem **Transcrições**; criar pasta, mover para pasta,
+> cancelar/pausar/retomar transcrição e tentar de novo exigem **Transcrições ou
+> Biblioteca** (as duas telas fazem isso). Renomear e apagar pasta são **só do
+> administrador**, com ou sem módulo.
 >
 > **Biblioteca e Download** barram as APIs que só a aba deles usa (Biblioteca:
 > listar, apagar, baixar com extras e baixar em ZIP; Download: o download
 > avançado e a leitura de playlist). Ficam abertas, para quem tem acesso ao
 > item, as rotas que outras abas dividem com elas: baixar o arquivo original
 > (`/api/download-media/`) e abrir os extras (`/api/media-extra/`), que a aba
-> Transcrições também usa, e o download simples (`/api/yt-download-only`) do
-> botão do topo. Vídeos salvos e Carrosséis têm API própria e são barrados
-> por inteiro.
+> Transcrições também usa, e os downloads do botão do topo, que todas as
+> contas veem: o simples (`/api/yt-download-only`) e o **"Apenas baixar" em
+> lote** (`POST /api/transcribe-batch` com `transcribe=false`, até 150 links,
+> com tipo de mídia e qualidade). Tirar o Download Avançado de alguém tira a
+> tela de Download e a leitura de playlist, **não** o download em lote do
+> topo. Vídeos salvos e Carrosséis têm API própria e são barrados por inteiro.
 
 ### Como um item vai para a Área Pública
 
@@ -339,7 +391,15 @@ Para tirar alguém: *Admin → Usuários* → **Desativar** (derruba as sessões
 hora e bloqueia novos logins) ou **Remover**. Também dá para **encerrar as
 sessões** de uma pessoa sem desativar a conta. Cada um vê e encerra as
 próprias sessões em *Minha conta*. Trocar a senha (ou ativar o 2FA) derruba as
-outras sessões da própria pessoa.
+outras sessões da própria pessoa e troca o token da sessão atual (uma cópia do
+cookie dela deixa de valer); a pessoa continua conectada no aparelho em que fez
+a troca.
+
+> **Chaves de API não são de ninguém.** Uma chave criada em *API e Integrações*
+> vale como administrador e **não** é revogada quando a conta de quem a criou é
+> desativada, rebaixada ou removida. Ao tirar o acesso de um administrador,
+> revise as chaves em *API e Integrações* e revogue as que ele criou — quem
+> criou e quem revogou cada chave fica em *Usuários → Auditoria*.
 
 ---
 
@@ -371,8 +431,8 @@ do admin console para habilitar. Rode de novo depois de cada um desses passos.
 
 O script confere que o app está no ar, sobe o túnel e imprime o endereço
 `https://<nome>.<tailnet>.ts.net`. Ponha esse endereço em `PUBLIC_URL` no `.env`
-(é o que vai nos links de convite e de senha) e convide a equipe em
-*Admin → Usuários*.
+(é o que vai nos links de convite e de senha), **reinicie o app** (ele só lê o
+`.env` no boot) e convide a equipe em *Admin → Usuários*.
 
 Comandos auxiliares:
 

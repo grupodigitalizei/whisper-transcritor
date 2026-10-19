@@ -179,7 +179,11 @@ async function submitAdvancedDownload() {
     btn.disabled = true;
     let info;
     try {
-      const r = await fetch(`/api/resolve-playlist?url=${encodeURIComponent(singleUrl)}`);
+      const r = await fetch('/api/resolve-playlist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: singleUrl }),
+      });
       info = await r.json().catch(() => ({}));
       if (!r.ok) { showToast(info.detail || 'Erro ao ler a playlist.', 'error'); return; }
     } catch {
@@ -251,12 +255,13 @@ async function submitAdvancedDownload() {
     // Downloads aparecem (com progresso ao vivo) na Biblioteca de Mídia —
     // o polling da biblioteca (_ensureMediaProgressPolling) cuida do resto.
     // O POST já respondeu; o toast anterior sobrevive à navegação.
-    flashToast(
+    // Sem o módulo Biblioteca, fica aqui e diz onde o arquivo foi parar
+    // (a navegação voltaria 303 para esta mesma tela, em silêncio).
+    irParaPaginaComAviso('biblioteca',
       data.total > 1
         ? `${data.submitted}/${data.total} downloads iniciados.`
         : 'Download iniciado.',
       'success');
-    goToPage('biblioteca');
   } catch {
     showToast('Erro de rede ao iniciar download.', 'error');
   } finally {

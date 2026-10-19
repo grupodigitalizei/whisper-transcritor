@@ -72,7 +72,12 @@
     </nav>
 
 
-    <!-- Sidebar de pastas -->
+    <!-- Sidebar de pastas. É o filtro da tela de Transcrições: clicar numa
+         pasta abre /transcricoes?pasta=…, e as contagens são das transcrições
+         (/api/history). Para quem não tem Transcrições (inclusive quem tem só
+         a Biblioteca, que não filtra por esta barra), todo clique cairia no
+         "Transcrições não está liberada" — então ela não aparece. -->
+{% if _menu_livre or 'transcricoes' in paginas_permitidas %}
     <aside class="folder-sidebar" id="folder-sidebar" aria-label="Pastas">
       <div class="folder-sidebar-header">
         <span class="folder-sidebar-title">Pastas</span>
@@ -85,6 +90,7 @@
         <!-- populated by renderFolderTree() -->
       </div>
     </aside>
+{% endif %}
 
     <!-- Identidade da sessão + sair. Já vem preenchida do servidor quando há
          `usuario` (sem piscar "Carregando..."); loadSession() confirma depois.
