@@ -30,7 +30,11 @@ _REAL_ROTEIROS = os.path.join(_DADOS, "roteiros")
 # Arquivos de pastas do acervo: só mudam por ação de quem usa o app, então uma
 # mudança durante a suíte é teste gravando no dado real (ex.: um teste mandando
 # {"folder": "Outra"} sem isolar FOLDERS_FILE punha "Outra" na barra de Pastas).
-_REAIS_PASTAS = (os.path.join(_DADOS, "folders.json"), os.path.join(_DADOS, "public_folders.json"))
+_REAIS_PASTAS = (os.path.join(_DADOS, "folders.json"), os.path.join(_DADOS, "public_folders.json"),
+                 # revisão volta 6: o boot do app mexia nestes (jobs da API v1, fila de webhooks)
+                 os.path.join(_DADOS, "api_jobs.json"), os.path.join(_DADOS, "webhooks.json"),
+                 os.path.join(_DADOS, "webhook_deliveries.json"), os.path.join(_DADOS, "history.json"),
+                 os.path.join(_DADOS, "media.json"), os.path.join(_DADOS, "api_keys.json"))
 
 
 def _listar(pasta=_REAL):

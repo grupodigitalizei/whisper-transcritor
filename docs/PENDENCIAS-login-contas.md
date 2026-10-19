@@ -18,7 +18,10 @@
 >   teste): o QR saiu na tela e o hash confere nos dois sentidos. O venv de produção ainda NÃO tem
 >   o `segno` — rodar `pip install -r requirements.txt` antes de subir; o werkzeug não é
 >   dependência (o teste de compatibilidade é pulado sem ele).
-> - **Voltas 2 a 4** da revisão: ver os commits `322daf4`, `3604e0a` e o seguinte. Teste de ponta
+> - **Voltas 2 a 6** da revisão: commits `322daf4`, `3604e0a`, `cb44766`, `8b3bdd1` e o da volta 6
+>   (ZIP da Biblioteca sem repetidos e com teto; visibilidade em lote com os catálogos lidos uma
+>   vez; a suíte isola Roteiros, jobs da API v1 e webhooks do boot). Suíte: ~2.450 passando,
+>   2 pulados (os do werkzeug/segno sem o pacote). Teste de ponta
 >   a ponta contra o servidor rodando (HTTP: 2FA, convite, recuperação, módulos, trava, logout) e
 >   no navegador (menus por módulo, telas novas, link nas duas abas) feito.
 > - Ver o `git log` da branch para o detalhe; o que segue abaixo é o briefing original.

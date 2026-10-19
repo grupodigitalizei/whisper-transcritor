@@ -817,6 +817,12 @@ def test_lifespan_zera_jobs_velhos(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "_configure_subscriptions", lambda: None)
     monkeypatch.setattr(app.subscriptions, "start_poller", lambda: None)
     monkeypatch.setattr(app.subscriptions, "stop_poller", lambda: None)
+    # o boot também reconcilia os jobs da API v1 e liga a fila de webhooks — nos arquivos REAIS
+    # (api_jobs.json, webhook_deliveries.json): um job vivo do servidor virava "falhou" e saía
+    # webhook (revisão, volta 6)
+    monkeypatch.setattr(app, "_api_jobs_reconcile_on_boot", lambda: None)
+    monkeypatch.setattr(app.webhooks, "start", lambda *a, **k: None)
+    monkeypatch.setattr(app.webhooks, "stop", lambda *a, **k: None)
     try:
         run(go())
     finally:

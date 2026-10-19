@@ -908,9 +908,71 @@ def test_link_pelo_cookie_segunda_aba_e_cookie_vencido_mostram_abrir_de_novo():
     assert r["venc"] == {"titulo": "Abra o link de novo", "ruim": True}
 
 
-def test_conta_erro_de_codigo_mantem_a_senha_e_foca_o_codigo():
-    """Revisão volta 5: o conserto da volta 4 não tinha teste."""
+def _rodar_conta(prepara, acao="desligar"):
     codigo = _ler("static/js/pages/conta.js")
-    assert "const erroDeCodigo = !r.ok && r.status === 403 && /^Código/.test(_contaErro(r, ''));" in codigo
-    assert "if (!erroDeCodigo) campo.value = '';" in codigo
-    assert "(erroDeCodigo ? campoCodigo : campo).focus();" in codigo
+    return _node(f"const CODIGO = {json.dumps(codigo)};\n" + _DOM_FALSO + r"""
+const ctx = { console, Promise, JSON, Array, String, Number, Object, setTimeout,
+  esc: (s) => String(s), showToast() {}, showConfirm: async () => true,
+  document: { getElementById: el, querySelectorAll: () => [] } };
+vm.createContext(ctx);
+vm.runInContext(CODIGO, ctx);
+vm.runInContext(`
+  _contaMsg = (id, t) => { (globalThis.msgs = globalThis.msgs || []).push([id, t]); };
+  _contaRender2fa = () => {}; _contaOcultarSenhas = () => {};
+  globalThis.releu = 0; _contaRecarregar = async () => { globalThis.releu += 1; };
+  _conta = { seguranca: {}, sessoes: [] };
+  _contaPedido = '""" + acao + r"""';
+`, ctx);
+(async () => {
+  """ + prepara + r"""
+  await ctx.confirmarSenha2faConta();
+  console.log(JSON.stringify({ senha: el('ct-2fa-senha-campo').value, codigo: el('ct-2fa-codigo-campo').value,
+    foco, releu: ctx.releu, msgs: ctx.msgs || [] }));
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+
+
+def test_conta_erro_de_codigo_mantem_a_senha_e_foca_o_codigo():
+    """Revisão voltas 5 e 6: executa o fluxo (antes era só leitura do fonte)."""
+    r = _rodar_conta(r"""
+      vm.runInContext(`_contaApi = async () => ({ ok: false, status: 403, data: { detail: 'Código incorreto.' } });`, ctx);
+      el('ct-2fa-senha-campo').value = 'senha-certa-123'; el('ct-2fa-codigo-campo').value = '000000';
+    """)
+    assert r["senha"] == "senha-certa-123" and r["codigo"] == "" and r["foco"] == "ct-2fa-codigo-campo"
+    r = _rodar_conta(r"""
+      vm.runInContext(`_contaApi = async () => ({ ok: false, status: 403, data: { detail: 'Senha incorreta.' } });`, ctx);
+      el('ct-2fa-senha-campo').value = 'senha-errada-12'; el('ct-2fa-codigo-campo').value = '123456';
+    """)
+    assert r["senha"] == "" and r["foco"] == "ct-2fa-senha-campo"
+
+
+def test_conta_tela_velha_relê_o_estado_em_vez_de_repetir_o_erro():
+    r = _rodar_conta(r"""
+      vm.runInContext(`_contaApi = async () => ({ ok: false, status: 400, data: { detail: 'Digite o código do aplicativo (ou um código de recuperação) para confirmar.' } });`, ctx);
+      el('ct-2fa-senha-campo').value = 'senha-certa-123';
+    """, acao="ativar")
+    assert r["releu"] == 1
+    r = _rodar_conta(r"""
+      vm.runInContext(`_contaApi = async () => ({ ok: false, status: 400, data: { detail: 'Ative a verificação em duas etapas antes de gerar códigos de recuperação.' } });`, ctx);
+      el('ct-2fa-senha-campo').value = 'senha-certa-123'; el('ct-2fa-codigo-campo').value = '123456';
+    """, acao="novos")
+    assert r["releu"] == 1
+
+
+def test_usuarios_400_relê_a_lista_e_criar_admin_mantem_a_senha_em_409():
+    r = _rodar_usr(r"""
+      const gets = () => chamadas.filter(c => c[0] === 'GET' && c[1].startsWith('/api/contas/admin/usuarios')).length;
+      const antes = gets();
+      await ctx._usrDepois({ ok: false, status: 400, data: { detail: 'Digite sua senha para confirmar.' } }, '', 7);
+      const releu = gets() - antes;
+      ctx._usrDados = { email_configurado: false };
+      ctx._usrApi = async (m, url) => { chamadas.push([m, url]);
+        return m === 'POST' ? { ok: false, status: 409, data: { detail: 'Já existe uma conta com este e-mail.' } }
+                            : { ok: true, status: 200, data: { usuarios: [], eu: 1, modulos: [] } }; };
+      ctx.document.getElementById('usr-novo-email').value = 'nova@teste.local';
+      ctx.document.getElementById('usr-novo-admin').checked = true;
+      ctx.document.getElementById('usr-novo-senha').value = 'senha-do-admin-1';
+      await ctx.criarUsuario({ preventDefault() {} });
+      console.log(JSON.stringify({ releu, senha: ctx.document.getElementById('usr-novo-senha').value }));
+    """)
+    assert r["releu"] == 1 and r["senha"] == "senha-do-admin-1"

@@ -3547,3 +3547,43 @@ def test_visibilidade_em_lista_le_os_catalogos_uma_vez(monkeypatch):
     assert all(visivel(f"a{i}.mp4") for i in range(300)) and leituras["n"] == 1
     assert not visivel("priv.webm") and not visivel("priv.mp4")      # stem com entrada privada
     assert visivel("a1.mp4") == wa._arquivo_visivel_para_equipe("a1.mp4")
+
+
+def test_zip_da_biblioteca_sem_repetidos_com_teto_e_catalogo_lido_uma_vez(monkeypatch, tmp_path):
+    """Revisão volta 6: o mesmo arquivo repetido virava um ZIP gigante no disco, e a regra de
+    visibilidade relia os catálogos a cada nome."""
+    up = tmp_path / "up"
+    up.mkdir()
+    (up / "pub.mp4").write_bytes(b"x" * 1000)
+    monkeypatch.setattr(wa, "UPLOAD_DIR", str(up))
+    leituras = {"n": 0}
+
+    def hist():
+        leituras["n"] += 1
+        return []
+    monkeypatch.setattr(wa, "_load_history", hist)
+    monkeypatch.setattr(wa, "_load_media", lambda: [{"file": "pub.mp4", "status": "done", "visibility": "public"}])
+    vistos = {"n": 0}
+    orig_nome = wa._original_media_name_for
+
+    def conta_nome(fn):
+        vistos["n"] += 1                                     # uma vez por item que entra no ZIP
+        return orig_nome(fn)
+    monkeypatch.setattr(wa, "_original_media_name_for", conta_nome)
+
+    async def zip_falso(montar, zip_path):
+        raise wa.HTTPException(418, "parou aqui")
+    monkeypatch.setattr(wa, "_zip_em_thread", zip_falso)
+    ck = sessao("public", modulos=["biblioteca"])
+    corpo = {"files": json.dumps(["pub.mp4"] * 500)}
+    from urllib.parse import urlencode
+    s, _h, b = chamar(wa.app, "POST", "/api/download-media-zip", body=urlencode(corpo).encode(),
+                      headers={"content-type": "application/x-www-form-urlencoded", "origin": "http://testserver"},
+                      cookies=ck)
+    assert leituras["n"] <= 2, leituras                      # não item a item
+    assert s == 418 and vistos["n"] == 1, (s, b, vistos)      # 500 repetições viram 1 item
+    corpo = {"files": json.dumps([f"f{i}.mp4" for i in range(wa._ZIP_MAX_ITENS + 1)])}
+    s, _h, b = chamar(wa.app, "POST", "/api/download-media-zip", body=urlencode(corpo).encode(),
+                      headers={"content-type": "application/x-www-form-urlencoded", "origin": "http://testserver"},
+                      cookies=ck)
+    assert s == 400 and "grande demais" in json_de(b)["detail"]

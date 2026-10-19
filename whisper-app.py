@@ -287,6 +287,20 @@ def _require_file_access(filename: str, request: Request) -> None:
         raise HTTPException(404, "Arquivo não encontrado")
 
 
+def _acesso_em_lote(request: Request):
+    """`conferir(nome)` que levanta 404 como `_require_file_access`, mas com os catálogos
+    lidos UMA vez para a lista inteira (revisão, volta 6: chamar a regra item a item relia os
+    JSON a cada nome, dentro do laço de eventos)."""
+    if _is_admin(request):
+        return lambda _nome: None
+    visivel = _visibilidade_da_equipe()
+
+    def conferir(nome: str) -> None:
+        if not visivel(nome):
+            raise HTTPException(404, "Arquivo não encontrado")
+    return conferir
+
+
 def _arquivo_visivel_para_equipe(filename: str) -> bool:
     """A regra inteira de `_require_file_access` (nome exato + stem), para quem confere fora de
     um pedido — o job do carrossel relê a transcrição depois (revisão, volta 3: só o nome
@@ -1505,6 +1519,7 @@ def _set_task(task_id: str, **kw):
 # Teto de URLs por envio em lote. O Download Avançado já tinha o seu
 # (_ADVANCED_MAX_TOTAL_ITEMS); este fluxo não herdou o cuidado.
 _BATCH_MAX_ITEMS = 150
+_ZIP_MAX_ITENS = 2000            # ZIPs de seleção (Repositório de Mídia, transcrições)
 
 _ACTIVE_STATES = ("queued", "processing", "paused")
 
@@ -3596,16 +3611,22 @@ async def api_download_media_zip(request: Request, files: str = Form(...),
         raise HTTPException(400, f"Parâmetro 'files' inválido: {e}")
     if not filenames:
         raise HTTPException(400, "Nenhum arquivo selecionado")
+    if not all(isinstance(f, str) for f in filenames):
+        raise HTTPException(400, "Cada item de 'files' deve ser string")
+    # Sem repetidos e com teto (revisão, volta 6): o mesmo vídeo repetido milhares de vezes
+    # num pedido de 26 KB virava um ZIP de dezenas de GB gravado no disco do app.
+    filenames = list(dict.fromkeys(filenames))
+    if len(filenames) > _ZIP_MAX_ITENS:
+        raise HTTPException(400, f"Seleção grande demais (máximo de {_ZIP_MAX_ITENS} itens por ZIP).")
+    conferir = _acesso_em_lote(request)
 
     uploads_real = os.path.realpath(UPLOAD_DIR)
     entries = []
     for fn in filenames:
-        if not isinstance(fn, str):
-            raise HTTPException(400, "Cada item de 'files' deve ser string")
         fn = _safe_filename(fn)
         # Mesma regra da rota individual: um item privado no meio da seleção é
         # pedido forjado, então derruba o ZIP inteiro em vez de sair de fora.
-        _require_file_access(fn, request)
+        conferir(fn)
         path = os.path.join(UPLOAD_DIR, fn)
         if os.path.commonpath([os.path.realpath(path), uploads_real]) != uploads_real:
             continue
@@ -3913,8 +3934,9 @@ async def api_transcribe_existing(request: Request,
     _assert_task_capacity(len(pedidos))
 
     iniciados, ignorados = [], []
-    for filename in pedidos:
-        _require_file_access(filename, request)
+    conferir = _acesso_em_lote(request)
+    for filename in list(dict.fromkeys(pedidos)):
+        conferir(filename)
         caminho = os.path.join(UPLOAD_DIR, filename)
         if not os.path.isfile(caminho):
             ignorados.append({"file": filename, "motivo": "o arquivo não está mais no disco"})
@@ -4245,8 +4267,8 @@ async def api_download_selected_zip(request: Request, files: str = Form(...),
         raise HTTPException(400, "Cada item de 'files' deve ser string")
     # nomes repetidos não pesam duas vezes, e a lista tem teto (cada item é conferido)
     filenames = list(dict.fromkeys(filenames))
-    if len(filenames) > 5000:
-        raise HTTPException(400, "Seleção grande demais (máximo de 5000 itens por ZIP).")
+    if len(filenames) > _ZIP_MAX_ITENS:
+        raise HTTPException(400, f"Seleção grande demais (máximo de {_ZIP_MAX_ITENS} itens por ZIP).")
     visivel = None if _is_admin(request) else _visibilidade_da_equipe()
 
     # Parse format whitelist
@@ -5164,11 +5186,12 @@ async def api_retry_batch(request: Request, files: str = Form(...)):
     _assert_task_capacity(len(filenames))
 
     results = []
+    conferir = _acesso_em_lote(request)
     for fn in filenames:
         if not isinstance(fn, str):
             continue
         try:
-            _require_file_access(fn, request)
+            conferir(fn)
             r = _retry_item(fn)
             results.append({"file": fn, "ok": True, **r})
         except HTTPException as e:

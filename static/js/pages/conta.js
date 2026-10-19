@@ -426,7 +426,9 @@ async function confirmarSenha2faConta(ev) {
   if (!r.ok) {
     // 400 que pede o código numa ação que não mostrava o campo: o 2FA foi ligado em outra aba
     // e esta tela ficou velha — relê o estado e fecha a etapa, em vez de repetir o erro.
-    if (r.status === 400 && /código/i.test(_contaErro(r, '')) && !pedeCodigo) {
+    // ... e o contrário: o 2FA foi DESLIGADO em outra aba e a ação pedia o código
+    if (r.status === 400 && (/código/i.test(_contaErro(r, '')) && !pedeCodigo
+                             || /^Ative a verificação/.test(_contaErro(r, '')))) {
       fecharSenha2faConta();
       _contaMsg('ct-2fa-msg', 'A verificação em duas etapas mudou em outra aba ou aparelho. A tela foi atualizada.', 'error');
       _contaRecarregar();

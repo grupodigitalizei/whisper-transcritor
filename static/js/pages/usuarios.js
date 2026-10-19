@@ -531,6 +531,8 @@ async function _usrConvite(u) {
   if (!r.ok) {
     if (_usrTratarBloqueio(r)) return;
     showToast(_usrErro(r, 'Não foi possível enviar o convite.'), 'error');
+    // 400/404: a conta mudou (criou a senha, foi removida) — relê para o menu acompanhar
+    if (r.status === 400 || r.status === 404) await carregarUsuarios(u.id);
     return;
   }
   // 200 mesmo quando o convite não saiu: a mensagem do servidor diz por quê
@@ -619,6 +621,7 @@ async function salvarModulosUsuario(ev) {
   if (!r.ok) {
     if (_usrTratarBloqueio(r)) return;
     _usrMsg('usr-modulos-msg', _usrErro(r, 'Não foi possível salvar os módulos.'), 'error');
+    if (r.status === 404) await carregarUsuarios();                         // a conta sumiu
     return;
   }
   fecharModalUsuarios('usr-modulos-overlay');
@@ -734,6 +737,7 @@ async function confirmarRemoverUsuario(ev) {
   if (!r.ok) {
     if (_usrTratarBloqueio(r)) return;
     _usrMsg('usr-remover-msg', _usrErro(r, 'Não foi possível remover a conta.'), 'error');
+    if (r.status === 400 || r.status === 404) await carregarUsuarios(u.id);   // virou admin, sumiu
     return;
   }
   const email = u.email;
