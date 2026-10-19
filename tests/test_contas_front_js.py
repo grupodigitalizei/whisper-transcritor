@@ -1086,12 +1086,13 @@ const enviados = [], avisos = [];
 const els = {};
 function el(id) { return els[id] || (els[id] = { id, value: 'x', checked: false }); }
 let n = 0;
+let resposta = (nome) => (++n === 1 ? 200 : 429);       // 1ª rodada: o 2º arquivo leva 429
 const ctx = { console, JSON, Promise,
   document: { getElementById: el, querySelector: () => null },
   FormData: class { append(k, v) { if (k === 'file') this.f = v; } },
-  fetch: async (url, o) => { enviados.push(o.body.f); n++;
-    return n === 1 ? { ok: true, json: async () => ({ task_id: 't', filename: 'a' }) }
-                   : { ok: false, status: 429, json: async () => ({ detail: 'cheio' }) }; },
+  fetch: async (url, o) => { enviados.push(o.body.f); const st = resposta(o.body.f);
+    return st === 200 ? { ok: true, json: async () => ({ task_id: 't', filename: 'a' }) }
+                      : { ok: false, status: st, json: async () => ({ detail: 'não' }) }; },
   resolveModalFolder: () => ({ ok: true, folder: '' }), closeModal() {}, showProgress() {}, hideProgress() {},
   _uploadStart() {}, _uploadEnd() {}, loadHistory: async () => {}, pollProgressForRow() {}, loadFolders() {},
   renderPendingFiles() {}, clearPendingFiles() { ctx.limpou = true; },
@@ -1101,9 +1102,61 @@ vm.runInContext(CODIGO, ctx);
 vm.runInContext("pendingFiles = ['a', 'b', 'c', 'd'];", ctx);
 (async () => {
   await ctx.startTranscription();
-  console.log(JSON.stringify({ enviados, resto: vm.runInContext('pendingFiles', ctx), limpou: ctx.limpou,
-                               avisos }));
+  const r1 = { enviados: enviados.splice(0), resto: vm.runInContext('pendingFiles', ctx), limpou: ctx.limpou,
+               avisos: avisos.splice(0) };
+  // 2ª rodada, servidor livre: o status do 429 anterior não pode travar a fila
+  resposta = () => 200;
+  await ctx.startTranscription();
+  const r2 = { enviados: enviados.splice(0), limpou: ctx.limpou };
+  // 3ª rodada: um 413 (grande demais) no meio NÃO para a fila
+  ctx.limpou = false;
+  vm.runInContext("pendingFiles = ['x', 'grande', 'y'];", ctx);
+  resposta = (nome) => (nome === 'grande' ? 413 : 200);
+  await ctx.startTranscription();
+  const r3 = { enviados: enviados.splice(0), limpou: ctx.limpou };
+  console.log(JSON.stringify({ r1, r2, r3 }));
 })().catch(e => { console.error(e); process.exit(1); });
 """)
-    assert r["enviados"] == ["a", "b"] and r["resto"] == ["b", "c", "d"] and r["limpou"] is False, r
-    assert any("continuam selecionados" in a for a in r["avisos"]), r
+    r1, r2, r3 = r["r1"], r["r2"], r["r3"]
+    assert r1["enviados"] == ["a", "b"] and r1["resto"] == ["b", "c", "d"] and r1["limpou"] is False, r
+    assert any("continuam selecionados" in a for a in r1["avisos"]), r
+    assert r2 == {"enviados": ["b", "c", "d"], "limpou": True}, r
+    assert r3 == {"enviados": ["x", "grande", "y"], "limpou": True}, r
+
+
+def test_tela_enviar_para_no_429_e_deixa_so_os_que_faltam_no_campo():
+    # Revisão volta 12: o campo guardava os já enviados e o próximo clique os duplicava.
+    codigo = _ler("static/js/pages/enviar.js")
+    r = _node(f"const CODIGO = {json.dumps(codigo)};\n" + r"""
+const vm = require('vm');
+const els = {};
+function el(id) { return els[id] || (els[id] = { id, value: '', checked: false, disabled: false,
+  files: id === 'enviar-files' ? ['a', 'b', 'c', 'd'] : [] }); }
+const enviados = [], avisos = [];
+let resposta = (f) => (f === 'c' ? 429 : 200);
+class DataTransfer { constructor() { const l = []; this.items = { add: (f) => l.push(f) }; this.files = l; } }
+const ctx = { console, JSON, Promise, Array, DataTransfer,
+  document: { getElementById: el, querySelector: () => null, querySelectorAll: () => [] },
+  _ultimoEnvioStatus: 0,
+  sendFile: async (f) => { enviados.push(f); const st = resposta(f); ctx._ultimoEnvioStatus = st === 200 ? 0 : st;
+                           return st === 200; },
+  _extractUrlsFromText: () => [], showToast: (m) => avisos.push(m), loadFolders: async () => {},
+  loadHistory: async () => {} };
+ctx.window = ctx;
+vm.createContext(ctx);
+vm.runInContext(CODIGO, ctx);
+for (const nome of ['_enviarPastaEscolhida', '_enviarRenderRecentes', '_enviarCarregarKb', 'enviarAtualizarResumo',
+                    '_enviarPopularPastas', '_enviarPastaCobertora']) {
+  vm.runInContext(`${nome} = ${nome === '_enviarPastaEscolhida' ? "() => ({ ok: true, folder: '' })" : '() => true'};`, ctx);
+}
+(async () => {
+  await ctx.enviarTudo();
+  const r1 = { enviados: enviados.splice(0), campo: Array.from(el('enviar-files').files), avisos: avisos.splice(0) };
+  resposta = () => 200;
+  await ctx.enviarTudo();
+  console.log(JSON.stringify({ r1, r2: enviados.splice(0) }));
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+    assert r["r1"]["enviados"] == ["a", "b", "c"] and r["r1"]["campo"] == ["c", "d"], r
+    assert any("Envio interrompido" in a for a in r["r1"]["avisos"]), r
+    assert r["r2"] == ["c", "d"], r                         # nada de reenviar a e b

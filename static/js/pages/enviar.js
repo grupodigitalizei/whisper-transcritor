@@ -162,11 +162,24 @@ async function enviarTudo() {
       }
     }
     let okArq = 0;
-    for (const f of arquivos) {
-      if (await sendFile(f, model, language, 'transcribe', false, pasta.folder)) okArq++;
-      else if (_ultimoEnvioStatus === 429) break;   // teto cheio: o resto fica no campo
+    let parouEm = -1;
+    for (let i = 0; i < arquivos.length; i++) {
+      if (await sendFile(arquivos[i], model, language, 'transcribe', false, pasta.folder)) okArq++;
+      else if (_ultimoEnvioStatus === 429) { parouEm = i; break; }   // teto cheio: para aqui
     }
-    if (arquivos.length) {
+    if (parouEm >= 0) {
+      // No campo ficam SÓ os que faltam: com os já enviados, o próximo clique os duplicava.
+      const resto = arquivos.slice(parouEm);
+      try {
+        const dt = new DataTransfer();
+        resto.forEach(f => dt.items.add(f));
+        input.files = dt.files;
+      } catch { /* navegador sem DataTransfer: o campo fica como estava */ }
+      if (okArq) enviou = true;
+      enviarAtualizarResumo();
+      showToast(`Envio interrompido: o servidor está cheio agora. ${okArq} enviado${okArq === 1 ? '' : 's'}; `
+        + `${resto.length} arquivo${resto.length > 1 ? 's continuam' : ' continua'} no campo para enviar depois.`, 'error');
+    } else if (arquivos.length) {
       if (okArq) {
         enviou = true;
         showToast(`${okArq}/${arquivos.length} arquivo${arquivos.length > 1 ? 's' : ''} enviado${arquivos.length > 1 ? 's' : ''}!`,
