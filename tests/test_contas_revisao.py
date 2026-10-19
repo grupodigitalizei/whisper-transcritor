@@ -341,24 +341,33 @@ def test_login_gasta_tempo_parecido_nos_tres_casos():
     import statistics
     u = usuarios.criar("tempo@teste.local", senha=SENHA)
 
-    def medir(email, senha):
-        amostras = []
-        for _ in range(5):
-            t0 = time.perf_counter()
-            try:
-                acesso.autenticar(email, senha)
-            except ContaErro:
-                pass
-            amostras.append(time.perf_counter() - t0)
-            with db.write() as c:                      # não deixa a trava fechar
-                c.execute("DELETE FROM tentativas_login")
-        return statistics.median(amostras)
+    casos = (("ninguem@teste.local", SENHA), (u.email, "senha-errada-123456"), (u.email, SENHA))
 
-    medir(u.email, SENHA)                              # aquece
-    inexistente = medir("ninguem@teste.local", SENHA)
-    errada = medir(u.email, "senha-errada-123456")
-    certa = medir(u.email, SENHA)
-    tempos = (inexistente, errada, certa)
+    def uma_vez(email, senha):
+        t0 = time.perf_counter()
+        try:
+            acesso.autenticar(email, senha)
+        except ContaErro:
+            pass
+        dt = time.perf_counter() - t0
+        with db.write() as c:                          # não deixa a trava fechar
+            c.execute("DELETE FROM tentativas_login")
+        return dt
+
+    def medir():
+        # intercalado: um pico de carga da máquina pega os três casos por igual (revisão,
+        # volta 9: medidos em bloco, falhava com outra suíte rodando ao lado)
+        amostras = [[], [], []]
+        for _ in range(5):
+            for i, (email, senha) in enumerate(casos):
+                amostras[i].append(uma_vez(email, senha))
+        return tuple(statistics.median(a) for a in amostras)
+
+    uma_vez(u.email, SENHA)                            # aquece
+    for _tentativa in range(3):                        # sem gastar_custo a razão é ~100x: não some
+        tempos = medir()
+        if max(tempos) < 2 * min(tempos):
+            break
     assert max(tempos) < 2 * min(tempos), tempos
 
 

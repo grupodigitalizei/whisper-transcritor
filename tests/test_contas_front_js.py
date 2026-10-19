@@ -1042,3 +1042,31 @@ def test_rotulos_dos_avisos_de_modulo_sao_os_do_catalogo():
     paginas = paginas[:paginas.index("};")]
     concedidos = {m.chave for m in modulos.CATALOGO if not m.so_admin}
     assert concedidos <= set(re.findall(r"'([a-z-]+)':", paginas)), concedidos
+
+
+def test_download_avancado_leva_o_aviso_de_corte_para_a_outra_pagina():
+    # Revisão volta 9: o aviso ia num toast que a navegação logo depois apagava.
+    codigo = _ler("static/js/pages/download.js")
+    r = _node(f"const CODIGO = {json.dumps(codigo)};\n" + r"""
+const vm = require('vm');
+const els = {};
+function el(id) { return els[id] || (els[id] = { id, value: id === 'adv-url-input' ? 'https://a.exemplo/v' : '',
+  checked: false, disabled: false, innerHTML: '', style: {}, textContent: '',
+  getAttribute: () => 'false', setAttribute() {} }); }
+const avisos = [];
+class FD { append() {} }
+const ctx = { console, Promise, JSON, FormData: FD,
+  document: { getElementById: el, querySelectorAll: () => [] },
+  showToast: (m, t) => avisos.push(['toast', m, t]),
+  irParaPaginaComAviso: (id, m, t) => avisos.push(['ir', m, t]),
+  showConfirm: async () => true,
+  fetch: async () => ({ ok: true, json: async () => ({ submitted: 150, total: 150, truncated: true }) }) };
+vm.createContext(ctx);
+vm.runInContext(CODIGO, ctx);
+(async () => {
+  await ctx.submitAdvancedDownload();
+  console.log(JSON.stringify(avisos));
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+    ir = [a for a in r if a[0] == "ir"]
+    assert len(ir) == 1 and "limite atingido" in ir[0][1] and ir[0][2] != "success", r

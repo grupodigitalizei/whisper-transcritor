@@ -48,6 +48,9 @@ _REAL = os.path.join(_DADOS, "carousels")
 _REAL_VIDEOS = os.path.join(_DADOS, "videos")
 _REAL_CONTAS = os.path.join(_DADOS, "contas")
 _REAL_ROTEIROS = os.path.join(_DADOS, "roteiros")
+# revisão volta 9: uploads e resultados também (um teste com a proteção quebrada gravava lá)
+_REAL_UPLOADS = os.path.join(_DADOS, "uploads")
+_REAL_RESULTS = os.path.join(_DADOS, "results")
 # Arquivos de pastas do acervo: só mudam por ação de quem usa o app, então uma
 # mudança durante a suíte é teste gravando no dado real (ex.: um teste mandando
 # {"folder": "Outra"} sem isolar FOLDERS_FILE punha "Outra" na barra de Pastas).
@@ -197,7 +200,16 @@ def _servidor_no_ar_nesta_copia() -> list[int]:
         except (OSError, subprocess.SubprocessError):
             continue
         partes = [os.path.basename(x) for x in cmd.split()]
-        if "whisper-app.py" in partes or any(x.startswith("uvicorn") for x in partes):
+        if not ("whisper-app.py" in partes or any(x.startswith("uvicorn") for x in partes)):
+            continue
+        # e escutando numa porta: um `tail -f whisper-app.py` ou um editor aberto não é o app
+        # (revisão, volta 9)
+        try:
+            escuta = subprocess.run(["lsof", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-t"],
+                                    capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if escuta:
             pids.append(pid)
     return pids
 
@@ -209,8 +221,8 @@ def _dados_reais_intocados():
         import warnings
         # contas.db (sessões) e os JSON do acervo o servidor grava sozinho: esses ficam sem
         # conferência nesta rodada; o resto (carrosséis, Vídeos salvos, pastas, Roteiros) não
-        warnings.warn(f"o app está no ar nesta cópia (PID {servidor}): contas e history/media/"
-                      "api_jobs/api_keys ficam sem conferência nesta rodada. Pare o servidor "
+        warnings.warn(f"o app está no ar nesta cópia (PID {servidor}): contas, uploads, results e "
+                      "history/media/api_jobs/api_keys ficam sem conferência nesta rodada. Pare o servidor "
                       "para a suíte conferir tudo.", stacklevel=1)
     antes = _listar()
     antes_videos = _assinatura_videos()
@@ -218,6 +230,7 @@ def _dados_reais_intocados():
     antes_pastas = _assinatura_pastas()
     antes_do_servidor = _assinatura_pastas(_REAIS_DO_SERVIDOR)
     antes_roteiros = _assinatura(_REAL_ROTEIROS)
+    antes_acervo = set() if servidor else (_assinatura(_REAL_UPLOADS) | _assinatura(_REAL_RESULTS))
     yield
     _esperar_jobs()
     novos = _listar() - antes
@@ -229,6 +242,8 @@ def _dados_reais_intocados():
         assert not mudou, f"a suíte mexeu na pasta real de contas (login): {sorted(mudou, key=str)[:5]}"
         mudou = _assinatura_pastas(_REAIS_DO_SERVIDOR) ^ antes_do_servidor
         assert not mudou, f"a suíte mexeu nos catálogos reais do acervo: {sorted(mudou, key=str)}"
+        mudou = (_assinatura(_REAL_UPLOADS) | _assinatura(_REAL_RESULTS)) ^ antes_acervo
+        assert not mudou, f"a suíte gravou em uploads/ ou results/ reais: {sorted(mudou, key=str)[:5]}"
     mudou = _assinatura_pastas() ^ antes_pastas
     assert not mudou, f"a suíte mexeu nas pastas reais do acervo (folders.json): {sorted(mudou, key=str)}"
     mudou = _assinatura(_REAL_ROTEIROS) ^ antes_roteiros

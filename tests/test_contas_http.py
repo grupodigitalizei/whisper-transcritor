@@ -75,7 +75,7 @@ class Correio:
 
 
 @pytest.fixture(autouse=True)
-def env(tmp_path, monkeypatch):
+def env(tmp_path, tmp_path_factory, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("rede real em teste")
     monkeypatch.setattr(requests.Session, "send", boom)
@@ -100,6 +100,13 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(apikeys, "_invalid_locked_until", 0.0)
     monkeypatch.setattr(apikeys, "_usage", deque(maxlen=200))
     monkeypatch.setattr(wa, "HISTORY_FILE", str(tmp_path / "history.json"))
+    # revisão volta 9: sem isto, um teste cuja proteção falhava gravava upload e media.json
+    # na pasta de dados de verdade (testes que montam o próprio acervo trocam de novo)
+    isolado = tmp_path_factory.mktemp("acervo")      # fora do tmp_path, que testes listam
+    for nome, attr in (("uploads", "UPLOAD_DIR"), ("results", "RESULTS_DIR")):
+        (isolado / nome).mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(wa, attr, str(isolado / nome))
+    monkeypatch.setattr(wa, "MEDIA_FILE", str(isolado / "media.json"))
     # tarefas em memória por teste: desde a volta 8 a tarefa nasce "queued" no pedido, e uma
     # de um teste anterior travava o arquivo de mesmo nome no seguinte (409)
     monkeypatch.setattr(wa, "_tasks", {})
@@ -3812,3 +3819,52 @@ def test_zip_de_transcricoes_aceita_5000_e_le_os_catalogos_uma_vez(monkeypatch, 
     grande = json.dumps([f"g{i}.mp4" for i in range(wa._ZIP_MAX_TRANSCRICOES + 1)])
     s, _h, b = _form_lote("/api/download-selected-zip", {"files": grande, "formats": "txt"}, ck)
     assert s == 400 and "grande demais" in json_de(b)["detail"]
+
+
+def test_rotas_de_link_respondem_429_com_a_rede_cheia(monkeypatch):
+    """Revisão volta 9: o teto de rede só era testado na função; voltar uma rota para o
+    pool padrão passava calado."""
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_quem_chama", lambda r: "eu")
+    monkeypatch.setattr(wa, "_rede_em_uso", {"eu": wa._REDE_POR_PESSOA})
+    disparos = []
+    monkeypatch.setattr(wa, "_kickoff_download_only", lambda *a, **k: disparos.append(a) or {"task_id": "t"})
+    monkeypatch.setattr(wa, "_kickoff_url_transcription", lambda *a, **k: disparos.append(a) or {"task_id": "t"})
+    ck = sessao("public", modulos=["download", "transcricoes", "biblioteca"])
+    s, _h, b = post("/api/resolve-playlist", {"url": "https://a.exemplo/lista"}, cookies=ck)
+    assert s == 429, (s, b)
+    s, _h, b = _form_lote("/api/transcribe-batch", {"urls": "https://a.exemplo/1"}, ck)
+    assert s == 429, (s, b)
+    s, _h, b = _form_lote("/api/download-advanced", {"url": "https://a.exemplo/1"}, ck)
+    assert s == 429, (s, b)
+    assert disparos == []
+
+
+def test_download_avancado_nao_engole_o_429_da_expansao(monkeypatch):
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_validate_media_url", lambda u: u)
+    disparos = []
+    monkeypatch.setattr(wa, "_kickoff_download_only", lambda *a, **k: disparos.append(a) or {"task_id": "t"})
+
+    def cheia(_u):
+        raise wa.HTTPException(429, "Há muitas buscas de link em andamento.")
+    monkeypatch.setattr(wa, "_resolve_playlist_urls", cheia)
+    s, _h, b = _form_lote("/api/download-advanced", {"url": "https://a.exemplo/lista", "playlist": "true"},
+                          sessao("admin"))
+    assert s == 429 and disparos == [], (s, b, disparos)
+
+
+def test_busca_de_playlist_passa_pelo_pool_de_rede(monkeypatch):
+    # a parte lenta (yt-dlp) é a que esgotava o pool padrão; a validação só vem antes
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_validate_media_url", lambda u: u)
+    monkeypatch.setattr(wa, "_resolve_playlist_urls", lambda u: ([u], None))
+    pelo_pool = []
+    original = wa._em_thread_de_rede
+
+    async def espia(request, fn, *args):
+        pelo_pool.append(getattr(fn, "__name__", ""))
+        return await original(request, fn, *args)
+    monkeypatch.setattr(wa, "_em_thread_de_rede", espia)
+    s, _h, b = post("/api/resolve-playlist", {"url": "https://a.exemplo/lista"}, cookies=sessao("admin"))
+    assert s == 200 and "<lambda>" in pelo_pool and len(pelo_pool) == 2, (s, b, pelo_pool)

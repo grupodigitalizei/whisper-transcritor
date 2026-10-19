@@ -241,11 +241,12 @@ async function submitAdvancedDownload() {
     const res = await fetch('/api/download-advanced', { method: 'POST', body: fd });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) { showToast(data.detail || 'Erro ao iniciar download.', 'error'); return; }
-    showToast(
-      data.total > 1
-        ? `${data.submitted}/${data.total} downloads iniciados${data.truncated ? ' (limite atingido — o restante ficou de fora)' : ''}.`
-        : 'Download iniciado.',
-      'success');
+    // Uma mensagem só: o aviso de corte ia num toast que a navegação logo abaixo apagava
+    // (revisão, volta 9), e quem tem o Repositório de Mídia nunca o via.
+    const msgInicio = data.total > 1
+      ? `${data.submitted}/${data.total} downloads iniciados${data.truncated ? ' (limite atingido — o restante ficou de fora)' : ''}.`
+      : 'Download iniciado.';
+    const tipoInicio = data.truncated ? '' : 'success';
     if (isBatch) {
       document.getElementById('adv-urls-batch').value = '';
       _updateAdvBatchCount();
@@ -257,11 +258,7 @@ async function submitAdvancedDownload() {
     // O POST já respondeu; o toast anterior sobrevive à navegação.
     // Sem o módulo Biblioteca, fica aqui e diz onde o arquivo foi parar
     // (a navegação voltaria 303 para esta mesma tela, em silêncio).
-    irParaPaginaComAviso('biblioteca',
-      data.total > 1
-        ? `${data.submitted}/${data.total} downloads iniciados.`
-        : 'Download iniciado.',
-      'success');
+    irParaPaginaComAviso('biblioteca', msgInicio, tipoInicio);
   } catch {
     showToast('Erro de rede ao iniciar download.', 'error');
   } finally {
