@@ -1070,3 +1070,40 @@ vm.runInContext(CODIGO, ctx);
 """)
     ir = [a for a in r if a[0] == "ir"]
     assert len(ir) == 1 and "limite atingido" in ir[0][1] and ir[0][2] != "success", r
+
+
+def test_envio_de_varios_arquivos_para_no_429_e_guarda_o_resto():
+    # Revisão volta 11: com o teto cheio, cada arquivo subia inteiro para ouvir o mesmo 429,
+    # e a seleção era apagada.
+    js = _ler("static/js/common.js")
+    ini = js.index("async function startTranscription()")
+    fim = js.index("\nasync function sendFile(")
+    fim = js.index("\n}\n", js.index("async function sendFile(")) + 3
+    trecho = "let pendingFiles = [];\n" + js[ini:fim].replace("let _ultimoEnvioStatus", "var _ultimoEnvioStatus")
+    r = _node(f"const CODIGO = {json.dumps(trecho)};\n" + r"""
+const vm = require('vm');
+const enviados = [], avisos = [];
+const els = {};
+function el(id) { return els[id] || (els[id] = { id, value: 'x', checked: false }); }
+let n = 0;
+const ctx = { console, JSON, Promise,
+  document: { getElementById: el, querySelector: () => null },
+  FormData: class { append(k, v) { if (k === 'file') this.f = v; } },
+  fetch: async (url, o) => { enviados.push(o.body.f); n++;
+    return n === 1 ? { ok: true, json: async () => ({ task_id: 't', filename: 'a' }) }
+                   : { ok: false, status: 429, json: async () => ({ detail: 'cheio' }) }; },
+  resolveModalFolder: () => ({ ok: true, folder: '' }), closeModal() {}, showProgress() {}, hideProgress() {},
+  _uploadStart() {}, _uploadEnd() {}, loadHistory: async () => {}, pollProgressForRow() {}, loadFolders() {},
+  renderPendingFiles() {}, clearPendingFiles() { ctx.limpou = true; },
+  showToast: (m, t) => avisos.push(m), limpou: false };
+vm.createContext(ctx);
+vm.runInContext(CODIGO, ctx);
+vm.runInContext("pendingFiles = ['a', 'b', 'c', 'd'];", ctx);
+(async () => {
+  await ctx.startTranscription();
+  console.log(JSON.stringify({ enviados, resto: vm.runInContext('pendingFiles', ctx), limpou: ctx.limpou,
+                               avisos }));
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+    assert r["enviados"] == ["a", "b"] and r["resto"] == ["b", "c", "d"] and r["limpou"] is False, r
+    assert any("continuam selecionados" in a for a in r["avisos"]), r

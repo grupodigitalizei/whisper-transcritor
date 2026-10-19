@@ -250,3 +250,63 @@ def test_uploads_simultaneos_respeitam_o_teto(tmp_path, monkeypatch):
     assert app._open_task_count() <= app._MAX_OPEN_TASKS
     assert sum(1 for x in r if isinstance(x, dict)) == 5, r
     assert app._vagas_reservadas == 0
+
+
+def test_transcrever_link_reserva_vaga_e_usa_pool_de_rede(monkeypatch):
+    """Revisão volta 11: a correção da volta 10 no /api/transcribe-url não tinha teste."""
+    monkeypatch.setattr(app, "YT_DLP_OK", True)
+    monkeypatch.setattr(app, "_validate_media_url", lambda u: (time.sleep(0.05), u)[1])
+    monkeypatch.setattr(app, "_visibility_for_new", lambda r: "private")
+    for f in ("_mark_pending_visibility", "_ensure_folder_tree", "_pasta_nova_exige_modulo",
+              "_save_to_history", "_save_media"):
+        monkeypatch.setattr(app, f, lambda *a, **k: None)
+    monkeypatch.setattr(app.threading, "Thread", _ThreadParada)
+    monkeypatch.setattr(app, "_tasks", {f"v{i}": {"status": "queued"} for i in range(app._MAX_OPEN_TASKS - 2)})
+
+    def pedido(uid, i):
+        return app.api_transcribe_url(_req(uid), None, url=f"https://h{uid}-{i}.example/v", model="turbo",
+                                      language="pt", task="transcribe", filter_fillers="false", folder="")
+
+    async def varios(pedidos):
+        return await asyncio.gather(*pedidos, return_exceptions=True)
+    r = asyncio.run(varios([pedido(10 + i, 0) for i in range(3)]))
+    assert app._open_task_count() <= app._MAX_OPEN_TASKS, r
+    assert sum(1 for x in r if getattr(x, "status_code", None) == 429) == 1, r
+    monkeypatch.setattr(app, "_tasks", {})
+    r = asyncio.run(varios([pedido(1, i) for i in range(5)]))        # mesma pessoa: limite de rede
+    assert sum(1 for x in r if isinstance(x, dict)) == app._REDE_POR_PESSOA, r
+
+
+def test_reserva_some_do_contexto_e_status_terminal_nao_solta_vaga(monkeypatch):
+    with app._reservar_vagas(2):
+        assert app._reserva_atual.get() == {"restam": 2}
+        app._set_task("fim", status="done")            # não é tarefa viva: não ocupa a vaga
+        assert app._reserva_atual.get() == {"restam": 2} and app._vagas_reservadas == 2
+        app._set_task("viva", status="queued")
+        assert app._reserva_atual.get() == {"restam": 1} and app._vagas_reservadas == 1
+    assert app._reserva_atual.get() is None and app._vagas_reservadas == 0
+    app._set_task("depois", status="queued")           # fora do bloco: nada a soltar
+    assert app._vagas_reservadas == 0
+    with app._reservar_vagas(1):                       # mais tarefas que vagas: não fica negativo
+        app._set_task("a1", status="queued")
+        app._set_task("a2", status="queued")
+        assert app._vagas_reservadas == 0
+    assert app._vagas_reservadas == 0
+
+
+def test_v1_from_url_valida_fora_do_laco(monkeypatch):
+    onde = []
+
+    def validar(u):
+        try:
+            asyncio.get_running_loop()
+            onde.append("laço")
+        except RuntimeError:
+            onde.append("thread")
+        raise app.HTTPException(400, "parou aqui")
+    monkeypatch.setattr(app, "YT_DLP_OK", True)
+    monkeypatch.setattr(app, "_validate_media_url", validar)
+    corpo = types.SimpleNamespace(url="https://a.example/v")
+    with pytest.raises(app.HTTPException):
+        asyncio.run(app.v1_create_from_url(_admin_req(), corpo, None))
+    assert onde == ["thread"]

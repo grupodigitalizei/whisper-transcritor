@@ -2702,9 +2702,18 @@ async function startTranscription() {
 
   closeModal();
 
-  // Queue all pending files
-  for (const file of pendingFiles) {
-    await sendFile(file, model, language, taskType, filterFillers, folder);
+  // Queue all pending files. 429 (teto de tarefas cheio): para no primeiro, e os que
+  // faltaram continuam selecionados — antes cada um subia inteiro só para ouvir o mesmo não.
+  const fila = pendingFiles.slice();
+  for (let i = 0; i < fila.length; i++) {
+    await sendFile(fila[i], model, language, taskType, filterFillers, folder);
+    if (_ultimoEnvioStatus === 429) {
+      pendingFiles = fila.slice(i);
+      renderPendingFiles();
+      showToast(`Envio interrompido: o servidor está cheio agora. ${pendingFiles.length} arquivo${pendingFiles.length > 1 ? 's continuam' : ' continua'} selecionado${pendingFiles.length > 1 ? 's' : ''} para enviar depois.`, 'error');
+      if (folder) loadFolders();
+      return;
+    }
   }
   clearPendingFiles();
   // The backend creates the destination folder (and ancestors) synchronously
@@ -2713,7 +2722,12 @@ async function startTranscription() {
   if (folder) loadFolders();
 }
 
+// Status HTTP da última recusa do sendFile (0 = enviou ou falhou sem resposta): quem envia
+// em laço para no 429 em vez de subir o resto só para ouvir o mesmo não.
+let _ultimoEnvioStatus = 0;
+
 async function sendFile(file, model, language, taskType, filterFillers, folder = '') {
+  _ultimoEnvioStatus = 0;
   const fd = new FormData();
   fd.append('file',           file);
   fd.append('model',          model);
@@ -2728,6 +2742,7 @@ async function sendFile(file, model, language, taskType, filterFillers, folder =
   try {
     const res = await fetch('/api/transcribe', { method: 'POST', body: fd });
     if (!res.ok) {
+      _ultimoEnvioStatus = res.status;
       let msg = '';
       try { const errData = await res.json(); msg = errData.detail || ''; } catch {}
       hideProgress();

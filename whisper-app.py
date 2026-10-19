@@ -1687,8 +1687,7 @@ async def _em_thread_de_rede(request: Request | None, fn, *args):
     # (revisão, volta 10: a equipe ocupava as vagas do admin)
     if (sum(_rede_em_uso.values()) >= teto
             or (not eh_admin and _rede_em_uso.get(quem, 0) >= _REDE_POR_PESSOA)):
-        raise HTTPException(429, "Há muitos pedidos de download ou de tentar de novo em andamento. "
-                                 "Espere alguns segundos e tente de novo.")
+        raise HTTPException(429, "Muitos pedidos ao mesmo tempo. Espere alguns segundos e tente de novo.")
     _rede_em_uso[quem] = _rede_em_uso.get(quem, 0) + 1
     try:
         return await anyio.to_thread.run_sync(functools.partial(fn, *args), limiter=_rede_limitador)

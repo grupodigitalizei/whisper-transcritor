@@ -3871,7 +3871,7 @@ def test_download_avancado_nao_engole_o_429_da_expansao(monkeypatch):
     monkeypatch.setattr(wa, "_kickoff_download_only", lambda *a, **k: disparos.append(a) or {"task_id": "t"})
 
     def cheia(_u):
-        raise wa.HTTPException(429, "Há muitas buscas de link em andamento.")
+        raise wa.HTTPException(429, "Muitos pedidos ao mesmo tempo.")
     monkeypatch.setattr(wa, "_resolve_playlist_urls", cheia)
     s, _h, b = _form_lote("/api/download-advanced", {"url": "https://a.exemplo/lista", "playlist": "true"},
                           sessao("admin"))

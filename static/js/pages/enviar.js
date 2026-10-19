@@ -164,6 +164,7 @@ async function enviarTudo() {
     let okArq = 0;
     for (const f of arquivos) {
       if (await sendFile(f, model, language, 'transcribe', false, pasta.folder)) okArq++;
+      else if (_ultimoEnvioStatus === 429) break;   // teto cheio: o resto fica no campo
     }
     if (arquivos.length) {
       if (okArq) {
