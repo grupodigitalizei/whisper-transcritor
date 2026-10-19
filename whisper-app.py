@@ -1568,16 +1568,77 @@ _ACTIVE_STATES = ("queued", "processing", "paused")
 _MAX_OPEN_TASKS = 300
 
 
+# Vagas reservadas por pedidos que conferiram o teto e ainda vão registrar as tarefas depois
+# de um `await` (revisão, volta 9: conferir e registrar em passos separados deixava vários
+# pedidos simultâneos passarem juntos e o teto de 300 virava 900). E arquivos reservados por
+# quem confere a trava "já está sendo processado" e só registra a tarefa adiante.
+_vagas_reservadas = 0
+_arquivos_reservados: set = set()
+
+
+def _open_task_count_locked() -> int:
+    return sum(1 for t in _tasks.values() if t.get("status") in _ACTIVE_STATES) + _vagas_reservadas
+
+
 def _open_task_count() -> int:
     with _tasks_lock:
-        return sum(1 for t in _tasks.values() if t.get("status") in _ACTIVE_STATES)
+        return _open_task_count_locked()
+
+
+@contextlib.contextmanager
+def _reservar_vagas(novos: int):
+    """Confere o teto E segura `novos` vagas num passo só, até o fim do bloco (quando as
+    tarefas já estão registradas). Conta em dobro durante o bloco: erra para o lado seguro."""
+    global _vagas_reservadas
+    novos = max(0, int(novos))
+    with _tasks_lock:
+        if _open_task_count_locked() + novos > _MAX_OPEN_TASKS:
+            raise HTTPException(429, "Há muitas transcrições ou downloads em andamento. "
+                                     "Espere alguns terminarem e tente de novo.")
+        _vagas_reservadas += novos
+    try:
+        yield
+    finally:
+        with _tasks_lock:
+            _vagas_reservadas -= novos
+
+
+@contextlib.contextmanager
+def _reservar_arquivo(filename: str):
+    """A trava por arquivo, sem janela: confere que não há tarefa viva nem outra reserva e
+    reserva o nome até o fim do bloco, quando a tarefa nova já está registrada."""
+    with _tasks_lock:
+        ocupado = filename in _arquivos_reservados or any(
+            t.get("filename") == filename and t.get("status") in _ACTIVE_STATES for t in _tasks.values())
+        if ocupado:
+            raise HTTPException(409, "Este item já está sendo processado.")
+        _arquivos_reservados.add(filename)
+    try:
+        yield
+    finally:
+        with _tasks_lock:
+            _arquivos_reservados.discard(filename)
+
+
+def _garantir_tarefa_do_arquivo(task_id: str, filename: str, nome: str | None = None) -> None:
+    """Se o kickoff ainda não registrou a tarefa com o nome do arquivo (alguns só registram
+    dentro da thread), registra "queued" agora — antes de soltar a reserva do arquivo."""
+    with _tasks_lock:
+        t = _tasks.setdefault(task_id, {})
+        t.setdefault("status", "queued")
+        t.setdefault("progress", 0)
+        if not t.get("filename"):
+            t["filename"] = filename
+        if nome and not t.get("name"):
+            t["name"] = nome
 
 
 # Trabalho de REDE disparado por pedido (yt-dlp listando playlist, DNS de lotes de URL,
 # disparo de downloads): pool próprio e pequeno. No pool padrão (40 threads, o mesmo do
 # porteiro que valida a sessão), 40 pedidos para um host lento deixavam o login de todo
 # mundo esperando (revisão, volta 8). Cheio, responde 429 em vez de enfileirar.
-_REDE_THREADS = 6
+_REDE_THREADS = 8
+_REDE_SO_ADMIN = 2          # das 8, 2 ficam para o admin: três contas da equipe não travam tudo
 _REDE_POR_PESSOA = 2
 _rede_limitador = None
 _rede_em_uso: dict[str, int] = {}
@@ -1601,8 +1662,10 @@ async def _em_thread_de_rede(request: Request | None, fn, *args):
     if _rede_limitador is None:
         _rede_limitador = anyio.CapacityLimiter(_REDE_THREADS)
     quem = _quem_chama(request)
-    if (_rede_limitador.borrowed_tokens >= _rede_limitador.total_tokens
-            or _rede_em_uso.get(quem, 0) >= _REDE_POR_PESSOA):
+    eh_admin = request is not None and getattr(request.state, "role", None) == auth.ROLE_ADMIN
+    teto = _rede_limitador.total_tokens if eh_admin else _rede_limitador.total_tokens - _REDE_SO_ADMIN
+    if (_rede_limitador.borrowed_tokens >= teto
+            or (not eh_admin and _rede_em_uso.get(quem, 0) >= _REDE_POR_PESSOA)):
         raise HTTPException(429, "Há muitas buscas de link em andamento. Espere alguns segundos e tente de novo.")
     _rede_em_uso[quem] = _rede_em_uso.get(quem, 0) + 1
     try:
@@ -4016,13 +4079,14 @@ async def api_transcribe_existing(request: Request,
         raise HTTPException(400, "Nenhum arquivo informado")
     if len(pedidos) > _BATCH_MAX_ITEMS:
         raise HTTPException(400, f"No máximo {_BATCH_MAX_ITEMS} arquivos por vez.")
-    _assert_task_capacity(len(pedidos))
+    # reserva as vagas até as tarefas existirem (revisão, volta 9: teto furado por pedidos simultâneos)
+    with _reservar_vagas(len(pedidos)):
 
-    iniciados, ignorados = [], []
-    conferir = await run_in_threadpool(_acesso_em_lote, request)   # lê os catálogos (disco)
-    eh_admin = _is_admin(request)
-    await run_in_threadpool(_transcrever_existentes, pedidos, conferir, eh_admin, folder, model,
-                            language, task, filter_fillers, iniciados, ignorados)
+        iniciados, ignorados = [], []
+        conferir = await run_in_threadpool(_acesso_em_lote, request)   # lê os catálogos (disco)
+        eh_admin = _is_admin(request)
+        await run_in_threadpool(_transcrever_existentes, pedidos, conferir, eh_admin, folder, model,
+                                language, task, filter_fillers, iniciados, ignorados)
 
     if not iniciados:
         motivo = ignorados[0]["motivo"] if ignorados else "nenhum arquivo compatível"
@@ -4046,45 +4110,49 @@ def _transcrever_existentes(pedidos, conferir, eh_admin, folder, model, language
         if _media_type_for(filename) not in ("video", "audio"):
             ignorados.append({"file": filename, "motivo": "não é áudio nem vídeo"})
             continue
-        if _active_task_for(filename):
+        # reserva o nome até a tarefa "queued" existir: conferir e registrar num passo só
+        reserva = contextlib.ExitStack()
+        try:
+            reserva.enter_context(_reservar_arquivo(filename))
+        except HTTPException:
             ignorados.append({"file": filename, "motivo": "já está sendo processado"})
             continue
-
-        task_id = str(uuid.uuid4())
-        nome_exibicao = _original_media_name_for(filename) or filename
-        # registra já: conta no teto de tarefas e o "já está sendo processado" do próximo
-        # pedido enxerga esta, mesmo antes de a thread ganhar vaga (revisão, volta 8)
-        _set_task(task_id, status="queued", progress=0,
-                  name=nome_exibicao, filename=filename)
-        ja_no_historico = any(h.get("file") == filename for h in _load_history())
-        if not ja_no_historico:
-            # A entrada nova do histórico herda a visibilidade que o arquivo JÁ
-            # tem na Biblioteca. Sem a marca, nascia com o padrão (privado) — e,
-            # como o histórico ganha da mídia em _visibility_for_file, um item
-            # público virava privado inteiro: sumia da equipe e o original
-            # passava a dar 404. A marca é da memória e some no restart, por
-            # isso é posta aqui, a cada pedido.
-            _mark_pending_visibility(filename, _visibility_for_file(filename))
-        # Pasta: só na PRIMEIRA gravação. Para um item que já está no histórico,
-        # "" tirava o item da pasta e qualquer outro valor o movia — e mover é
-        # ação do administrador (/api/move-to-folder). Quem não é admin não
-        # muda a pasta por aqui; vazio preserva a de sempre para todos.
-        pasta = folder or None
-        if ja_no_historico and not eh_admin:
-            pasta = None
-        # Entra no histórico já como "queued" para aparecer na lista antes de
-        # a thread começar — o mesmo que o upload faz.
-        _save_to_history(filename, {}, model, status="queued", task_id=task_id,
-                         original_name=_result_base(nome_exibicao), folder=pasta,
-                         source="library", task_type=task,
-                         filter_fillers=(filter_fillers == "true"))
-        _save_media(filename, nome_exibicao, is_transcribed=True, status="queued")
-        threading.Thread(
-            target=_run_transcription,
-            args=(task_id, caminho, filename, model, language, task,
-                  filter_fillers == "true"),
-            daemon=True).start()
-        iniciados.append({"file": filename, "task_id": task_id})
+        with reserva:
+            task_id = str(uuid.uuid4())
+            nome_exibicao = _original_media_name_for(filename) or filename
+            # registra já: conta no teto de tarefas e o "já está sendo processado" do próximo
+            # pedido enxerga esta, mesmo antes de a thread ganhar vaga (revisão, volta 8)
+            _set_task(task_id, status="queued", progress=0,
+                      name=nome_exibicao, filename=filename)
+            ja_no_historico = any(h.get("file") == filename for h in _load_history())
+            if not ja_no_historico:
+                # A entrada nova do histórico herda a visibilidade que o arquivo JÁ
+                # tem na Biblioteca. Sem a marca, nascia com o padrão (privado) — e,
+                # como o histórico ganha da mídia em _visibility_for_file, um item
+                # público virava privado inteiro: sumia da equipe e o original
+                # passava a dar 404. A marca é da memória e some no restart, por
+                # isso é posta aqui, a cada pedido.
+                _mark_pending_visibility(filename, _visibility_for_file(filename))
+            # Pasta: só na PRIMEIRA gravação. Para um item que já está no histórico,
+            # "" tirava o item da pasta e qualquer outro valor o movia — e mover é
+            # ação do administrador (/api/move-to-folder). Quem não é admin não
+            # muda a pasta por aqui; vazio preserva a de sempre para todos.
+            pasta = folder or None
+            if ja_no_historico and not eh_admin:
+                pasta = None
+            # Entra no histórico já como "queued" para aparecer na lista antes de
+            # a thread começar — o mesmo que o upload faz.
+            _save_to_history(filename, {}, model, status="queued", task_id=task_id,
+                             original_name=_result_base(nome_exibicao), folder=pasta,
+                             source="library", task_type=task,
+                             filter_fillers=(filter_fillers == "true"))
+            _save_media(filename, nome_exibicao, is_transcribed=True, status="queued")
+            threading.Thread(
+                target=_run_transcription,
+                args=(task_id, caminho, filename, model, language, task,
+                      filter_fillers == "true"),
+                daemon=True).start()
+            iniciados.append({"file": filename, "task_id": task_id})
 
 
 
@@ -5103,48 +5171,49 @@ async def api_transcribe_batch(
     # polls de 800ms no navegador, um auto-DoS.
     batch_truncated = len(clean) > _BATCH_MAX_ITEMS
     clean = clean[:_BATCH_MAX_ITEMS]
-    _assert_task_capacity(len(clean))
+    # reserva as vagas até as tarefas existirem (revisão, volta 9: teto furado por pedidos simultâneos)
+    with _reservar_vagas(len(clean)):
 
-    # Folder validation only applies to transcribe mode (download-only items
-    # live in media.json and don't have a folder concept the user picks here).
-    do_transcribe = transcribe == "true"
-    if do_transcribe:
-        folder = _validate_folder_name(folder) if folder else ""
-        _pasta_nova_exige_modulo(request, folder)
-        _ensure_folder_tree(folder)
-    elif not _is_admin(request):
-        # "Só baixar" em lote é o /api/yt-download-only para até 150 links: mesma regra D5
-        # (basta um dos módulos que baixam para o Repositório de Mídia).
-        tem = set(getattr(request.state, "modulos", None) or ())
-        if not ({"biblioteca", "transcricoes", "download"} & tem):
-            raise HTTPException(403, "Você não tem acesso ao módulo Repositório de Mídia.")
+        # Folder validation only applies to transcribe mode (download-only items
+        # live in media.json and don't have a folder concept the user picks here).
+        do_transcribe = transcribe == "true"
+        if do_transcribe:
+            folder = _validate_folder_name(folder) if folder else ""
+            _pasta_nova_exige_modulo(request, folder)
+            _ensure_folder_tree(folder)
+        elif not _is_admin(request):
+            # "Só baixar" em lote é o /api/yt-download-only para até 150 links: mesma regra D5
+            # (basta um dos módulos que baixam para o Repositório de Mídia).
+            tem = set(getattr(request.state, "modulos", None) or ())
+            if not ({"biblioteca", "transcricoes", "download"} & tem):
+                raise HTTPException(403, "Você não tem acesso ao módulo Repositório de Mídia.")
 
-    do_filter = filter_fillers == "true"
-    new_vis = _visibility_for_new(request)
-    task_ids: list[str] = []
+        do_filter = filter_fillers == "true"
+        new_vis = _visibility_for_new(request)
+        task_ids: list[str] = []
 
-    def _validar(u):
-        try:
-            return _validate_media_url(u)   # SSRF + scheme guard per URL (finding #10)
-        except HTTPException:
-            return None
+        def _validar(u):
+            try:
+                return _validate_media_url(u)   # SSRF + scheme guard per URL (finding #10)
+            except HTTPException:
+                return None
 
-    # A validação resolve DNS de até 150 hosts: numa thread, para não travar o
-    # servidor inteiro enquanto isso.
-    validadas = await _em_thread_de_rede(request, lambda: [_validar(u) for u in clean])
-    for u in validadas:
-        try:
-            if u is None:
-                raise ValueError("URL recusada")
-            if do_transcribe:
-                res = _kickoff_url_transcription(u, model, language, task, do_filter, folder,
-                                                 visibility=new_vis)
-            else:
-                res = _kickoff_download_only(u, media_type, quality, visibility=new_vis)
-            task_ids.append(res["task_id"])
-        except Exception:
-            # Don't fail the whole batch if one URL trips validation/kickoff; skip it.
-            task_ids.append(None)
+        # A validação resolve DNS de até 150 hosts: numa thread, para não travar o
+        # servidor inteiro enquanto isso.
+        validadas = await _em_thread_de_rede(request, lambda: [_validar(u) for u in clean])
+        for u in validadas:
+            try:
+                if u is None:
+                    raise ValueError("URL recusada")
+                if do_transcribe:
+                    res = _kickoff_url_transcription(u, model, language, task, do_filter, folder,
+                                                     visibility=new_vis)
+                else:
+                    res = _kickoff_download_only(u, media_type, quality, visibility=new_vis)
+                task_ids.append(res["task_id"])
+            except Exception:
+                # Don't fail the whole batch if one URL trips validation/kickoff; skip it.
+                task_ids.append(None)
     return {
         "submitted":  sum(1 for t in task_ids if t),
         "skipped":    sum(1 for t in task_ids if not t),
@@ -5170,7 +5239,11 @@ _AUDIO_EXT_SET = {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".wma", ".fla
 def _retry_item(filename: str) -> dict:
     """Re-enfileira e mantém o job da API (se houver) apontando para a task nova,
     para o webhook continuar valendo depois do retry."""
-    res = _retry_item_core(filename)
+    seguro = _safe_filename(filename)
+    with _reservar_arquivo(seguro):        # trava sem janela até a tarefa nova existir
+        res = _retry_item_core(filename)
+        if res.get("task_id"):
+            _garantir_tarefa_do_arquivo(res["task_id"], seguro)
     try:
         if res.get("kind") == "transcribe" and res.get("task_id"):
             _api_jobs_retask(_safe_filename(filename), res["task_id"])
@@ -5184,6 +5257,8 @@ def _retry_item_core(filename: str) -> dict:
     # destino: _save_result_files usa open(...,"w") sem lock, então o resultado
     # saía misturado (o .txt de uma execução com o .json de outra) e a última a
     # terminar sobrescrevia o status da outra.
+    # (a reserva do arquivo, em _retry_item, já fechou a janela entre esta conferência e o
+    # registro; esta fica para quem chama o núcleo direto)
     if _active_task_for(filename):
         raise HTTPException(409, "Este item já está sendo processado.")
     hist_entry  = next((h for h in _load_history() if h.get("file") == filename), None)
@@ -5270,7 +5345,10 @@ async def api_retry(filename: str, request: Request):
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado.")
     _require_file_access(filename, request)
-    return _retry_item(filename)
+    # em thread de rede: refazer valida (DNS) a URL salva, e no laço de eventos um host lento
+    # parava o servidor; a vaga no teto fica reservada até a tarefa existir
+    with _reservar_vagas(1):
+        return await _em_thread_de_rede(request, _retry_item, filename)
 
 @app.post("/api/retry-batch")
 async def api_retry_batch(request: Request, files: str = Form(...)):
@@ -5287,26 +5365,27 @@ async def api_retry_batch(request: Request, files: str = Form(...)):
         raise HTTPException(400, "Nenhum item selecionado")
     if len(filenames) > _BATCH_MAX_ITEMS:
         raise HTTPException(400, f"No máximo {_BATCH_MAX_ITEMS} itens por vez.")
-    _assert_task_capacity(len(filenames))
+    # reserva as vagas até as tarefas existirem (revisão, volta 9: teto furado por pedidos simultâneos)
+    with _reservar_vagas(len(filenames)):
 
-    conferir = await run_in_threadpool(_acesso_em_lote, request)   # lê os catálogos (disco)
+        conferir = await run_in_threadpool(_acesso_em_lote, request)   # lê os catálogos (disco)
 
-    def _refazer_todos() -> list[dict]:
-        # Em thread (revisão, volta 8): cada item relê os catálogos e resolve o DNS da URL salva.
-        out = []
-        for fn in filenames:
-            if not isinstance(fn, str):
-                continue
-            try:
-                conferir(fn)
-                r = _retry_item(fn)
-                out.append({"file": fn, "ok": True, **r})
-            except HTTPException as e:
-                out.append({"file": fn, "ok": False, "error": e.detail})
-            except Exception as e:
-                out.append({"file": fn, "ok": False, "error": str(e)})
-        return out
-    results = await _em_thread_de_rede(request, _refazer_todos)
+        def _refazer_todos() -> list[dict]:
+            # Em thread (revisão, volta 8): cada item relê os catálogos e resolve o DNS da URL salva.
+            out = []
+            for fn in filenames:
+                if not isinstance(fn, str):
+                    continue
+                try:
+                    conferir(fn)
+                    r = _retry_item(fn)
+                    out.append({"file": fn, "ok": True, **r})
+                except HTTPException as e:
+                    out.append({"file": fn, "ok": False, "error": e.detail})
+                except Exception as e:
+                    out.append({"file": fn, "ok": False, "error": str(e)})
+            return out
+        results = await _em_thread_de_rede(request, _refazer_todos)
     return {
         "submitted": sum(1 for r in results if r["ok"]),
         "failed":    sum(1 for r in results if not r["ok"]),
@@ -6007,7 +6086,7 @@ async def api_yt_download_only(
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado.")
     _assert_task_capacity(1)
-    url = await _em_thread_de_rede(request, _validate_media_url, url)   # SSRF + scheme guard (#10); DNS
+    url = await run_in_threadpool(_validate_media_url, url)   # SSRF + scheme guard (#10); DNS de UMA URL
     res = _kickoff_download_only(url, media_type, quality,
                                  visibility=_visibility_for_new(request))
     return {"message": "Download_start", "task_id": res["task_id"]}
@@ -6173,29 +6252,30 @@ async def api_download_advanced(
 
     truncated = cortou or len(final_urls) > _ADVANCED_MAX_TOTAL_ITEMS
     final_urls = final_urls[:_ADVANCED_MAX_TOTAL_ITEMS]
-    _assert_task_capacity(len(final_urls))      # o mesmo teto agregado das outras rotas
+    # reserva as vagas até as tarefas existirem (revisão, volta 9: teto furado por pedidos simultâneos)
+    with _reservar_vagas(len(final_urls)):
 
-    advanced = dict(
-        subtitles=subtitles == "true", sub_langs=sub_langs,
-        auto_subs=auto_subs == "true", thumbnail=thumbnail == "true",
-        metadata=metadata == "true", audio_lang=(audio_lang or "").strip() or None,
-        visibility=_visibility_for_new(request),
-        container=container, audio_format=audio_format,
-    )
-    def _disparar_todas() -> list[str | None]:
-        # Em thread (revisão, volta 8): validar resolve DNS, e as URLs expandidas da
-        # playlist vêm de fora — no laço de eventos, um DNS lento parava o servidor.
-        ids: list[str | None] = []
-        for u, vinculo in final_urls:
-            try:
-                u = _validate_media_url(u)   # SSRF + scheme guard per URL (finding #10)
-                res = _kickoff_download_only(u, media_type, quality, **advanced, **vinculo)
-                ids.append(res["task_id"])
-            except Exception:
-                # Não derruba o lote inteiro por causa de um item; pula.
-                ids.append(None)
-        return ids
-    task_ids = await _em_thread_de_rede(request, _disparar_todas)
+        advanced = dict(
+            subtitles=subtitles == "true", sub_langs=sub_langs,
+            auto_subs=auto_subs == "true", thumbnail=thumbnail == "true",
+            metadata=metadata == "true", audio_lang=(audio_lang or "").strip() or None,
+            visibility=_visibility_for_new(request),
+            container=container, audio_format=audio_format,
+        )
+        def _disparar_todas() -> list[str | None]:
+            # Em thread (revisão, volta 8): validar resolve DNS, e as URLs expandidas da
+            # playlist vêm de fora — no laço de eventos, um DNS lento parava o servidor.
+            ids: list[str | None] = []
+            for u, vinculo in final_urls:
+                try:
+                    u = _validate_media_url(u)   # SSRF + scheme guard per URL (finding #10)
+                    res = _kickoff_download_only(u, media_type, quality, **advanced, **vinculo)
+                    ids.append(res["task_id"])
+                except Exception:
+                    # Não derruba o lote inteiro por causa de um item; pula.
+                    ids.append(None)
+            return ids
+        task_ids = await _em_thread_de_rede(request, _disparar_todas)
     return {
         "submitted":  sum(1 for t in task_ids if t),
         "skipped":    sum(1 for t in task_ids if not t),

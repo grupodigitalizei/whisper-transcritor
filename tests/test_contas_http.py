@@ -3727,10 +3727,20 @@ def test_rede_tem_teto_por_pessoa_e_global(monkeypatch):
     monkeypatch.setattr(wa, "_rede_em_uso", {})
     assert asyncio.run(wa._em_thread_de_rede(pedido, lambda x: x + 1, 1)) == 2
     assert wa._rede_em_uso == {}                                # devolve a vaga
+    # a equipe enche só até deixar as vagas do admin livres
+    quase = _t.SimpleNamespace(borrowed_tokens=wa._REDE_THREADS - wa._REDE_SO_ADMIN, total_tokens=wa._REDE_THREADS)
+    monkeypatch.setattr(wa, "_rede_limitador", quase)
+    with pytest.raises(wa.HTTPException) as e:
+        asyncio.run(wa._em_thread_de_rede(pedido, lambda: 1))
+    assert e.value.status_code == 429
+    admin = _t.SimpleNamespace(state=_t.SimpleNamespace(usuario=_t.SimpleNamespace(id=1), api_key_id=None,
+                                                        role=wa.auth.ROLE_ADMIN))
+    monkeypatch.setattr(wa, "_rede_limitador", None)          # limitador de verdade, com vaga
+    assert asyncio.run(wa._em_thread_de_rede(admin, lambda: 3)) == 3
     lotado = _t.SimpleNamespace(borrowed_tokens=wa._REDE_THREADS, total_tokens=wa._REDE_THREADS)
     monkeypatch.setattr(wa, "_rede_limitador", lotado)
     with pytest.raises(wa.HTTPException) as e:
-        asyncio.run(wa._em_thread_de_rede(pedido, lambda: 1))
+        asyncio.run(wa._em_thread_de_rede(admin, lambda: 1))
     assert e.value.status_code == 429
 
 
