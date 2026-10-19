@@ -122,7 +122,9 @@ printf '\n'
 if [ -n "$URL" ]; then
   ok "No ar: $URL"
   printf '\n  Mande este link para os funcionários. Cada um entra com a própria conta:\n'
-  printf '  crie ou convide em Configurações → Gerenciar usuários e acessos.\n\n'
+  printf '  crie ou convide em Conta → Usuários.\n\n'
+  printf '  IP na auditoria: atrás do túnel todo acesso aparece como 127.0.0.1. Para gravar o IP\n'
+  printf '  de origem que o Tailscale manda, ponha WHISPER_TRUST_PROXY=1 no .env e reinicie.\n\n'
   printf '  Enquanto este Mac estiver ligado e o app rodando, o link funciona.\n'
   printf '  Para derrubar:  ./publicar.sh parar\n\n'
 else

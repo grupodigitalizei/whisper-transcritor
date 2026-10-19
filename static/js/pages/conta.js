@@ -368,7 +368,7 @@ function pedirSenha2faConta(acao) {
   btn.className = acao === 'desligar' ? 'btn ct-btn-perigo' : 'btn btn-primary';
   _contaEl('ct-2fa-senha-campo').value = '';
   // com o 2FA ativo, trocar de aparelho e desligar pedem também um código
-  const pedeCodigo = acao === 'recadastrar' || acao === 'desligar';
+  const pedeCodigo = acao === 'recadastrar' || acao === 'desligar' || acao === 'novos';
   _contaEl('ct-2fa-codigo-campo-wrap').hidden = !pedeCodigo;
   _contaEl('ct-2fa-codigo-campo').value = '';
   _contaMsg('ct-2fa-senha-msg', '', '');
@@ -398,7 +398,7 @@ async function confirmarSenha2faConta(ev) {
   if (!senha) { _contaMsg('ct-2fa-senha-msg', 'Digite sua senha para confirmar.', 'error'); campo.focus(); return; }
   const acao = _contaPedido;
   const campoCodigo = _contaEl('ct-2fa-codigo-campo');
-  const pedeCodigo = acao === 'recadastrar' || acao === 'desligar';
+  const pedeCodigo = acao === 'recadastrar' || acao === 'desligar' || acao === 'novos';
   const codigo = pedeCodigo ? campoCodigo.value.trim() : '';
   if (pedeCodigo && !codigo) {
     _contaMsg('ct-2fa-senha-msg', 'Digite o código do aplicativo (ou um código de recuperação).', 'error');

@@ -421,7 +421,7 @@ def sobras() -> list:
     esperados = {"history.json", "media.json", "folders.json", "settings.json",
                  "auth.json", "sessions.json", "subscriptions.json",
                  "public_folders.json", "uploads", "results", "social", "carousels",
-                 "videos", "api_keys.json", "api_jobs.json", "webhooks.json",
+                 "videos", "api_keys.json", "api_keys.json.lock", "api_jobs.json", "webhooks.json",
                  "webhook_deliveries.json", "app.log", "server.out", "kb_folders.json",
                  # contas/: banco das contas de login (usuários, sessões, 2FA,
                  # auditoria). Apagar isso tranca todo mundo para fora do app.

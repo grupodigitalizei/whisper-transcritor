@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import logging
 import os
 import re
+import secrets
 import threading
 from collections import deque
 
@@ -53,7 +55,7 @@ TEMPLATES_DIR = os.path.join(_RAIZ, "templates", "contas")
 CAMINHOS_ABERTOS = frozenset({
     "/login", "/recuperar-senha", "/redefinir-senha",
     "/api/auth/login", "/api/auth/2fa", "/api/auth/esqueci",
-    "/api/auth/redefinir",
+    "/api/auth/redefinir", "/api/auth/redefinir/abrir",
 })
 
 # Rotas que mudam estado mas ainda não têm sessão — logo, não têm token CSRF
@@ -62,7 +64,7 @@ CAMINHOS_ABERTOS = frozenset({
 # login": um site de fora logando a vítima numa conta do atacante).
 CSRF_ISENTOS = frozenset({
     "/api/auth/login", "/api/auth/2fa", "/api/auth/esqueci",
-    "/api/auth/redefinir",
+    "/api/auth/redefinir", "/api/auth/redefinir/abrir",
 })
 
 # Prefixos que só a sessão de administrador alcança. O middleware acrescenta
@@ -330,6 +332,8 @@ class _Email(_Corpo):
 class _Redefinir(_Corpo):
     token: str = ""
     senha: str = ""
+    # segredo da aba que reivindicou o link (`/api/auth/redefinir/abrir`)
+    aba: str = ""
 
 
 class _Nome(_Corpo):
@@ -434,7 +438,9 @@ def pagina_login(request: Request):
             mods = modulos.do_usuario(usuario.id, usuario.is_admin)
         return RedirectResponse(modulos.pagina_inicial(mods, usuario.is_admin),
                                 status_code=303)
-    return _pagina("login.html")
+    resp = _pagina("login.html")
+    apagar_cookie_link(resp)        # desistiu do link e foi para o login: o passe sai do navegador
+    return resp
 
 
 @router.get("/recuperar-senha", response_class=HTMLResponse)
@@ -443,27 +449,67 @@ def pagina_recuperar(request: Request):
 
 
 # O token do link (convite/redefinição) sai da URL logo na chegada (decisão do usuário): o
-# servidor o guarda num cookie HttpOnly, SameSite=Strict, que só vai para a rota que troca a
-# senha, e redireciona para a página SEM o token. Antes, o `replaceState` do JS tirava o token
-# da barra, mas a visita original (com ?token=) ficava no histórico e no autocompletar do
-# navegador — num computador compartilhado, outra pessoa reabria o link.
+# servidor o guarda num cookie HttpOnly, SameSite=Strict, que só vai para /api/auth/redefinir*,
+# e redireciona para a página SEM o token. Antes, o `replaceState` do JS tirava o token da
+# barra, mas a visita original (com ?token=) ficava no histórico e no autocompletar.
+#
+# E o cookie é da ABA que chegou pelo link (revisão, volta 2): a página "reivindica" o cookie
+# uma vez (`/api/auth/redefinir/abrir`) e recebe um segredo de aba, que fica no sessionStorage
+# dela; o cookie passa a guardar o hash desse segredo, e a troca de senha só aceita o cookie
+# com o segredo. Quem reabre o endereço pelo histórico em outra aba (computador compartilhado,
+# aba fechada sem salvar) ou um segundo link aberto depois não trocam a senha da conta errada.
 COOKIE_LINK = "wt_link"
 _COOKIE_LINK_PATH = "/api/auth/redefinir"
-_COOKIE_LINK_MAX_S = 2 * 3600
+_COOKIE_LINK_MAX_S = 30 * 60
+_SEM_LINK = ("Abra de novo o link que você recebeu: ele continua valendo até você salvar a "
+             "senha.")
+_LINK_EM_OUTRA_ABA = ("Este link já foi aberto em outra aba ou janela. Abra de novo o link que "
+                      "você recebeu (ele continua valendo até você salvar a senha).")
+
+
+def _cookie_link(resp: Response, valor: str, request: Request) -> None:
+    resp.set_cookie(COOKIE_LINK, valor, max_age=_COOKIE_LINK_MAX_S, path=_COOKIE_LINK_PATH,
+                    httponly=True, samesite="strict", secure=cookie_seguro(request))
+
+
+def apagar_cookie_link(resp: Response) -> None:
+    resp.delete_cookie(COOKIE_LINK, path=_COOKIE_LINK_PATH)
+
+
+def _ler_cookie_link(request: Request) -> "tuple[str, str]":
+    """(token, hash do segredo da aba — vazio se ainda não foi reivindicado)."""
+    bruto = request.cookies.get(COOKIE_LINK) or ""
+    token, _sep, aba_hash = bruto.partition("|")
+    if not token or len(token) > tokens._TOKEN_MAX:
+        return "", ""
+    return token, aba_hash
 
 
 @router.get("/redefinir-senha", response_class=HTMLResponse)
 def pagina_redefinir(request: Request):
     # `no-referrer`: nenhum recurso externo carregado por engano leva o endereço no Referer.
     token = (request.query_params.get("token") or "").strip()
-    if token and len(token) <= tokens._TOKEN_MAX:
+    if token and len(token) <= tokens._TOKEN_MAX and "|" not in token:
         destino = "/redefinir-senha?link=1" + ("&convite=1" if request.query_params.get("convite") == "1" else "")
         resp = Response(status_code=303, headers={"Location": destino, "Referrer-Policy": "no-referrer",
                                                   "Cache-Control": "no-store"})
-        resp.set_cookie(COOKIE_LINK, token, max_age=_COOKIE_LINK_MAX_S, path=_COOKIE_LINK_PATH,
-                        httponly=True, samesite="strict", secure=cookie_seguro(request))
+        _cookie_link(resp, token + "|", request)
         return resp
     return _pagina("redefinir.html", **{"Referrer-Policy": "no-referrer"})
+
+
+@router.post("/api/auth/redefinir/abrir")
+def api_redefinir_abrir(request: Request):
+    """A aba que chegou pelo link reivindica o cookie e recebe o segredo dela (uma vez só)."""
+    token, aba_hash = _ler_cookie_link(request)
+    if not token:
+        raise ContaErro(_SEM_LINK, 400, sem_link=True)
+    if aba_hash:
+        raise ContaErro(_LINK_EM_OUTRA_ABA, 400, sem_link=True)
+    aba = secrets.token_urlsafe(18)
+    resp = JSONResponse({"ok": True, "aba": aba})
+    _cookie_link(resp, token + "|" + sessoes.sha(aba)[:32], request)
+    return resp
 
 
 # ── 7.2 API sem sessão ──────────────────────────────────────────────────
@@ -832,14 +878,24 @@ def api_redefinir(request: Request, corpo: "_Redefinir | None" = None):
     # custar o link), e a troca derruba todas as sessões — se o pedido veio de
     # um acesso indevido, sessões antigas vivas não adiantariam nada. Não loga
     # sozinho: entrar continua exigindo e-mail, senha e o segundo fator.
-    # o token vem do cookie que a página de chegada gravou (ou, links antigos e a CLI, no corpo)
-    token = corpo.token or request.cookies.get(COOKIE_LINK) or ""
+    # o token vem do cookie da aba que chegou pelo link (ou, links antigos, no corpo)
+    token = corpo.token
+    if not token:
+        token, aba_hash = _ler_cookie_link(request)
+        if not token:
+            # sem token nenhum: o link do e-mail provavelmente CONTINUA valendo (cookie expirou,
+            # foi bloqueado, outro perfil) — a tela pede para abrir o link de novo, não um novo
+            raise ContaErro(_SEM_LINK, 400, sem_link=True)
+        if not aba_hash or not corpo.aba or not hmac.compare_digest(sessoes.sha(corpo.aba)[:32], aba_hash):
+            raise ContaErro(_LINK_EM_OUTRA_ABA, 400, sem_link=True)
     usuario_id = tokens.redefinir_com_token(token, corpo.senha,
                                             ip=ip_de(request), user_agent=_ua(request))
     if not usuario_id:
-        raise ContaErro("Link inválido ou expirado. Peça um novo.", 400)
+        erro = _erro(ContaErro("Link inválido ou expirado. Peça um novo.", 400))
+        apagar_cookie_link(erro)                                  # link morto: o cookie sai junto
+        return erro
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie(COOKIE_LINK, path=_COOKIE_LINK_PATH)      # link gasto: o cookie sai junto
+    apagar_cookie_link(resp)                                      # link gasto: o cookie sai junto
     return resp
 
 
@@ -853,6 +909,7 @@ def api_logout(request: Request):
                         ip=ip_de(request), user_agent=_ua(request))
     resp = JSONResponse({"ok": True})
     apagar_cookies(resp)
+    apagar_cookie_link(resp)
     return resp
 
 
@@ -1071,13 +1128,20 @@ def api_2fa_desligar(request: Request, corpo: "_SenhaECodigo | None" = None):
 
 
 @router.post("/api/conta/2fa/recuperacao")
-def api_2fa_recuperacao(request: Request, corpo: "_Senha | None" = None):
-    """Gera códigos novos. Os anteriores deixam de valer no mesmo instante."""
-    corpo = corpo or _Senha()
+def api_2fa_recuperacao(request: Request, corpo: "_SenhaECodigo | None" = None):
+    """Gera códigos novos. Os anteriores deixam de valer no mesmo instante.
+
+    Pede também o segundo fator (revisão, volta 2): só com a senha, quem tem a sessão e a
+    senha gerava códigos novos e usava um deles para trocar o aparelho ou desligar o 2FA —
+    exatamente o que a exigência de código nessas duas ações quis impedir."""
+    corpo = corpo or _SenhaECodigo()
     usuario, _sessao = _logado(request)
     acesso.conferir_senha_atual(usuario, corpo.senha,
                                 acao="a geração de novos códigos de recuperação",
                                 ip=ip_de(request), user_agent=_ua(request))
+    acesso.conferir_segundo_fator(usuario, corpo.codigo,
+                                  acao="a geração de novos códigos de recuperação",
+                                  ip=ip_de(request), user_agent=_ua(request), so_aplicativo=True)
     atual = _fresco(usuario)
     if not atual.totp_ativo:
         raise ContaErro("Ative a verificação em duas etapas antes de gerar "
@@ -1167,10 +1231,13 @@ def api_admin_editar(request: Request, usuario_id: int,
     alvo = _alvo(usuario_id)
     muda_papel = corpo.is_admin is not None and bool(corpo.is_admin) != alvo.is_admin
     desativa_admin = corpo.ativo is False and alvo.is_admin and alvo.ativo
-    if muda_papel or desativa_admin:
+    # reativar um admin devolve o papel de admin a quem estava fora: é promover por outro nome
+    reativa_admin = corpo.ativo is True and alvo.is_admin and not alvo.ativo
+    if muda_papel or desativa_admin or reativa_admin:
         # Decisão do usuário: mudar quem é administrador ou desativar um administrador pede a
         # senha de quem faz (derrubar os outros admins num clique não pode bastar um cookie).
         acao = ("a desativação do administrador " if desativa_admin and not muda_papel
+                else "a reativação do administrador " if reativa_admin and not muda_papel
                 else "a mudança de papel de ") + alvo.email
         acesso.conferir_senha_atual(admin, corpo.senha, acao=acao,
                                     ip=ip_de(request), user_agent=_ua(request))

@@ -196,7 +196,18 @@ desativada sozinha, e você escolhe quais abas ela vê.
 - **verificação em duas etapas (TOTP)** em *Minha conta*: QR para o aplicativo
   autenticador (Google Authenticator, 1Password…), 8 códigos de recuperação de
   uso único; o administrador **precisa** dela para abrir *Admin → Usuários*
-  (`WHISPER_2FA_ADMIN=0` desliga essa exigência);
+  (`WHISPER_2FA_ADMIN=0` desliga essa exigência). Com o 2FA ligado, **trocar de
+  aparelho e desligar** pedem a senha **e** um código (do aplicativo ou de
+  recuperação), e **gerar códigos novos** pede a senha e um código do aplicativo;
+- **código errado depois da senha certa** manda um alerta por e-mail para a dona da
+  conta (no máximo 1 por hora; só com o e-mail configurado) — sinal de senha vazada;
+- **ações de administrador que mudam quem administra** — criar um admin, tornar ou
+  tirar alguém de admin, desativar ou reativar um admin — pedem a **senha de quem
+  faz**. O 2FA de outra pessoa sai pela tela só se ela não for admin (nem tiver
+  deixado de ser há menos de 30 dias); o de um admin, só pelo terminal;
+- **IP de origem** (auditoria e sessões): o `X-Forwarded-For` só é lido com
+  `WHISPER_TRUST_PROXY=1` (desligado, todo acesso pelo túnel aparece como 127.0.0.1,
+  mas ninguém forja o IP); ligue só atrás de um proxy que grava o cabeçalho;
 - auditoria (entradas, falhas, trocas de senha, 2FA, ações de admin) em
   *Admin → Usuários → Auditoria* — somente inserção, nunca guarda senha, token
   nem link.
@@ -286,11 +297,15 @@ numa resposta HTTP). O link de recuperação vale 30 min (`WHISPER_RESET_MIN`) e
 de convite 72 h (`WHISPER_CONVITE_HORAS`). Gerar um link no terminal mata os
 anteriores. O mandado por e-mail pelo admin (tela ou `--enviar`) só mata os
 anteriores **se o e-mail sair**: com o Resend recusando, o link que a pessoa já
-tinha continua valendo. Os enviados pelo "esqueci minha senha" **nunca** matam os
-anteriores, nem quando o e-mail sai: quem pede pode ser qualquer um que saiba o
-e-mail, e não pode derrubar o link que a pessoa já tem. Então, pelo "esqueci",
-podem existir vários links valendo ao mesmo tempo, até vencerem. Usar qualquer
-um deles, ou trocar a senha por qualquer caminho, mata todos os pendentes.
+tinha continua valendo. O "esqueci minha senha" segue a mesma regra (como no GC):
+quando o e-mail novo sai, os links anteriores morrem — pedir um novo é o jeito de
+matar um link que vazou, e o mais novo, que está na caixa da pessoa, sempre vale.
+Usar qualquer link, ou trocar a senha por qualquer caminho, mata todos os pendentes.
+
+Ao abrir o link, o endereço com o token **não fica no navegador**: o servidor guarda
+o token num cookie (HttpOnly, 30 min, só da rota que troca a senha) e mostra a página
+sem ele. O cookie vale só para a aba que abriu o link — reabrir o endereço pelo
+histórico em outra aba pede para abrir o link do e-mail de novo.
 
 Quem foi convidado e ainda tem o convite na validade recebe pelo "esqueci" o
 **próprio convite de novo** (e não um link de recuperação), até 3 vezes por
@@ -302,6 +317,7 @@ Outras variáveis (todas opcionais, com o padrão): `WHISPER_SESSAO_DIAS=30`,
 `WHISPER_2FA_ADMIN=1`, `WHISPER_LOGIN_MAX_TENTATIVAS=8`,
 `WHISPER_LOGIN_TRAVA_MIN=15`, `WHISPER_2FA_DESAFIO_MIN=5`,
 `WHISPER_2FA_DESAFIO_TENTATIVAS=5`, `WHISPER_TOTP_EMISSOR=Transcritor`,
+`WHISPER_TRUST_PROXY=0` (IP de origem pelo `X-Forwarded-For`: ligue só atrás de um proxy),
 `RESEND_TIMEOUT_S=10`.
 
 O QR code do 2FA usa o pacote opcional `segno` (está no `requirements.txt`).
@@ -414,8 +430,8 @@ item privado recebe `404`, não o arquivo. Concretamente, para o acesso da equip
   Instagram (via ego lite) — é ferramenta de administração, não de acervo.
 
 As abas que a equipe **pode ter** (conforme os módulos da conta):
-Transcrições, Vídeos salvos, Biblioteca de Mídia, Download Avançado e
-Carrosséis, com todas as funções (enviar, transcrever, baixar em todos os
+Transcrições, Biblioteca de conhecimento, Repositório de Mídia, Download Avançado,
+Carrosséis e Roteiros, com todas as funções (enviar, transcrever, baixar em todos os
 formatos, renomear, mover, excluir, tentar novamente).
 
 ### Revogar acesso
@@ -428,11 +444,12 @@ outras sessões da própria pessoa e troca o token da sessão atual (uma cópia 
 cookie dela deixa de valer); a pessoa continua conectada no aparelho em que fez
 a troca.
 
-> **Chaves de API não são de ninguém.** Uma chave criada em *API e Integrações*
-> vale como administrador e **não** é revogada quando a conta de quem a criou é
-> desativada, rebaixada ou removida. Ao tirar o acesso de um administrador,
-> revise as chaves em *API e Integrações* e revogue as que ele criou — quem
-> criou e quem revogou cada chave fica em *Usuários → Auditoria*.
+> **Chaves de API e quem as criou.** Uma chave criada em *Configurações e
+> Integrações → API e webhooks* vale como administrador e guarda quem a criou. Quando
+> essa conta é rebaixada ou desativada (pela tela ou pela CLI), as chaves dela são
+> revogadas na hora; a tela avisa quantas antes de confirmar. Chaves criadas antes das
+> contas não têm criador e continuam até você revogar à mão. Quem criou e quem revogou
+> cada chave fica em *Usuários → Auditoria*.
 
 ---
 

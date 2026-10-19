@@ -175,3 +175,16 @@ def _chaves_api_isoladas(tmp_path, monkeypatch):
     monkeypatch.setattr(apikeys, "_dirty", False)
     monkeypatch.setattr(apikeys, "_usage", deque(maxlen=200))
     yield
+
+
+@pytest.fixture(autouse=True)
+def _auditoria_da_trava_sincrona(monkeypatch):
+    """A linha de auditoria de "tentativa barrada" sai numa thread solta em produção; nos
+    testes roda na hora, senão ela gravaria no banco do teste seguinte (ou no padrão)."""
+    try:
+        from contas import tentativas
+    except ImportError:
+        yield
+        return
+    monkeypatch.setattr(tentativas, "disparar", lambda fn, *a: fn(*a))
+    yield

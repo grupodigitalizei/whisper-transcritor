@@ -367,9 +367,13 @@ _orig_getaddrinfo = socket.getaddrinfo
 
 def _guarded_getaddrinfo(host, *args, **kwargs):
     infos = _orig_getaddrinfo(host, *args, **kwargs)
-    if getattr(_egress_guard, "block_internal", False):
+    trava = getattr(_egress_guard, "block_internal", False)
+    if trava:
         for info in infos:
             ip = info[4][0]
+            # "exceto_loopback": modo de desenvolvimento do webhook — libera SÓ 127.0.0.1/::1
+            if trava == "exceto_loopback" and ipaddress.ip_address(ip.split("%")[0]).is_loopback:
+                continue
             if _ip_interno(ip):
                 raise OSError(f"destino interno bloqueado (anti-SSRF): {host} -> {ip}")
     return infos
@@ -379,12 +383,13 @@ socket.getaddrinfo = _guarded_getaddrinfo
 
 
 @contextlib.contextmanager
-def _block_internal_egress():
+def _block_internal_egress(permitir_loopback: bool = False):
     """Enquanto ativo, qualquer fetch nesta thread que resolva para endereço
     interno falha — vale para a URL inicial E para os saltos de redirecionamento
-    que o yt-dlp/requests seguem por dentro."""
+    que o yt-dlp/requests seguem por dentro. `permitir_loopback` libera só o
+    127.0.0.1/::1 (modo de desenvolvimento do webhook)."""
     prev = getattr(_egress_guard, "block_internal", False)
-    _egress_guard.block_internal = True
+    _egress_guard.block_internal = "exceto_loopback" if permitir_loopback else True
     try:
         yield
     finally:
@@ -6061,6 +6066,20 @@ def _save_folders_paths(paths: list[str]):
     paths = sorted(set(paths))
     _atomic_write_json(FOLDERS_FILE, paths)
 
+def _pastas_visiveis_para_equipe() -> set:
+    with _folders_lock:
+        paths = set(_load_public_folders())
+    with _history_lock:
+        hist = _scope_entries(list(_load_history()), auth.ROLE_PUBLIC)
+    with _media_lock:
+        med = _scope_entries(list(_load_media()), auth.ROLE_PUBLIC)
+    for item in hist + med:
+        p = (item.get("folder") or "").strip()
+        if p:
+            paths.update(_ancestors_of(p))
+    return paths
+
+
 def _pasta_nova_exige_modulo(request: Request, folder: str) -> None:
     """Criar pasta é ação de Transcrições ou Repositório de Mídia (a mesma regra do
     /api/folders/create no porteiro). As rotas de transcrever recebem `folder` e criavam a
@@ -6068,12 +6087,15 @@ def _pasta_nova_exige_modulo(request: Request, folder: str) -> None:
     todos (é só o destino do item)."""
     if not folder or _is_admin(request):
         return
-    if folder in set(_load_folders_paths()):
-        return
     tem = getattr(request.state, "modulos", None) or frozenset()
-    if not ({"transcricoes", "biblioteca"} & set(tem)):
-        raise HTTPException(403, "Você não tem acesso ao módulo Transcrições: escolha uma pasta "
-                                 "que já existe ou deixe na raiz.")
+    if {"transcricoes", "biblioteca"} & set(tem):
+        return
+    # "Existe" = existe PARA A EQUIPE (a mesma árvore que /api/folders monta para ela): olhar a
+    # lista inteira do admin respondia diferente para pasta privada e revelava o nome dela.
+    if folder in _pastas_visiveis_para_equipe():
+        return
+    raise HTTPException(403, "Você não tem acesso ao módulo Transcrições: escolha uma pasta "
+                             "que já existe ou deixe na raiz.")
 
 
 def _ensure_folder_tree(folder: str) -> None:
@@ -9430,9 +9452,9 @@ def _webhook_post_sem_rebinding(url, body, headers, timeout):
     (DNS rebinding). Com a trava desta thread, a resolução da conexão também recusa endereço
     interno. O modo de desenvolvimento (WHISPER_WEBHOOK_ALLOW_INSECURE_LOCAL=1, que deixa
     mandar para localhost) fica de fora, de propósito."""
-    if _insecure_local_on():
-        return webhooks._default_post(url, body, headers, timeout)
-    with _block_internal_egress():
+    # modo de desenvolvimento: a trava continua, liberando só o loopback (antes desligava tudo,
+    # e um nome que trocasse para 169.254.169.254 passava — revisão, volta 2)
+    with _block_internal_egress(permitir_loopback=_insecure_local_on()):
         return webhooks._default_post(url, body, headers, timeout)
 
 
@@ -10263,7 +10285,7 @@ async def v1_docs():
 _NO_STORE = {"Cache-Control": "no-store"}
 
 def _insecure_local_on() -> bool:
-    return os.environ.get("WHISPER_WEBHOOK_ALLOW_INSECURE_LOCAL", "") == "1"
+    return _webhook_insecure_local()      # a mesma leitura do validador (com strip)
 
 def _validar_base_publica(url: str) -> str:
     url = (url or "").strip().rstrip("/")

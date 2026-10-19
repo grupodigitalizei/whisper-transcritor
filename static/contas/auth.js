@@ -485,7 +485,8 @@
   }
 
   // marcador "o token está no cookie" (nunca vai para o servidor como token)
-  const POR_COOKIE = '__cookie__';
+  const POR_COOKIE = '__cookie__:';
+  const PRECISA_ABRIR = '__abrir__';
 
   function telaRedefinir() {
     // O token é um passe para a conta. Sai da barra de endereço na hora
@@ -503,10 +504,14 @@
       token = (params.get('token') || '').trim();
       convite = params.get('convite') === '1';
       // Chegou pelo redirecionamento do servidor: o token está num cookie HttpOnly que só
-      // vai para /api/auth/redefinir (o JS nem o vê). O marcador fica no lugar dele.
-      if (!token && params.get('link') === '1') token = POR_COOKIE;
+      // vai para /api/auth/redefinir* (o JS nem o vê). A aba ainda precisa reivindicá-lo.
+      if (!token && params.get('link') === '1') token = PRECISA_ABRIR;
     } catch { token = ''; }
-    if (token) {
+    if (token === PRECISA_ABRIR) {
+      // recarregamento desta mesma aba: o segredo dela já está no sessionStorage
+      const guardado = lerLinkGuardado();
+      if (guardado && guardado.token.startsWith(POR_COOKIE)) { token = guardado.token; convite = guardado.convite; }
+    } else if (token) {
       guardarLink(token, convite);
     } else {
       const guardado = lerLinkGuardado();
@@ -548,6 +553,21 @@
       linkRuim('Link incompleto', SEM_TOKEN);
       return;
     }
+    if (token === PRECISA_ABRIR) {
+      // Reivindica o link para ESTA aba: o servidor entrega um segredo que só ela guarda.
+      // Outra aba (o mesmo endereço aberto pelo histórico) recebe "abra o link de novo".
+      etapaSenha.hidden = true;
+      postar('/api/auth/redefinir/abrir', {}).then(({ res, dados }) => {
+        if (res.ok && dados && dados.aba) {
+          token = POR_COOKIE + dados.aba;
+          guardarLink(token, convite);
+          etapaSenha.hidden = false;
+          focar(nova);
+        } else {
+          linkRuim('Abra o link de novo', textoErro(dados, SEM_TOKEN));
+        }
+      }).catch(() => linkRuim('Abra o link de novo', SEM_TOKEN));
+    }
 
     const titulo = convite ? 'Crie sua senha' : 'Crie uma nova senha';
     $('titulo-senha-nova').textContent = titulo;
@@ -556,7 +576,8 @@
       : 'Escolha uma senha nova para a sua conta. Ao salvar, todos os aparelhos conectados saem.';
     document.title = titulo + ' — Transcritor';
     etapaRuim.hidden = true;
-    etapaSenha.hidden = false;
+    // reivindicando o link (acima): o formulário só aparece quando o servidor confirmar
+    etapaSenha.hidden = token === PRECISA_ABRIR;
 
     function recusar(texto, campo) {
       mensagem(msg, texto);
@@ -568,6 +589,7 @@
       e.preventDefault();
       if (enviando) return;
       if (!token) { linkRuim('Link incompleto', SEM_TOKEN); return; }
+      if (token === PRECISA_ABRIR) return;          // ainda reivindicando o link
       // Sem strip(): espaço nas pontas é parte da senha, aqui e no servidor.
       const a = nova.value;
       const b = repetir.value;
@@ -583,8 +605,10 @@
       mensagem(msg, '');
       const soltar = ocupar(botao, 'Salvando...');
       try {
-        const { res, dados } = await postar('/api/auth/redefinir',
-          { token: token === POR_COOKIE ? '' : token, senha: a });
+        const porCookie = token.startsWith(POR_COOKIE);
+        const { res, dados } = await postar('/api/auth/redefinir', porCookie
+          ? { token: '', aba: token.slice(POR_COOKIE.length), senha: a }
+          : { token, senha: a });
         soltar();
         enviando = false;
         if (res.ok && dados.ok) {
@@ -602,6 +626,12 @@
           return;
         }
         const texto = textoErro(dados, 'Não foi possível salvar a senha.');
+        // Sem o cookie do link (expirou, bloqueado) ou outro link aberto depois neste
+        // navegador: o link do e-mail ainda vale — a tela pede para abri-lo de novo.
+        if (res.status === 400 && dados && dados.sem_link) {
+          linkRuim('Abra o link de novo', texto);
+          return;
+        }
         // Senha curta/longa NÃO queima o link (o servidor valida antes de
         // consumir) — fica no formulário. Link inválido/expirado/usado não
         // tem conserto aqui: troca para o aviso com o caminho de pedir outro.

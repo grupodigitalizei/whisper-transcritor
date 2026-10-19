@@ -90,13 +90,28 @@ def registrar_barrada(email: str) -> None:
             if len(_barradas_auditadas) >= _BARRADAS_MAX:
                 return
         _barradas_auditadas[chave] = agora + _janela_s()
-    from . import auditoria, usuarios      # tardio: usuarios importa este módulo indiretamente
-    linha = usuarios.linha_por_email(chave)
-    if linha is None:
-        return
-    auditoria.registrar("Acesso", f"Tentativas de entrar em {linha['email']} seguem chegando com o "
-                        "login trancado (barradas pela trava; esta linha sai uma vez por janela)",
-                        alvo_id=int(linha["id"]))
+    # Em segundo plano: a resposta do 429 não pode pagar um COMMIT a mais só quando a conta
+    # existe (seria diferença de tempo entre e-mail real e inventado, revisão volta 2).
+    disparar(_auditar_barrada, chave)
+
+
+def disparar(fn, *args) -> None:
+    """Roda em segundo plano (thread daemon). Ponto próprio para os testes trocarem por uma
+    chamada direta (a thread solta escreveria no banco do teste seguinte)."""
+    threading.Thread(target=fn, args=args, name="contas-barrada", daemon=True).start()
+
+
+def _auditar_barrada(chave: str) -> None:
+    try:
+        from . import auditoria, usuarios      # tardio: usuarios importa este módulo indiretamente
+        linha = usuarios.linha_por_email(chave)
+        if linha is None:
+            return
+        auditoria.registrar("Acesso", f"Tentativas de entrar em {linha['email']} seguem chegando com "
+                            "o login trancado (barradas pela trava; esta linha sai uma vez por janela)",
+                            alvo_id=int(linha["id"]))
+    except Exception:  # noqa: BLE001 — auditoria nunca derruba nada
+        pass
 
 
 def reservar(email: str) -> "int | None":

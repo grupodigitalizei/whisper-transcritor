@@ -188,7 +188,8 @@ def conferir_senha_atual(usuario: Usuario, senha: str, *, acao: str = "",
 
 
 def conferir_segundo_fator(usuario: Usuario, codigo: str, *, acao: str = "",
-                           ip: str | None = None, user_agent: str | None = None) -> None:
+                           ip: str | None = None, user_agent: str | None = None,
+                           so_aplicativo: bool = False) -> None:
     """Com o 2FA ATIVO, pede também um código do aparelho atual ou um de recuperação
     (decisão do usuário): trocar de aparelho e desligar o 2FA só com a senha deixavam quem
     tem a sessão e a senha da vítima cadastrar o próprio aplicativo e trancar a dona para
@@ -209,7 +210,10 @@ def conferir_segundo_fator(usuario: Usuario, codigo: str, *, acao: str = "",
             tentativas.registrar_barrada(email)
             raise _erro_trava(email)
         cod = codigo.strip()
-        if dois_fatores.confere(usuario.id, cod) or dois_fatores.usar_codigo(usuario.id, cod):
+        if dois_fatores.confere(usuario.id, cod):
+            return
+        # `so_aplicativo` (gerar códigos novos): um código de papel vazado não vira 8 novos
+        if not so_aplicativo and dois_fatores.usar_codigo(usuario.id, cod):
             return
         texto = "Código incorreto ao confirmar " + (acao or "uma operação da conta")
         with db.write():

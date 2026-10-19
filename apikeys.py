@@ -76,6 +76,9 @@ def _merge_from_disk_locked() -> None:
     """Traz do disco chaves criadas/revogadas por outro processo (ex.: script)
     sem perder contadores de uso que só existem em memória."""
     global _file_mtime
+    # mtime ANTES de ler: se outro processo (a CLI revogando) gravar entre o stat e a leitura,
+    # o mtime guardado é o velho e a próxima consulta junta de novo (revisão, volta 2)
+    antes = _mtime()
     disco = auth._read_json(KEYS_FILE, {})
     if not isinstance(disco, dict):
         disco = {}
@@ -87,7 +90,7 @@ def _merge_from_disk_locked() -> None:
             _keys[kid] = rec
         elif rec.get("revoked_at") and not atual.get("revoked_at"):
             atual["revoked_at"] = rec["revoked_at"]
-    _file_mtime = _mtime()
+    _file_mtime = antes
 
 
 def _ensure_loaded_locked() -> None:
@@ -110,9 +113,9 @@ def _persist_locked() -> None:
         try:
             _merge_from_disk_locked()
             auth._atomic_write_json(KEYS_FILE, _keys)
+            _file_mtime = _mtime()        # DENTRO da trava: é o mtime do que ESTE processo gravou
         finally:
             fcntl.flock(trava, fcntl.LOCK_UN)
-    _file_mtime = _mtime()
     _dirty = False
     _last_flush = time.time()
 

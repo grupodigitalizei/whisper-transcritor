@@ -552,5 +552,9 @@ def test_desativar_admin_pela_cli_revoga_as_chaves_de_api_dele(monkeypatch):
     usuarios.criar("outro-admin-cli@teste.local", senha=SENHA, is_admin=True)
     _r, chave = apikeys.create_key("do admin", created_by=a.id)
     _r2, outra = apikeys.create_key("de ninguém")
+    # a CLI roda num processo SEM o app: o registro feito pelo whisper-app em outro teste
+    # não pode valer aqui — quem registra é a própria CLI (mutação M04, volta 2)
+    monkeypatch.setitem(usuarios._CHAVES_API, "contar", None)
+    monkeypatch.setitem(usuarios._CHAVES_API, "revogar", None)
     _rodar(["desativar", "cli-chaves@teste.local"])
     assert apikeys.verify(chave) is None and apikeys.verify(outra) is not None

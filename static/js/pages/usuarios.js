@@ -464,6 +464,18 @@ async function _usrAlternarAtivo(u) {
     danger: desativar,
   });
   if (!ok) return;
+  if (!desativar && u.is_admin) {
+    _usrPedirSenha({
+      titulo: 'Reativar administrador',
+      texto: `${_usrRotulo(u)} volta a entrar como administrador.`,
+      botao: 'Reativar', perigo: false,
+      erroPadrao: 'Não foi possível reativar.',
+      executar: (senha) => _usrPatch(u, { ativo: true, senha }),
+      aoConcluir: () => _usrDepois({ ok: true }, u.tem_senha ? 'Conta reativada.'
+        : 'Conta reativada. Reenvie o convite pelo menu Ações.', u.id),
+    });
+    return;
+  }
   if (desativar && u.is_admin) {
     _usrPedirSenha({
       titulo: 'Desativar administrador',
@@ -747,6 +759,11 @@ function abrirNovoUsuario() {
     hint.textContent = _USR_SEM_EMAIL;
   }
   _usrEl('usr-novo-convite-rotulo').classList.toggle('is-bloqueado', conv.disabled);
+  // o "usuário" que o gerenciador de senhas associa ao campo de senha do admin é o PRÓPRIO
+  // admin (não o e-mail da pessoa nova, que é o único visível no formulário)
+  const me = (typeof _me === 'object' && _me && _me.usuario) ? _me.usuario.email : '';
+  document.querySelectorAll('#usr-novo-senha-wrap .usr-usuario-oculto').forEach(c => { c.value = me || ''; });
+  _usrEl('usr-novo-senha-wrap').hidden = !_usrEl('usr-novo-admin').checked;
   _usrMsg('usr-novo-msg', '', '');
   _usrLimparMsgTopo();
   _usrAbrirModal('usr-novo-overlay', 'usr-novo-email');
@@ -802,9 +819,12 @@ async function criarUsuario(ev) {
   _usrOcupado = false; btn.disabled = false; btn.textContent = 'Criar conta';
   _usrEl('usr-novo-senha').value = '';
   if (!r.ok) {
-    if (_usrTratarBloqueio(r)) return;
+    // 403 aqui pode ser a senha do admin errada (criar administrador): fica no modal.
+    // Só o 409 (falta o 2FA de quem administra) vira o aviso de bloqueio.
+    if (r.status === 409 && _usrTratarBloqueio(r)) return;
+    if (r.status === 403 && !is_admin && _usrTratarBloqueio(r)) return;
     _usrMsg('usr-novo-msg', _usrErro(r, 'Não foi possível criar a conta.'), 'error');
-    campoEmail.focus();
+    (is_admin && r.status === 403 ? _usrEl('usr-novo-senha') : campoEmail).focus();
     return;
   }
   fecharModalUsuarios('usr-novo-overlay');
