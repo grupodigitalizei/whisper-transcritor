@@ -3735,20 +3735,44 @@ def test_rede_tem_teto_por_pessoa_e_global(monkeypatch):
     assert asyncio.run(wa._em_thread_de_rede(pedido, lambda x: x + 1, 1)) == 2
     assert wa._rede_em_uso == {}                                # devolve a vaga
     # a equipe enche só até deixar as vagas do admin livres
-    quase = _t.SimpleNamespace(borrowed_tokens=wa._REDE_THREADS - wa._REDE_SO_ADMIN, total_tokens=wa._REDE_THREADS)
-    monkeypatch.setattr(wa, "_rede_limitador", quase)
+    equipe_cheia = {f"u:{10 + i}": wa._REDE_POR_PESSOA
+                    for i in range((wa._REDE_THREADS - wa._REDE_SO_ADMIN) // wa._REDE_POR_PESSOA)}
+    monkeypatch.setattr(wa, "_rede_em_uso", dict(equipe_cheia))
     with pytest.raises(wa.HTTPException) as e:
         asyncio.run(wa._em_thread_de_rede(pedido, lambda: 1))
     assert e.value.status_code == 429
     admin = _t.SimpleNamespace(state=_t.SimpleNamespace(usuario=_t.SimpleNamespace(id=1), api_key_id=None,
                                                         role=wa.auth.ROLE_ADMIN))
-    monkeypatch.setattr(wa, "_rede_limitador", None)          # limitador de verdade, com vaga
     assert asyncio.run(wa._em_thread_de_rede(admin, lambda: 3)) == 3
-    lotado = _t.SimpleNamespace(borrowed_tokens=wa._REDE_THREADS, total_tokens=wa._REDE_THREADS)
-    monkeypatch.setattr(wa, "_rede_limitador", lotado)
+    monkeypatch.setattr(wa, "_rede_em_uso", {**equipe_cheia, "u:1": wa._REDE_SO_ADMIN})   # as 8 ocupadas
     with pytest.raises(wa.HTTPException) as e:
         asyncio.run(wa._em_thread_de_rede(admin, lambda: 1))
     assert e.value.status_code == 429
+
+
+def test_rajada_da_equipe_nao_toma_as_vagas_do_admin(monkeypatch):
+    """Revisão volta 10: a conferência olhava `borrowed_tokens`, que só sobe depois de um
+    checkpoint; numa rajada todos passavam e o admin levava 429."""
+    import asyncio
+    import time as _time
+    import types as _t
+
+    def pessoa(uid, papel="public"):
+        return _t.SimpleNamespace(state=_t.SimpleNamespace(usuario=_t.SimpleNamespace(id=uid),
+                                                           api_key_id=None, role=papel))
+
+    async def cenario():
+        equipe = [wa._em_thread_de_rede(pessoa(uid), _time.sleep, 0.3)
+                  for uid in range(10, 15) for _ in range(2)]
+        tarefas = [asyncio.ensure_future(c) for c in equipe]
+        await asyncio.sleep(0.05)
+        admin = await wa._em_thread_de_rede(pessoa(1, wa.auth.ROLE_ADMIN), lambda: "ok")
+        res = await asyncio.gather(*tarefas, return_exceptions=True)
+        return admin, res
+    admin, res = asyncio.run(cenario())
+    recusados = [r for r in res if getattr(r, "status_code", None) == 429]
+    assert admin == "ok"
+    assert len(res) - len(recusados) == wa._REDE_THREADS - wa._REDE_SO_ADMIN, res
 
 
 def _lotar_tarefas(monkeypatch):

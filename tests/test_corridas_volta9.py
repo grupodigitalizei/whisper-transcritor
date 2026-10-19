@@ -92,3 +92,29 @@ def test_transcrever_de_novo_simultaneo_respeita_o_teto(tmp_path, monkeypatch):
     r = asyncio.run(varios())
     assert app._open_task_count() <= app._MAX_OPEN_TASKS, r
     assert any(getattr(x, "status_code", None) == 429 for x in r)
+
+
+def test_so_baixar_simultaneo_respeita_o_teto_e_o_limite_por_pessoa(monkeypatch):
+    """Revisão volta 10: conferia o teto, validava (DNS) no pool padrão e só depois registrava;
+    400 pedidos de uma conta viravam 400 tarefas e ocupavam as threads do porteiro."""
+    monkeypatch.setattr(app, "YT_DLP_OK", True)
+    monkeypatch.setattr(app, "_validate_media_url", lambda u: (time.sleep(0.05), u)[1])
+    monkeypatch.setattr(app, "_visibility_for_new", lambda r: "private")
+
+    class T:
+        def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+            pass
+
+        def start(self):
+            pass
+    monkeypatch.setattr(app.threading, "Thread", T)
+
+    async def varios():
+        return await asyncio.gather(*[
+            app.api_yt_download_only(_req(1), None, url=f"https://h{i}.example/v", media_type="video",
+                                     quality="best") for i in range(400)], return_exceptions=True)
+    r = asyncio.run(varios())
+    aceitos = [x for x in r if isinstance(x, dict)]
+    assert app._open_task_count() <= app._MAX_OPEN_TASKS
+    assert len(aceitos) <= app._REDE_POR_PESSOA, len(aceitos)        # o resto levou 429
+    assert all(getattr(x, "status_code", None) == 429 for x in r if not isinstance(x, dict))

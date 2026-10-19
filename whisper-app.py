@@ -1664,7 +1664,10 @@ async def _em_thread_de_rede(request: Request | None, fn, *args):
     quem = _quem_chama(request)
     eh_admin = request is not None and getattr(request.state, "role", None) == auth.ROLE_ADMIN
     teto = _rede_limitador.total_tokens if eh_admin else _rede_limitador.total_tokens - _REDE_SO_ADMIN
-    if (_rede_limitador.borrowed_tokens >= teto
+    # conta pelo próprio contador, somado no mesmo passo: `borrowed_tokens` só sobe dentro
+    # do run_sync, depois de um checkpoint, e uma rajada passava inteira pela conferência
+    # (revisão, volta 10: a equipe ocupava as vagas do admin)
+    if (sum(_rede_em_uso.values()) >= teto
             or (not eh_admin and _rede_em_uso.get(quem, 0) >= _REDE_POR_PESSOA)):
         raise HTTPException(429, "Há muitas buscas de link em andamento. Espere alguns segundos e tente de novo.")
     _rede_em_uso[quem] = _rede_em_uso.get(quem, 0) + 1
@@ -5116,15 +5119,16 @@ async def api_transcribe_url(
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado. Execute: pip install yt-dlp")
 
-    url = _validate_media_url(url)   # SSRF + scheme guard (finding #10)
-    _assert_task_capacity(1)
     folder = _validate_folder_name(folder) if folder else ""
     _pasta_nova_exige_modulo(request, folder)
-    _ensure_folder_tree(folder)
-
-    return _kickoff_url_transcription(url, model, language, task,
-                                       filter_fillers == "true", folder,
-                                       visibility=_visibility_for_new(request))
+    # mesmo padrão do "só baixar" (revisão, volta 10): DNS fora do laço de eventos, no pool
+    # de rede, e a vaga do teto reservada até a tarefa existir
+    with _reservar_vagas(1):
+        url = await _em_thread_de_rede(request, _validate_media_url, url)   # SSRF + scheme guard (#10)
+        _ensure_folder_tree(folder)
+        return _kickoff_url_transcription(url, model, language, task,
+                                          filter_fillers == "true", folder,
+                                          visibility=_visibility_for_new(request))
 
 
 # Batch dispatch — accepts a newline / comma separated list of URLs and fires
@@ -6085,10 +6089,12 @@ async def api_yt_download_only(
     quality = _validate_quality(quality)
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado.")
-    _assert_task_capacity(1)
-    url = await run_in_threadpool(_validate_media_url, url)   # SSRF + scheme guard (#10); DNS de UMA URL
-    res = _kickoff_download_only(url, media_type, quality,
-                                 visibility=_visibility_for_new(request))
+    # vaga reservada até a tarefa existir, e o DNS no pool de rede (com teto por pessoa):
+    # no pool padrão, 40 pedidos com DNS lento seguravam o porteiro de todo mundo (volta 10)
+    with _reservar_vagas(1):
+        url = await _em_thread_de_rede(request, _validate_media_url, url)   # SSRF + scheme guard (#10)
+        res = _kickoff_download_only(url, media_type, quality,
+                                     visibility=_visibility_for_new(request))
     return {"message": "Download_start", "task_id": res["task_id"]}
 
 # ── Download Avançado — playlist, legendas, metadados, thumbnail, faixa de
