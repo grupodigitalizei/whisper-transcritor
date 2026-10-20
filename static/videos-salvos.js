@@ -542,6 +542,8 @@
       ? countLabel(list.length, vids.filter(function (v) { return v.favorite; }).length)
       : countLabel(list.length, vids.length);
     if (refs.search.value !== S.query) refs.search.value = S.query;
+    // antes da barra de filtros: o "Selecionar todos (N)" dela usa a lista já filtrada
+    S.visible = list.map(function (v) { return v.id; });
 
     add(refs.body, filterBar(list));
     if (S.drop) add(refs.body, h('div', { class: 'vs-scrim-click', onclick: function () { S.drop = null; render(); } }));
@@ -569,7 +571,6 @@
                   items: list, collapsible: false, open: true, hint: sortName() }];
     }
     S.groupKeys = groups.map(function (g) { return g.key; });
-    S.visible = list.map(function (v) { return v.id; });
     // ordem em que aparecem (para o Shift+clique selecionar um intervalo)
     S.order = [];
     groups.forEach(function (g) { if (g.open) g.items.forEach(function (v) { S.order.push(v.id); }); });
