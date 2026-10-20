@@ -39,10 +39,13 @@
 >   transcrições da equipe). Segurança limpa nas voltas 13 a 17; a 18 achou a regressão do
 >   retry duplo. Suíte: 2437 passando, 2 pulados. **Ainda não houve duas voltas seguidas sem
 >   achado.**
-> - **Bloqueios no laço de eventos (varredura da volta 18):** ~120 rotas `async def` fazem
->   trabalho síncrono (catálogos json, SQLite, DNS, subprocess) direto no laço; quase tudo veio
->   da main, 104 delas não têm nenhum `await` (bastaria virar `def`). Escopo da correção
->   aguarda decisão do usuário.
+> - **Bloqueios no laço de eventos — FEITO (rodada 19, `cf1f8d1`):** 122 rotas sem `await`
+>   viraram `def`; as async restantes passam o trabalho síncrono para threads; travas novas onde
+>   conferir→gravar deixaria de ser atômico. `tests/test_sem_bloqueio_no_laco.py` barra a volta
+>   do padrão. Fica para uma rodada própria: `api_delete`/`api_delete_media` conferem "em uso" e
+>   apagam sem trava (corrida antiga, anterior à branch).
+> - **Tela da Biblioteca travando — FEITO na main (PR #12, `3e3e14e`, em produção 2026-10-20)**
+>   e integrado aqui. Suíte: 2445 passando, 2 pulados.
 > - Ver o `git log` da branch para o detalhe; o que segue abaixo é o briefing original.
 
 
