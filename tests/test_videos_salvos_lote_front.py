@@ -71,3 +71,28 @@ def test_colecao_nova_e_criada_uma_vez_e_os_outros_pacotes_entram_nela():
 def test_falha_no_meio_mostra_o_que_entrou_e_o_que_ficou_de_fora():
     r = _rodar(120, falha_no_pacote=2)
     assert r["fila"] == 50 and r["fora"] == 70 and r["erro"] is None
+
+
+def test_agrupar_por_colecao_status_autor_e_mes():
+    caminho = os.path.join(_RAIZ, "static", "videos-salvos.js")
+    script = "const V = require(" + json.dumps(caminho) + ");\n" + r"""
+const vids = [
+  { id: 1, platform: 'ig', state: 'ready', status: 'pending', author: '@ana', saved_at: Date.UTC(2026, 9, 5) / 1000, category_id: 1 },
+  { id: 2, platform: 'tt', state: 'ready', status: 'watched', author: '@ana', saved_at: Date.UTC(2026, 8, 5) / 1000, category_id: null },
+  { id: 3, platform: 'ig', state: 'error', status: 'pending', author: '', saved_at: Date.UTC(2026, 9, 9) / 1000, category_id: 1 },
+  { id: 4, platform: 'ig', state: 'queued', status: 'pending', author: '@bia', saved_at: Date.UTC(2026, 9, 9) / 1000, category_id: null }];
+const cols = [{ id: 7, name: 'Zeta', video_ids: [1, 2] }, { id: 8, name: 'Alfa', video_ids: [2] }];
+const g = (by) => V.groupVideos(vids, by, [{ id: 1, name: 'SEO', hue: 10 }], cols).map(x => [x.key, x.name, x.items.map(v => v.id)]);
+console.log(JSON.stringify({ col: g('collection'), status: g('status'), autor: g('author'), mes: g('month'), plat: g('platform'),
+  cat: g('category'), nada: g('none') }));
+"""
+    r = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-2000:]
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert d["col"] == [["c8", "Alfa", [2]], ["c7", "Zeta", [1, 2]], ["_none", "Sem coleção", [3, 4]]]
+    assert d["status"] == [["_queue", "Na fila ou processando", [4]], ["_error", "Com erro", [3]],
+                           ["pending", "Pendente", [1]], ["watched", "Assistido", [2]]]
+    assert d["autor"][0] == ["a:@ana", "@ana", [1, 2]] and d["autor"][-1] == ["_none", "Sem autor", [3]]
+    assert [m[0] for m in d["mes"]] == ["2026-10", "2026-09"] and d["mes"][0][2] == [1, 3, 4]
+    assert d["plat"][0][2] == [1, 3, 4] and d["cat"][0][1] == "SEO"
+    assert d["nada"] == [["all", "", [1, 2, 3, 4]]]
