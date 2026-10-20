@@ -253,6 +253,7 @@ def capture(platform, target, max_items=100, max_scrolls=40, on_progress=None):
 RESOLVE_TEMPLATE = r"""
 const TARGET_URL = __TARGET_URL__
 const OUT_FILE   = __OUT_FILE__
+const SHORTCODE  = __SHORTCODE__     // código do post no Instagram (null fora dele)
 
 const task = await useOrCreateTaskSpace('resolver midia')
 await openOrReuseTab(TARGET_URL, { wait: true, timeout: 30 })
@@ -265,8 +266,10 @@ const HOOK = `
   // respostas com 'video_versions' (Instagram) fazia o Facebook nunca ser
   // capturado — e como o yt-dlp perdeu o login do Facebook em 2025, este é o
   // único caminho que resta lá.
+  // 'image_versions2' entra para o post só de foto do Instagram também ser
+  // achado — e terminar como foto, em vez de sem resposta nenhuma.
   const MARCAS = ['video_versions', 'playable_url', 'browser_native_hd_url',
-                  'browser_native_sd_url', 'representations'];
+                  'browser_native_sd_url', 'representations', 'image_versions2'];
   const keep = (t) => { try {
     if (t && t.length < 8000000 && MARCAS.some(m => t.indexOf(m) !== -1)) window.__igsB.push(t);
   } catch (e) {} };
@@ -291,12 +294,32 @@ await gotoAndWait(TARGET_URL, { timeout: 30 })
 await wait(4)
 
 const found = await js(String.raw`(() => {
-  const out = { video: null, image: null, title: document.title || '' };
+  const out = { video: null, image: null, title: document.title || '', code: null };
+  const og = (p) => document.querySelector('meta[property="' + p + '"]')?.content || null;
+  // Instagram: a mídia tem que ser DO POST PEDIDO. A página de um post traz
+  // vídeo de outros posts (sugeridos, "mais posts de…", reels pré-carregados) —
+  // pegar o primeiro <video> ou o primeiro "video_versions" que aparecer fazia
+  // post só de foto receber o vídeo de outro post. Aqui só vale o objeto cujo
+  // "code"/"shortcode" é o do link; sem ele, só a og:url da própria página.
+  const SC = ${JSON.stringify(SHORTCODE)};
+  if (SC) {
+    __IG_POST_FN__
+    const fontes = (window.__igsB || []).concat(
+      Array.from(document.querySelectorAll('script[type="application/json"]'))
+        .map(s => s.textContent || ''));
+    const r = igMidiaDoPost(fontes, SC);
+    if (r.found) {
+      out.video = r.video; out.image = r.image; out.code = SC;
+    } else if ((og('og:url') || '').indexOf('/' + SC) !== -1) {
+      out.video = og('og:video') || og('og:video:secure_url');
+      out.image = og('og:image'); out.code = SC;
+    }
+    return out;
+  }
   // 1) elemento <video> já renderizado
   const v = document.querySelector('video[src^="http"], video source[src^="http"]');
   if (v) out.video = v.src || v.getAttribute('src');
   // 2) metatags og:video / og:image (funcionam deslogado)
-  const og = (p) => document.querySelector('meta[property="' + p + '"]')?.content || null;
   out.video = out.video || og('og:video') || og('og:video:secure_url');
   out.image = og('og:image');
   // 3) respostas de API capturadas (melhor qualidade, URL assinada do CDN).
@@ -329,24 +352,131 @@ await completeTaskSpace(task.id, { keep: false })
 """
 
 
+# Código do post no link do Instagram (/p/, /reel/, /reels/, /tv/, com ou sem
+# o autor no meio). É ele que amarra a mídia achada na página ao post pedido.
+_IG_SHORTCODE = re.compile(
+    r"^https?://(?:www\.)?instagram\.com/(?:[^/?#]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)",
+    re.I)
+
+
+def ig_shortcode(url):
+    """Shortcode do post do Instagram, ou None se o link não for de um post."""
+    m = _IG_SHORTCODE.match((url or "").strip())
+    return m.group(1) if m else None
+
+
+# Função pura (sem DOM) que roda dentro da página: recebe os textos JSON
+# (respostas interceptadas + <script type="application/json">) e devolve a
+# mídia do objeto cujo code/shortcode é o pedido. Fica separada do template para
+# ser testável fora do navegador. Não pode ter crase nem "${" — vai dentro de um
+# String.raw`...`.
+IG_POST_JS = r"""
+function igMidiaDoPost(fontes, sc) {
+  const out = { found: false, video: null, image: null };
+  if (!sc) return out;
+  const http = (u) => (typeof u === 'string' && /^https?:\/\//.test(u)) ? u : null;
+  const maior = (lista) => {
+    let best = null, area = -1;
+    for (const c of (Array.isArray(lista) ? lista : [])) {
+      if (!c || !http(c.url)) continue;
+      const a = (Number(c.width) || 0) * (Number(c.height) || 0);
+      if (a > area) { best = c.url; area = a; }
+    }
+    return best;
+  };
+  const videoDe = (o) => maior(o.video_versions) || http(o.video_url);
+  const imagemDe = (o) => maior(o.image_versions2 && o.image_versions2.candidates) || http(o.display_url);
+  const filhos = (o) => (Array.isArray(o.carousel_media) ? o.carousel_media : []).concat(
+    (((o.edge_sidecar_to_children || {}).edges) || []).map(e => e && e.node).filter(Boolean));
+  const parse = (t) => {
+    const res = [];
+    if (!t || typeof t !== 'string') return res;
+    const limpo = t.replace(/^\s*for\s*\(;;\);/, '');
+    try { res.push(JSON.parse(limpo)); return res } catch (e) {}
+    for (const linha of limpo.split('\n')) { try { res.push(JSON.parse(linha)) } catch (e) {} }
+    return res;
+  };
+  for (const corpo of (fontes || [])) {
+    for (const raiz of parse(corpo)) {
+      const pilha = [raiz]; let guarda = 0;
+      while (pilha.length && guarda++ < 500000) {
+        const o = pilha.pop();
+        if (!o || typeof o !== 'object') continue;
+        if (!Array.isArray(o) && (o.code === sc || o.shortcode === sc)) {
+          const kids = filhos(o);
+          if (o.video_versions || o.image_versions2 || o.video_url || o.display_url || kids.length) {
+            out.found = true;
+            let v = videoDe(o);
+            for (const k of kids) { if (v) break; v = videoDe(k); }
+            let img = imagemDe(o);
+            for (const k of kids) { if (img) break; img = imagemDe(k); }
+            out.video = out.video || v;
+            out.image = out.image || img;
+            if (out.video) return out;
+          }
+        }
+        for (const k in o) { const v = o[k]; if (v && typeof v === 'object') pilha.push(v); }
+      }
+    }
+  }
+  return out;
+}
+"""
+
+
+def _ler_resultado(tmp):
+    if not os.path.isfile(tmp):
+        raise RuntimeError("não consegui abrir a página para achar a mídia")
+    try:
+        with open(tmp, encoding="utf-8") as f:
+            return json.load(f) or {}
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def resolve_media(url):
     """Descobre a URL direta da mídia abrindo a página no navegador logado.
 
     As URLs de CDN vêm assinadas, então o download em si roda no Python sem
     precisar de cookies — é assim que o downloader do Instagram já funciona.
+
+    No Instagram, só vale mídia comprovadamente do post pedido (`code` igual ao
+    shortcode do link). Sem essa prova, não há mídia: é melhor falhar do que
+    entregar o vídeo de outro post.
     """
+    import uuid
     if not ego_available():
         raise RuntimeError("ego lite não encontrado para resolver a mídia")
-    tmp = os.path.join(DATA_DIR, f".resolve_{os.getpid()}.json")
+    # Um arquivo por chamada: com o nome só pelo pid, downloads em paralelo no
+    # mesmo servidor gravavam e liam o MESMO arquivo e trocavam resultados.
+    tmp = os.path.join(DATA_DIR, f".resolve_{os.getpid()}_{uuid.uuid4().hex}.json")
+    code = ig_shortcode(url)
     script = _fill(RESOLVE_TEMPLATE, {"__TARGET_URL__": json.dumps(url),
-                                      "__OUT_FILE__": json.dumps(tmp)})
-    _run_ego(script)
-    if not os.path.isfile(tmp):
-        raise RuntimeError("não consegui abrir a página para achar a mídia")
-    with open(tmp, encoding="utf-8") as f:
-        found = json.load(f)
-    os.remove(tmp)
+                                      "__OUT_FILE__": json.dumps(tmp),
+                                      "__SHORTCODE__": json.dumps(code),
+                                      "__IG_POST_FN__": IG_POST_JS.strip()})
+    try:
+        _run_ego(script)
+    except Exception:
+        # Script que gravou e depois travou (timeout) não pode deixar o
+        # resultado para trás no disco.
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    found = _ler_resultado(tmp)
+    if code and found.get("code") != code:
+        # Defesa em profundidade: o script não amarrou a mídia a este post.
+        found["video"] = None
+        found["image"] = None
     if not found.get("video") and not found.get("image"):
+        if code:
+            raise RuntimeError("não achei na página mídia deste post "
+                               "(post só de foto, privado ou removido)")
         raise RuntimeError("nenhuma mídia encontrada na página (privada ou removida)")
     return found
 

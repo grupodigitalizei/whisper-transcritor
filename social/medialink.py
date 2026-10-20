@@ -300,6 +300,35 @@ def _extras_no_diretorio(dest, midias):
     return achados
 
 
+_IG_ALFABETO = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def _ig_pk(code):
+    """Número do post a partir do shortcode (a mesma conta do yt-dlp). O
+    shortcode de post privado traz 28 caracteres extras no fim."""
+    code = str(code or "")
+    if len(code) > 28:
+        code = code[:-28]
+    n = 0
+    for ch in code:
+        i = _IG_ALFABETO.find(ch)
+        if i < 0:
+            return None
+        n = n * 64 + i
+    return n if code else None
+
+
+def _mesmo_post_instagram(url, media_id):
+    """False só quando dá para provar que `media_id` é de OUTRO post do
+    Instagram. Fora do Instagram, ou sem id para comparar, não há o que checar."""
+    from .intercept import ig_shortcode
+    code = ig_shortcode(url)
+    a, b = _ig_pk(code), _ig_pk(media_id)
+    if a is None or b is None:       # um dos dois não é shortcode: nada a provar
+        return True
+    return a == b
+
+
 def download_all(url, dest=None, audio_only=False, cookies_browser=None,
                  on_progress=None, extras=None, fmt=None, merge_to="mp4",
                  audio_codec="mp3", audio_quality=None):
@@ -377,6 +406,13 @@ def download_all(url, dest=None, audio_only=False, cookies_browser=None,
             if tentativa < 2:
                 time.sleep(2 * (tentativa + 1))
 
+    # O yt-dlp extrai pelo código do link, mas o que entra na Biblioteca tem
+    # que ser comprovadamente desse post: id diferente (redirecionamento para
+    # outro post, extractor trocado) descarta o resultado inteiro.
+    if info and not _mesmo_post_instagram(url, info.get("id")):
+        info = None
+        baixados.clear()
+
     entradas = []
     if info:
         entradas = list(info.get("entries") or [info])
@@ -440,6 +476,11 @@ def _download_via_browser(url, dest, on_progress=None):
     from . import intercept
     from . import downloader
     found = intercept.resolve_media(url)
+    code = intercept.ig_shortcode(url)
+    if code and found.get("code") != code:
+        # resolve_media já recusa isto; repetido aqui porque o arquivo que sai
+        # daqui vai direto para a Biblioteca como se fosse deste post.
+        raise RuntimeError("a mídia achada na página não é deste post")
     media = found.get("video") or found.get("image")
     ext = ".mp4" if found.get("video") else ".jpg"
     name = _safe(re.sub(r"^https?://", "", url).replace("/", "_")) + ext
@@ -464,7 +505,8 @@ def _download_via_browser(url, dest, on_progress=None):
         note = ("Só a imagem estava disponível nessa página. Se era um vídeo, "
                 "faça login nessa rede dentro do ego lite e tente de novo.")
     return {"dest": dest, "file": path, "title": found.get("title") or name,
-            "platform": "navegador", "via": "browser", "note": note, "row": None}
+            "platform": "navegador", "via": "browser", "note": note, "row": None,
+            "code": found.get("code")}
 
 
 def download(url, dest=None, audio_only=False, cookies_browser=None,
