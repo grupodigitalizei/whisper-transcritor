@@ -80,3 +80,29 @@ def test_pedidos_invalidos():
     assert req("admin", "POST", "/api/videos-salvos/bulk", {"ids": ids, "action": "patch",
                                                            "patch": {"title": "x"}})[0] == 422   # título é de um só
     assert req(None, "POST", "/api/videos-salvos/bulk", {"ids": ids, "action": "delete"})[0] in (401, 403)
+
+
+def test_normaliza_tags_e_ferramentas_e_reaproveita_a_grafia_existente():
+    a, b, c = _prontos("admin", 3, base="https://www.instagram.com/reel/Rot")
+    repo.save_analysis(a, title="a", summary="s", category_id=None, tags=["open source", "segurança"], tools=["Claude Code", "Meta"],
+                       links=[], ocr=[], frame_captions=[])
+    repo.save_analysis(b, title="b", summary="s", category_id=None, tags=["open-source", "seguranca"], tools=["claude code", "Meta AI"],
+                       links=[], ocr=[], frame_captions=[])
+    # b já reaproveitou a grafia de a ao salvar
+    v = repo.get_video(b)
+    assert sorted(v["tags"]) == ["open source", "segurança"] and sorted(v["tools"]) == ["Claude Code", "Meta AI"]
+    # variantes antigas (gravadas direto no banco, como antes desta mudança) são juntadas
+    from videos import db as vdb
+    with vdb.write() as cx:
+        cx.execute("INSERT INTO video_tags(video_id, tag) VALUES(?, ?)", (c, "OpenSource"))
+        cx.execute("INSERT INTO video_tags(video_id, tag) VALUES(?, ?)", (a, "Open-Source"))   # a já tem a canônica
+    st, d = req("admin", "POST", "/api/videos-salvos/labels/normalize")
+    assert st == 200 and d["applied"] is False
+    g = next(x for x in d["tags"] if x["canonico"] == "open source")
+    assert sorted(g["variantes"]) == ["Open-Source", "OpenSource"]
+    assert all(x["canonico"] != "Meta" for x in d["tools"])                # "Meta" ≠ "Meta AI"
+    assert repo.get_video(c)["tags"] == ["OpenSource"]                     # sem apply nada muda
+    st, d = req("admin", "POST", "/api/videos-salvos/labels/normalize?apply=true")
+    assert st == 200 and d["applied"] is True and sorted(d["videos"]) == sorted([a, c])
+    assert repo.get_video(c)["tags"] == ["open source"] and sorted(repo.get_video(a)["tags"]) == ["open source", "segurança"]
+    assert req("public", "POST", "/api/videos-salvos/labels/normalize")[0] in (401, 403)

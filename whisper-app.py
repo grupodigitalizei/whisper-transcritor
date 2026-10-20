@@ -8272,6 +8272,20 @@ async def api_vs_bulk(body: VSBulk, request: Request):
     return {"ok": True, "done": feitos, "failed": falhas}
 
 
+@_vs_router.post("/labels/normalize")
+async def api_vs_labels_normalize(request: Request, apply: bool = False):
+    """Junta as variantes de tags e ferramentas ("open-source"/"Open Source"/"opensource") na
+    grafia mais usada. Sem ?apply=true só mostra o que faria. Só o admin: muda o acervo de todos."""
+    _require_admin(request)
+    rel = await run_in_threadpool(videos_repo.normalizar_rotulos, apply)
+    if apply:
+        def _md():
+            for vid in rel["videos"]:
+                _vs_sync_md(vid)
+        await run_in_threadpool(_md)
+    return {"applied": apply, **rel}
+
+
 @_vs_router.get("/jobs/{job_id}")
 async def api_vs_job(job_id: str, request: Request):
     role = _role_of(request)
