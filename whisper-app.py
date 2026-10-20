@@ -9136,10 +9136,13 @@ async def api_vs_bulk(body: VSBulk, request: Request):
                         continue
                     with _vs_fila_lock:
                         cheia = _vs_room(v["owner"]) <= 0
-                        if not cheia:
-                            videos_repo.set_state(vid, "queued")
+                        # condicional: outro pedido pode ter posto na fila depois da leitura acima
+                        voltou = not cheia and videos_repo.requeue_error(vid)
                     if cheia:
                         falhas.append({"id": vid, "detail": f"A fila já tem {_VS_MAX_QUEUE} vídeos."})
+                        continue
+                    if not voltou:
+                        falhas.append({"id": vid, "detail": "Só vídeo com erro é processado de novo."})
                         continue
                     donos.add(v["owner"])
                 elif body.action == "delete":
@@ -9402,7 +9405,10 @@ async def api_vs_retry(vid: int, request: Request):
     def _enfileirar() -> None:
         if _vs_room(v["owner"]) <= 0:
             raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
-        videos_repo.set_state(vid, "queued")    # volta para a fila: respeita o teto de vagas
+        # volta para a fila só se AINDA está em erro: dois cliques ao mesmo tempo leram "error"
+        # lá em cima, e só um pode passar (revisão, volta 18)
+        if not videos_repo.requeue_error(vid):
+            raise HTTPException(409, "Este vídeo já voltou para a fila.")
     await _vs_na_fila(_enfileirar)
     nv = await _vs_despachar(v["owner"], vid)
     return {"video_id": vid, "job_id": nv.get("job_id") if nv.get("state") == "processing" else None,

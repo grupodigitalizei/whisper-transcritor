@@ -156,6 +156,13 @@ def test_vaga_conferida_e_fila_gravada_sob_a_mesma_trava(monkeypatch):
     def criar(*a, **k):
         eventos.append("grava")
         return original_criar(*a, **k)
+
+    original_requeue = repo.requeue_error
+
+    def requeue(vid):
+        eventos.append("grava")
+        return original_requeue(vid)
+    monkeypatch.setattr(repo, "requeue_error", requeue)
     monkeypatch.setattr(wa, "_vs_room", room)
     monkeypatch.setattr(repo, "set_state", set_state)
     monkeypatch.setattr(repo, "create_processing", criar)
@@ -218,3 +225,37 @@ def test_despachante_e_dns_do_link_fora_do_laco(monkeypatch):
     assert req("admin", "POST", "/api/videos-salvos/bulk", {"ids": [ruim], "action": "retry"})[0] == 200
     assert len(despacho) >= 4 and not any(despacho), despacho
     assert dns and not any(dns), dns
+
+
+def test_dois_tentar_de_novo_ao_mesmo_tempo_processam_uma_vez(monkeypatch):
+    """Revisão volta 18: os dois pedidos liam "error" antes de qualquer um gravar e os dois
+    punham o vídeo na fila — dois processamentos (IA paga em dobro) do mesmo vídeo."""
+    iniciados = []
+    monkeypatch.setattr(wa, "_vs_start_pipeline", lambda vid, url, owner: iniciados.append(vid) or "job")
+    vid = repo.create_processing("admin", "https://www.instagram.com/reel/RetryDuplo/")
+    repo.set_state(vid, "error", error="falhou")
+    barreira = threading.Barrier(2, timeout=10)
+    original_room = wa._vs_room
+
+    def room(dono):                         # os dois já passaram da leitura de "error"
+        try:
+            barreira.wait()
+        except threading.BrokenBarrierError:
+            pass
+        return original_room(dono)
+    monkeypatch.setattr(wa, "_vs_room", room)
+    respostas = []
+    ts = [threading.Thread(target=lambda: respostas.append(req("admin", "POST", f"/api/videos-salvos/{vid}/retry")[0]))
+          for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(20)
+    assert sorted(respostas) == [200, 409] and iniciados == [vid], (respostas, iniciados)
+    # em lote: o mesmo vídeo duas vezes no pedido (ou já na fila) não volta duas vezes
+    monkeypatch.setattr(wa, "_vs_room", original_room)
+    repo.set_state(vid, "error", error="falhou")
+    monkeypatch.setattr(repo, "get_video", lambda i, _g=repo.get_video: dict(_g(i), state="error"))
+    st, d = req("admin", "POST", "/api/videos-salvos/bulk", {"ids": [vid], "action": "retry"})
+    st2, d2 = req("admin", "POST", "/api/videos-salvos/bulk", {"ids": [vid], "action": "retry"})
+    assert d["done"] == [vid] and d2["done"] == [] and "Só vídeo com erro" in d2["failed"][0]["detail"], (d, d2)
