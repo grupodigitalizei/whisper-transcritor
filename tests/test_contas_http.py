@@ -3934,3 +3934,44 @@ def test_porteiro_valida_sessao_em_pool_proprio(monkeypatch):
     monkeypatch.setattr(wa, "_em_thread_do_porteiro", espia)
     s, _h, _b = chamar(wa.app, "GET", "/api/me", cookies=sessao("admin"))
     assert s == 200 and "_sessao_do_request" in usados
+
+
+def test_modulos_da_sessao_tambem_no_pool_do_porteiro(monkeypatch):
+    """Revisão volta 13: a sessão já era lida no pool do porteiro, mas os módulos voltavam
+    ao pool padrão — com ele cheio, todo pedido de quem está logado parava ali."""
+    usados = []
+    original = wa._em_thread_do_porteiro
+
+    async def espia(fn, *args):
+        usados.append(fn.__name__)
+        return await original(fn, *args)
+    monkeypatch.setattr(wa, "_em_thread_do_porteiro", espia)
+    s, _h, _b = chamar(wa.app, "GET", "/api/me", cookies=sessao("public", modulos=["biblioteca"]))
+    assert s == 200 and "_modulos_da_sessao" in usados
+
+
+def test_disparo_por_link_roda_fora_do_laco_de_eventos(monkeypatch):
+    """Revisão volta 13: cada disparo regrava history/media com fsync; num lote de 150 links
+    isso parava o servidor inteiro por segundos."""
+    no_laco = []
+
+    def kick(u, *a, **k):
+        try:
+            asyncio.get_running_loop()
+            no_laco.append(True)
+        except RuntimeError:
+            no_laco.append(False)
+        return {"task_id": "t" + u[-1]}
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_validate_media_url", lambda u: u)
+    monkeypatch.setattr(wa, "_kickoff_url_transcription", kick)
+    monkeypatch.setattr(wa, "_kickoff_download_only", kick)
+    monkeypatch.setattr(wa, "_ensure_folder_tree", lambda f: None)
+    ck = sessao("admin")
+    s, _h, b = _form_lote("/api/transcribe-batch", {"urls": "https://a.exemplo/1\nhttps://a.exemplo/2"}, ck)
+    assert s == 200 and json_de(b)["submitted"] == 2, (s, b)
+    s, _h, b = _form_lote("/api/transcribe-batch", {"urls": "https://a.exemplo/3", "transcribe": "false"}, ck)
+    assert s == 200 and json_de(b)["submitted"] == 1, (s, b)
+    s, _h, b = _form_lote("/api/transcribe-url", {"url": "https://a.exemplo/4"}, ck)
+    assert s == 200 and json_de(b)["task_id"] == "t4", (s, b)
+    assert no_laco == [False, False, False, False]

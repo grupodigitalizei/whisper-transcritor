@@ -923,7 +923,9 @@
         h('option', { value: '', text: rotulo }), opts.map(function (o) { return h('option', { value: String(o[0]), text: o[1] }); }));
       return sel;
     };
-    var cats = S.categories.map(function (c) { return [c.id, c.name]; }).concat([['none', 'Sem categoria'], ['__new', '+ Nova categoria…']]);
+    // criar categoria é só do admin (o servidor recusa o resto): a equipe só escolhe entre as que existem
+    var cats = S.categories.map(function (c) { return [c.id, c.name]; }).concat([['none', 'Sem categoria']])
+      .concat(isAdmin() ? [['__new', '+ Nova categoria…']] : []);
     var cols = S.collections.map(function (c) { return [c.id, c.name]; });
     add(bar, h('div', { class: 'vs-bulk-inner' },
       h('strong', { class: 'vs-bulk-n', 'aria-live': 'polite', text: plural(ids.length, 'selecionado', 'selecionados') }),
@@ -969,8 +971,13 @@
     if (!ids.length || S.bulkBusy) return;
     S.bulkBusy = true; renderBulk();
     try {
-      var r = await api('POST', '/bulk', Object.assign({ ids: ids, action: action }, extra));
-      var falhas = r.failed || [];
+      // o servidor aceita até BULK_MAX ids por pedido: "Selecionar todos" num acervo maior vai em blocos
+      var r = { done: [], failed: [] };
+      for (var i = 0; i < ids.length; i += BULK_MAX) {
+        var parte = await api('POST', '/bulk', Object.assign({ ids: ids.slice(i, i + BULK_MAX), action: action }, extra));
+        r.done = r.done.concat(parte.done || []); r.failed = r.failed.concat(parte.failed || []);
+      }
+      var falhas = r.failed;
       if (action === 'delete') (r.done || []).forEach(function (id) { delete S.sel[id]; });
       var d = await api('GET', '');
       S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
@@ -1432,6 +1439,7 @@
   // ─────────────────────────────────────────────────────────────
   var addEl = null;
   var BATCH_MAX = 50;      // links por pedido (o servidor aceita até 50 por POST)
+  var BULK_MAX = 1000;     // ids por POST /bulk (VSBulk.ids no servidor)
   var ENVIO_MAX = 200;     // links por colagem: o tamanho da fila do servidor (_VS_MAX_QUEUE)
   var SINGLE_POLL_MS = 1500;
   var BATCH_POLL_MS = 2500;

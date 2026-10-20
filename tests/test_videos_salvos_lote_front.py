@@ -96,3 +96,60 @@ console.log(JSON.stringify({ col: g('collection'), status: g('status'), autor: g
     assert [m[0] for m in d["mes"]] == ["2026-10", "2026-09"] and d["mes"][0][2] == [1, 3, 4]
     assert d["plat"][0][2] == [1, 3, 4] and d["cat"][0][1] == "SEO"
     assert d["nada"] == [["all", "", [1, 2, 3, 4]]]
+
+
+def _trecho(ini, fim):
+    js = open(os.path.join(_RAIZ, "static", "videos-salvos.js"), encoding="utf-8").read()
+    return js[js.index(ini):js.index(fim)]
+
+
+def test_selecionar_mais_de_1000_vai_em_blocos_e_soma_o_resultado():
+    codigo = "var BULK_MAX = 1000;\n" + _trecho("  async function runBulk(", "\n  async function patchVideo(")
+    script = f"const CODIGO = {json.dumps(codigo)};\n" + r"""
+const vm = require('vm');
+const pedidos = []; const avisos = [];
+const ctx = { console, JSON, Promise, Object,
+  S: { bulkBusy: false, sel: {}, videos: [], categories: [], collections: [] },
+  api: async (m, path, body) => {
+    if (path !== '/bulk') return { videos: [], categories: [], collections: [] };
+    pedidos.push(body.ids.length);
+    return { done: body.ids.slice(1), failed: [{ id: body.ids[0], detail: 'Vídeo não encontrado.' }] };
+  },
+  plural: (n, a, b) => n + ' ' + (n === 1 ? a : b), toast: (m, t) => avisos.push([m, t]),
+  renderBulk() {}, render() {}, schedulePoll() {} };
+vm.createContext(ctx);
+vm.runInContext(CODIGO + '\nthis.runBulk = runBulk;', ctx);
+(async () => {
+  await ctx.runBulk(Array.from({ length: 2500 }, (_, i) => i + 1), 'patch', { patch: { status: 'watched' } }, 'Status alterado');
+  console.log(JSON.stringify({ pedidos, avisos }));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    r = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-2000:]
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert d["pedidos"] == [1000, 1000, 500]
+    assert d["avisos"] == [["Status alterado: 2497 vídeos. 3 não deram: Vídeo não encontrado.", "error"]]
+
+
+def test_equipe_nao_ve_criar_categoria_na_barra_de_lote():
+    codigo = _trecho("  function renderBulk()", "\n  async function runBulk(")
+    script = f"const CODIGO = {json.dumps(codigo)};\n" + r"""
+const vm = require('vm');
+const rodar = (role) => {
+  const opcoes = [];
+  const ctx = { console, Object, String, Number, Array,
+    S: { role, view: 'library', bulkBusy: false, categories: [{ id: 1, name: 'SEO' }], collections: [] },
+    refs: { bulk: { hidden: true }, main: null }, selIds: () => [1], videoById: () => ({ id: 1, state: 'ready' }),
+    isAdmin: () => role === 'admin', clear() {}, add() {}, clearSel() {}, plural: (n) => String(n), STATUS: { pending: 'Pendente' },
+    h: (tag, attrs) => { if (tag === 'option') opcoes.push(attrs.value); return {}; } };
+  vm.createContext(ctx);
+  vm.runInContext(CODIGO + '\nrenderBulk();', ctx);
+  return opcoes;
+};
+console.log(JSON.stringify({ admin: rodar('admin'), equipe: rodar('public') }));
+"""
+    r = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-2000:]
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert "__new" in d["admin"] and "1" in d["admin"]
+    assert "__new" not in d["equipe"] and "1" in d["equipe"] and "none" in d["equipe"]

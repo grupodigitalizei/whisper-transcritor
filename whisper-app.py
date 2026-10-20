@@ -2399,7 +2399,9 @@ async def _auth_and_csrf_guard(request: Request, call_next):
         modulos = frozenset()
     else:
         role = auth.ROLE_ADMIN if usuario.is_admin else auth.ROLE_PUBLIC
-        modulos = await run_in_threadpool(_modulos_da_sessao, sessao)
+        # no pool do porteiro, como a sessão: com o pool padrão cheio, todo pedido
+        # de quem está logado parava aqui (revisão, volta 13)
+        modulos = await _em_thread_do_porteiro(_modulos_da_sessao, sessao)
     request.state.usuario = usuario
     request.state.sessao = sessao
     request.state.role = role
@@ -5187,10 +5189,15 @@ async def api_transcribe_url(
     # de rede, e a vaga do teto reservada até a tarefa existir
     with _reservar_vagas(1):
         url = await _em_thread_de_rede(request, _validate_media_url, url)   # SSRF + scheme guard (#10)
-        _ensure_folder_tree(folder)
-        return _kickoff_url_transcription(url, model, language, task,
-                                          filter_fillers == "true", folder,
-                                          visibility=_visibility_for_new(request))
+        new_vis = _visibility_for_new(request)
+
+        def _disparar() -> dict:
+            # pasta e catálogos (history/media com fsync) fora do laço de eventos (revisão, volta 13)
+            _ensure_folder_tree(folder)
+            return _kickoff_url_transcription(url, model, language, task,
+                                              filter_fillers == "true", folder,
+                                              visibility=new_vis)
+        return await _em_thread_de_rede(request, _disparar)
 
 
 # Batch dispatch — accepts a newline / comma separated list of URLs and fires
@@ -5264,22 +5271,27 @@ async def api_transcribe_batch(
             except HTTPException:
                 return None
 
-        # A validação resolve DNS de até 150 hosts: numa thread, para não travar o
-        # servidor inteiro enquanto isso.
-        validadas = await _em_thread_de_rede(request, lambda: [_validar(u) for u in clean])
-        for u in validadas:
-            try:
-                if u is None:
-                    raise ValueError("URL recusada")
-                if do_transcribe:
-                    res = _kickoff_url_transcription(u, model, language, task, do_filter, folder,
-                                                     visibility=new_vis)
-                else:
-                    res = _kickoff_download_only(u, media_type, quality, visibility=new_vis)
-                task_ids.append(res["task_id"])
-            except Exception:
-                # Don't fail the whole batch if one URL trips validation/kickoff; skip it.
-                task_ids.append(None)
+        def _disparar_todas() -> list[str | None]:
+            # Numa thread: a validação resolve DNS de até 150 hosts e cada disparo regrava
+            # history/media com fsync — no laço de eventos, um lote grande parava o
+            # servidor inteiro por segundos (revisão, volta 13).
+            ids: list[str | None] = []
+            for u in clean:
+                try:
+                    u = _validar(u)
+                    if u is None:
+                        raise ValueError("URL recusada")
+                    if do_transcribe:
+                        res = _kickoff_url_transcription(u, model, language, task, do_filter, folder,
+                                                         visibility=new_vis)
+                    else:
+                        res = _kickoff_download_only(u, media_type, quality, visibility=new_vis)
+                    ids.append(res["task_id"])
+                except Exception:
+                    # Don't fail the whole batch if one URL trips validation/kickoff; skip it.
+                    ids.append(None)
+            return ids
+        task_ids = await _em_thread_de_rede(request, _disparar_todas)
     return {
         "submitted":  sum(1 for t in task_ids if t),
         "skipped":    sum(1 for t in task_ids if not t),
@@ -8789,6 +8801,9 @@ def _vs_check_cap(role: str) -> None:
 _VS_MAX_QUEUE = 200            # fila + processando, por papel
 _VS_BATCH_MAX = 50             # links por envio em lote
 _vs_dispatch_lock = threading.Lock()
+# conferir a vaga (_vs_room) e pôr na fila numa vez só: o lote roda numa thread e
+# poderia intercalar com outro pedido e passar do teto (revisão, volta 13)
+_vs_fila_lock = threading.Lock()
 
 
 def _vs_start_pipeline(vid: int, url: str, owner: str) -> str:
@@ -8948,10 +8963,11 @@ async def api_vs_add(body: VSAdd, request: Request):
     if existente is not None:
         return JSONResponse({"detail": "Este vídeo já está na sua biblioteca.",
                              "video_id": existente, "duplicate": True}, status_code=409)
-    if _vs_room(role) <= 0:
-        raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
     try:
-        vid = videos_repo.create_processing(role, url, state="queued")
+        with _vs_fila_lock:
+            if _vs_room(role) <= 0:
+                raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
+            vid = videos_repo.create_processing(role, url, state="queued")
     except videos_repo.Duplicate as e:
         return JSONResponse({"detail": "Este vídeo já está na sua biblioteca.",
                              "video_id": e.video_id, "duplicate": True}, status_code=409)
@@ -9012,30 +9028,31 @@ async def api_vs_batch(body: VSBatch, request: Request):
                 it.update(status="invalid", detail=str(e))
     await run_in_threadpool(_validar, pedidos)
 
-    vaga = _vs_room(role)
     criados = []
-    for it in pedidos:
-        if it["status"] != "pending":
-            continue
-        existente = videos_repo.find_by_key(role, it["key"])
-        if existente is not None:
-            it.update(status="duplicate", video_id=existente,
-                      detail="Já estava na sua biblioteca.")
-            continue
-        if vaga <= 0:
-            it.update(status="full", detail=f"Fila cheia ({_VS_MAX_QUEUE}). Envie de novo depois.")
-            continue
-        try:
-            vid = videos_repo.create_processing(role, it["url"], state="queued")
-        except videos_repo.Duplicate as e:
-            it.update(status="duplicate", video_id=e.video_id, detail="Já estava na sua biblioteca.")
-            continue
-        except videos_repo.Invalid as e:
-            it.update(status="invalid", detail=str(e))
-            continue
-        vaga -= 1
-        criados.append(vid)
-        it.update(status="queued", video_id=vid)
+    with _vs_fila_lock:
+        vaga = _vs_room(role)
+        for it in pedidos:
+            if it["status"] != "pending":
+                continue
+            existente = videos_repo.find_by_key(role, it["key"])
+            if existente is not None:
+                it.update(status="duplicate", video_id=existente,
+                          detail="Já estava na sua biblioteca.")
+                continue
+            if vaga <= 0:
+                it.update(status="full", detail=f"Fila cheia ({_VS_MAX_QUEUE}). Envie de novo depois.")
+                continue
+            try:
+                vid = videos_repo.create_processing(role, it["url"], state="queued")
+            except videos_repo.Duplicate as e:
+                it.update(status="duplicate", video_id=e.video_id, detail="Já estava na sua biblioteca.")
+                continue
+            except videos_repo.Invalid as e:
+                it.update(status="invalid", detail=str(e))
+                continue
+            vaga -= 1
+            criados.append(vid)
+            it.update(status="queued", video_id=vid)
 
     if col_id is not None:
         for it in pedidos:
@@ -9096,10 +9113,13 @@ async def api_vs_bulk(body: VSBulk, request: Request):
                     if v["state"] != "error":
                         falhas.append({"id": vid, "detail": "Só vídeo com erro é processado de novo."})
                         continue
-                    if _vs_room(v["owner"]) <= 0:
+                    with _vs_fila_lock:
+                        cheia = _vs_room(v["owner"]) <= 0
+                        if not cheia:
+                            videos_repo.set_state(vid, "queued")
+                    if cheia:
                         falhas.append({"id": vid, "detail": f"A fila já tem {_VS_MAX_QUEUE} vídeos."})
                         continue
-                    videos_repo.set_state(vid, "queued")
                     donos.add(v["owner"])
                 elif body.action == "delete":
                     job = carousel_jobs.get(v.get("job_id") or "") or {}
@@ -9358,9 +9378,10 @@ async def api_vs_retry(vid: int, request: Request):
         raise HTTPException(409, "Este vídeo já está sendo processado.")
     if v["state"] != "error":
         raise HTTPException(409, "Só um vídeo com erro pode ser processado de novo.")
-    if _vs_room(v["owner"]) <= 0:
-        raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
-    videos_repo.set_state(vid, "queued")        # volta para a fila: respeita o teto de vagas
+    with _vs_fila_lock:
+        if _vs_room(v["owner"]) <= 0:
+            raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
+        videos_repo.set_state(vid, "queued")    # volta para a fila: respeita o teto de vagas
     _vs_dispatch(v["owner"])
     nv = videos_repo.get_video(vid) or {}
     return {"video_id": vid, "job_id": nv.get("job_id") if nv.get("state") == "processing" else None,

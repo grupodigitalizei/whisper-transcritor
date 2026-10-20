@@ -106,3 +106,37 @@ def test_normaliza_tags_e_ferramentas_e_reaproveita_a_grafia_existente():
     assert st == 200 and d["applied"] is True and sorted(d["videos"]) == sorted([a, c])
     assert repo.get_video(c)["tags"] == ["open source"] and sorted(repo.get_video(a)["tags"]) == ["open source", "segurança"]
     assert req("public", "POST", "/api/videos-salvos/labels/normalize")[0] in (401, 403)
+
+
+def test_vaga_conferida_e_fila_gravada_sob_a_mesma_trava(monkeypatch):
+    """Revisão volta 13: o lote roda numa thread; conferir a vaga e pôr na fila sem trava
+    deixava dois pedidos simultâneos passarem do teto."""
+    ruim = repo.create_processing("admin", "https://www.instagram.com/reel/LoteTrava/")
+    repo.set_state(ruim, "error", error="falhou")
+    monkeypatch.setattr(wa, "_vs_dispatch", lambda dono=None: None)
+    vistos = []
+    original_room, original_set, original_criar = wa._vs_room, repo.set_state, repo.create_processing
+
+    def room(dono):
+        vistos.append(("room", wa._vs_fila_lock.locked()))
+        return original_room(dono)
+
+    def set_state(vid, state, *a, **k):
+        if state == "queued":
+            vistos.append(("fila", wa._vs_fila_lock.locked()))
+        return original_set(vid, state, *a, **k)
+
+    def criar(*a, **k):
+        vistos.append(("fila", wa._vs_fila_lock.locked()))
+        return original_criar(*a, **k)
+    monkeypatch.setattr(wa, "_vs_room", room)
+    monkeypatch.setattr(repo, "set_state", set_state)
+    monkeypatch.setattr(repo, "create_processing", criar)
+    st, d = req("admin", "POST", "/api/videos-salvos/bulk", {"ids": [ruim], "action": "retry"})
+    assert st == 200 and d["done"] == [ruim], d
+    original_set(ruim, "error", error="falhou")
+    assert req("admin", "POST", f"/api/videos-salvos/{ruim}/retry")[0] == 200
+    assert req("admin", "POST", "/api/videos-salvos", {"url": "https://www.tiktok.com/@a/video/771"})[0] == 200
+    assert req("admin", "POST", "/api/videos-salvos/batch",
+               {"urls": ["https://www.tiktok.com/@a/video/772"]})[0] == 200
+    assert len(vistos) == 8 and all(trava for _o, trava in vistos), vistos
