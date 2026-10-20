@@ -612,8 +612,9 @@
   function catPill(v) {
     var c = cat(v.category_id), col = hueColor(c ? c.hue : null);
     return h('span', { class: 'vs-cat', style: { background: 'color-mix(in oklch, ' + col + ' 11%, var(--cv-surface))',
-      'border-color': 'color-mix(in oklch, ' + col + ' 28%, var(--cv-surface))' } },
-      h('span', { class: 'vs-cat-dot', style: { background: col } }), c ? c.name : 'Sem categoria');
+      'border-color': 'color-mix(in oklch, ' + col + ' 28%, var(--cv-surface))' },
+      title: c ? c.name : 'Sem categoria' },
+      h('span', { class: 'vs-cat-dot', style: { background: col } }), h('span', { class: 'vs-cat-nome', text: c ? c.name : 'Sem categoria' }));
   }
 
   function snippetBox(v, compact) {
@@ -669,7 +670,7 @@
       }));
     var rows = items.map(function (v) {
       var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.state === 'queued' ? 'Na fila · ' + v.url : v.url);
-      return h('div', { class: 'vs-row vs-row-item', role: 'row', tabindex: '0', onclick: function () { openDetail(v.id); },
+      return h('div', { class: 'vs-row vs-row-item' + (snippetBox(v, true) ? ' has-snip' : ''), role: 'row', tabindex: '0', onclick: function () { openDetail(v.id); },
         onkeydown: function (e) { if (e.key === 'Enter') openDetail(v.id); } },
         h('div', { role: 'cell', style: { padding: '8px 8px 8px 20px' } }, h('div', { class: 'vs-thumb-s' }, coverImg(v))),
         h('div', { role: 'cell', style: { padding: '10px 8px', display: 'flex', 'flex-direction': 'column', gap: '4px' } },
@@ -682,7 +683,8 @@
           snippetBox(v, true)),
         h('div', { role: 'cell' }, v.state === 'ready' ? catPill(v) : null),
         h('div', { role: 'cell', text: PLAT[v.platform] }),
-        h('div', { role: 'cell', style: { 'font-size': '12px', color: 'var(--cv-muted)' }, text: (v.tools || []).join(', ') || '—' }),
+        // até 2 linhas (com a lista inteira no title): todas as linhas da tabela com a mesma altura
+        h('div', { role: 'cell', class: 'vs-row-tools', title: (v.tools || []).join(', '), text: (v.tools || []).join(', ') || '—' }),
         h('div', { role: 'cell' }, v.state === 'ready' ? h('span', { class: 'vs-status vs-status-' + v.status, text: STATUS[v.status] }) : null),
         h('div', { role: 'cell', style: { 'font-size': '12px', color: 'var(--cv-muted)', 'font-variant-numeric': 'tabular-nums' }, text: fmtDate(v.saved_at) }),
         h('div', { role: 'cell', style: { display: 'flex', 'justify-content': 'center' } }, v.state === 'ready' ? favBtn(v, 'vs-fav-s') : null));
