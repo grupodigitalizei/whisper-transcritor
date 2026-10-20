@@ -384,9 +384,9 @@
     // tamanho dos cards e quantos por linha: montados uma vez (fora do refs.body, que o poll
     // redesenha a cada 3 s), para o controle deslizante não ser recriado no meio do arraste
     refs.gridCtl = buildGridCtl();
-    // barra de ações em lote: fixa embaixo, aparece com a seleção
+    // barra de ações em lote: em cima, antes dos filtros, e presa no topo ao rolar (aparece com a seleção)
     refs.bulk = h('div', { class: 'vs-bulk', role: 'region', 'aria-label': 'Ações nos vídeos selecionados', hidden: true });
-    refs.main = h('div', { class: 'vs-main' }, head, refs.tabs, refs.banner, refs.libTop, refs.gridCtl, refs.body, refs.bulk);
+    refs.main = h('div', { class: 'vs-main' }, head, refs.tabs, refs.banner, refs.libTop, refs.gridCtl, refs.bulk, refs.body);
     root.appendChild(refs.main);
     applyGridVars();
     document.addEventListener('keydown', onKey);
@@ -447,8 +447,25 @@
     render();
   }
 
+  /** O elemento que rola a página (o app rola um contêiner próprio, não a janela). */
+  function rolador() {
+    for (var el = root && root.parentElement; el; el = el.parentElement) {
+      var ov = getComputedStyle(el).overflowY;
+      if ((ov === 'auto' || ov === 'scroll') && el.scrollHeight > el.clientHeight) return el;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
   function render() {
     if (!root) return;
+    // redesenhar a lista (marcar um card, o poll de 3 s) esvazia o corpo por um instante e o
+    // navegador jogava a página para o topo: guarda e devolve a rolagem
+    var sc = rolador(), y = sc ? sc.scrollTop : 0;
+    renderSemPerderRolagem();
+    if (sc && sc.scrollTop !== y) sc.scrollTop = y;
+  }
+
+  function renderSemPerderRolagem() {
     renderTabs();
     renderBanner();
     var lib = S.view === 'library' || S.view === 'favorites';
