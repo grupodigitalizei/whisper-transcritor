@@ -29,6 +29,20 @@
 >   uploads, results e os JSON que ele grava ficam sem conferência; o resto continua. Teste de ponta
 >   a ponta contra o servidor rodando (HTTP: 2FA, convite, recuperação, módulos, trava, logout) e
 >   no navegador (menus por módulo, telas novas, link nas duas abas) feito.
+> - **Atualização 2026-10-20.** `origin/main` integrada de novo (PRs #6 a #11: ações em lote e
+>   rótulos na Biblioteca de conhecimento, mídia do post certo), sem conflito; rotas novas
+>   conferidas (dono, módulo, CSRF, admin). Voltas 13 a 18 (commits `872dfb7` a `6070f11`):
+>   disparos por link e despachante da Biblioteca fora do laço de eventos, módulos da sessão no
+>   pool do porteiro, fila da Biblioteca conferida e gravada sob uma trava numa thread,
+>   "Tentar de novo" duplo sem processar duas vezes, DNS do webhook da API v1 em thread, barra
+>   de lote (Nova categoria só admin, blocos de 1000, erro no meio), testes que faltavam (ZIP de
+>   transcrições da equipe). Segurança limpa nas voltas 13 a 17; a 18 achou a regressão do
+>   retry duplo. Suíte: 2437 passando, 2 pulados. **Ainda não houve duas voltas seguidas sem
+>   achado.**
+> - **Bloqueios no laço de eventos (varredura da volta 18):** ~120 rotas `async def` fazem
+>   trabalho síncrono (catálogos json, SQLite, DNS, subprocess) direto no laço; quase tudo veio
+>   da main, 104 delas não têm nenhum `await` (bastaria virar `def`). Escopo da correção
+>   aguarda decisão do usuário.
 > - Ver o `git log` da branch para o detalhe; o que segue abaixo é o briefing original.
 
 
