@@ -26,6 +26,10 @@
   var COLS = [['title', 'Vídeo', 'asc'], ['category', 'Categoria', 'asc'], ['platform', 'Plataforma', 'asc'],
               ['tools', 'Ferramentas', 'asc'], ['status', 'Status', 'asc'], ['saved', 'Salvo', 'desc'],
               ['fav', '★', 'desc']];
+  var GROUPS = [['none', 'Sem agrupar'], ['category', 'Categoria'], ['collection', 'Coleção'], ['platform', 'Plataforma'],
+                ['status', 'Status'], ['author', 'Autor'], ['month', 'Mês em que salvou']];
+  var COLS_OPTS = ['auto', 1, 2, 3, 4, 5, 6, 7, 8, 10];
+  var CARD_MIN = 140, CARD_MAX = 420;
   var POLL_MS = 3000;
   var JOB_POLL_MS = 900;
   var PREF_KEY = 'vs-prefs';
@@ -151,6 +155,49 @@
     }).filter(function (g) { return g.items.length; });
   }
 
+  /** Grupos para "Agrupar por". Um vídeo pode estar em mais de uma coleção (aparece nas duas). */
+  function groupVideos(list, by, categories, collections) {
+    if (by === 'category') return groupByCategory(list, categories);
+    var grupos = [], porChave = {};
+    var poe = function (key, name, hue, v) {
+      if (!porChave[key]) { porChave[key] = { key: key, name: name, hue: hue, items: [] }; grupos.push(porChave[key]); }
+      porChave[key].items.push(v);
+    };
+    if (by === 'collection') {
+      var cols = (collections || []).slice().sort(function (a, b) { return a.name.localeCompare(b.name, 'pt'); });
+      cols.forEach(function (c, i) { porChave['c' + c.id] = { key: 'c' + c.id, name: c.name, hue: HUES[i % HUES.length], items: [] }; grupos.push(porChave['c' + c.id]); });
+      list.forEach(function (v) {
+        var em = cols.filter(function (c) { return (c.video_ids || []).indexOf(v.id) >= 0; });
+        if (!em.length) poe('_none', 'Sem coleção', null, v);
+        em.forEach(function (c) { porChave['c' + c.id].items.push(v); });
+      });
+    } else if (by === 'platform') {
+      Object.keys(PLAT).forEach(function (p, i) { list.filter(function (v) { return v.platform === p; }).forEach(function (v) { poe(p, PLAT[p], HUES[i], v); }); });
+    } else if (by === 'status') {
+      list.forEach(function (v) {
+        if (v.state === 'ready') poe(v.status, STATUS[v.status] || v.status, { pending: 200, watched: 265, applied: 150 }[v.status], v);
+        else if (v.state === 'error') poe('_error', 'Com erro', 15, v);
+        else poe('_queue', 'Na fila ou processando', 85, v);
+      });
+      var ordem = ['_queue', '_error', 'pending', 'watched', 'applied'];
+      grupos.sort(function (a, b) { return ordem.indexOf(a.key) - ordem.indexOf(b.key); });
+    } else if (by === 'author') {
+      list.forEach(function (v) { poe(v.author ? 'a:' + v.author : '_none', v.author || 'Sem autor', null, v); });
+      grupos.sort(function (a, b) { return (a.key === '_none') - (b.key === '_none') || b.items.length - a.items.length || a.name.localeCompare(b.name, 'pt'); });
+      grupos.forEach(function (g, i) { if (g.key !== '_none') g.hue = HUES[i % HUES.length]; });
+    } else if (by === 'month') {
+      list.forEach(function (v) {
+        var d = new Date((v.saved_at || 0) * 1000);
+        var k = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+        poe(k, MON[d.getMonth()] + ' ' + d.getFullYear(), HUES[d.getMonth() % HUES.length], v);
+      });
+      grupos.sort(function (a, b) { return a.key < b.key ? 1 : -1; });
+    } else {
+      return [{ key: 'all', name: '', hue: null, items: list }];
+    }
+    return grupos.filter(function (g) { return g.items.length; });
+  }
+
   function countLabel(shown, total) {
     return shown + ' de ' + total + (total === 1 ? ' vídeo' : ' vídeos');
   }
@@ -236,7 +283,8 @@
   var S = {
     loaded: false, loadError: null, videos: [], categories: [], collections: [], settings: null, ai: {},
     role: 'public', view: 'library', f: emptyFilters(), query: '', hits: null, searching: false,
-    sort: 'saved:desc', viewMode: 'grid', groupBy: false, collapsed: {}, drop: null, dropQ: '',
+    sort: 'saved:desc', viewMode: 'grid', groupBy: 'none', collapsed: {}, drop: null, dropQ: '',
+    cardMin: 200, cols: 'auto', sel: {}, lastSel: null, order: [], bulkBusy: false,
     openId: null, detail: null, tab: 'transcript', newCatHue: 200,
     add: null, undo: null, settingsInfo: null
   };
@@ -248,12 +296,16 @@
       if (p) {
         if (p.viewMode === 'grid' || p.viewMode === 'list') S.viewMode = p.viewMode;
         if (SORTS.some(function (s) { return s[0] === p.sort; })) S.sort = p.sort;
-        S.groupBy = !!p.groupBy;
+        // groupBy era true/false (só por categoria): true vira 'category'
+        S.groupBy = p.groupBy === true ? 'category' : GROUPS.some(function (g) { return g[0] === p.groupBy; }) ? p.groupBy : 'none';
+        if (typeof p.cardMin === 'number') S.cardMin = Math.min(CARD_MAX, Math.max(CARD_MIN, p.cardMin));
+        if (COLS_OPTS.indexOf(p.cols) >= 0) S.cols = p.cols;
       }
     } catch (e) { /* sem storage */ }
   }
   function savePrefs() {
-    try { localStorage.setItem(PREF_KEY, JSON.stringify({ viewMode: S.viewMode, sort: S.sort, groupBy: S.groupBy })); } catch (e) { /* sem storage */ }
+    try { localStorage.setItem(PREF_KEY, JSON.stringify({ viewMode: S.viewMode, sort: S.sort, groupBy: S.groupBy,
+                                                          cardMin: S.cardMin, cols: S.cols })); } catch (e) { /* sem storage */ }
   }
 
   function isAdmin() { return S.role === 'admin'; }
@@ -314,7 +366,14 @@
     refs.libTop = h('div', { class: 'vs-libtop', role: 'search' },
       h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, refs.pageTitle, refs.count), refs.search);
     refs.body = h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '24px' } });
-    root.appendChild(h('div', { class: 'vs-main' }, head, refs.tabs, refs.banner, refs.libTop, refs.body));
+    // tamanho dos cards e quantos por linha: montados uma vez (fora do refs.body, que o poll
+    // redesenha a cada 3 s), para o controle deslizante não ser recriado no meio do arraste
+    refs.gridCtl = buildGridCtl();
+    // barra de ações em lote: fixa embaixo, aparece com a seleção
+    refs.bulk = h('div', { class: 'vs-bulk', role: 'region', 'aria-label': 'Ações nos vídeos selecionados', hidden: true });
+    refs.main = h('div', { class: 'vs-main' }, head, refs.tabs, refs.banner, refs.libTop, refs.gridCtl, refs.body, refs.bulk);
+    root.appendChild(refs.main);
+    applyGridVars();
     document.addEventListener('keydown', onKey);
     window.addEventListener('popstate', function () {
       var vv = new URLSearchParams(location.search).get('v') || 'library';
@@ -329,7 +388,36 @@
     if (e.key !== 'Escape') return;
     if (S.drop) { S.drop = null; render(); return; }
     if (S.add && !addBusy()) { closeAdd(); return; }
-    if (S.openId != null) closeDetail();
+    if (S.openId != null) { closeDetail(); return; }
+    if (selIds().length) { clearSel(); }
+  }
+
+  // ── tamanho dos cards (grade) ──────────────────────────────────
+  function applyGridVars() {
+    if (!refs.main) return;
+    refs.main.style.setProperty('--vs-grid-cols', S.cols === 'auto'
+      ? 'repeat(auto-fill, minmax(min(' + S.cardMin + 'px, 42vw), 1fr))'
+      : 'repeat(' + S.cols + ', minmax(0, 1fr))');
+    // cards pequenos: título e etiquetas menores, para não estourar
+    var largura = S.cols === 'auto' ? S.cardMin : (refs.main.clientWidth || 1200) / S.cols;
+    refs.main.classList.toggle('vs-cards-sm', largura < 180);
+  }
+
+  function buildGridCtl() {
+    var tam = h('input', { type: 'range', min: String(CARD_MIN), max: String(CARD_MAX), step: '10', value: String(S.cardMin),
+      'aria-label': 'Tamanho dos cards', class: 'vs-range',
+      oninput: function (e) { S.cardMin = Number(e.target.value); if (S.cols !== 'auto') { S.cols = 'auto'; porLinha.value = 'auto'; }
+        applyGridVars(); },
+      onchange: savePrefs });
+    var porLinha = h('select', { class: 'vs-select', 'aria-label': 'Cards por linha',
+      onchange: function (e) { S.cols = e.target.value === 'auto' ? 'auto' : Number(e.target.value); applyGridVars(); savePrefs(); } },
+      COLS_OPTS.map(function (n) { return h('option', { value: String(n), text: n === 'auto' ? 'Automático' : n + ' por linha' }); }));
+    porLinha.value = String(S.cols);
+    refs.tamanho = tam; refs.porLinha = porLinha;
+    return h('div', { class: 'vs-gridctl', hidden: true },
+      h('label', { class: 'vs-gridctl-item' }, h('span', { text: 'Tamanho' }), h('span', { class: 'vs-gridctl-ico', text: '▫' }), tam,
+        h('span', { class: 'vs-gridctl-ico', text: '◻' })),
+      h('label', { class: 'vs-gridctl-item' }, h('span', { text: 'Por linha' }), porLinha));
   }
 
   function setView(v, keepFilters) {
@@ -350,7 +438,9 @@
     renderBanner();
     var lib = S.view === 'library' || S.view === 'favorites';
     refs.libTop.hidden = !lib || !S.loaded;
+    refs.gridCtl.hidden = !lib || !S.loaded || S.viewMode !== 'grid';
     clear(refs.body);
+    renderBulk();
     if (!S.loaded) {
       refs.title.textContent = 'Biblioteca de conhecimento';
       add(refs.body, S.loadError
@@ -469,15 +559,20 @@
     }
 
     var groups;
-    if (S.groupBy) {
-      groups = groupByCategory(list, S.categories).map(function (g) {
-        var k = g.key == null ? '_none' : String(g.key);
+    if (S.groupBy !== 'none') {
+      groups = groupVideos(list, S.groupBy, S.categories, S.collections).map(function (g) {
+        var k = S.groupBy + ':' + (g.key == null ? '_none' : String(g.key));
         return { key: k, name: g.name, color: hueColor(g.hue), items: g.items, collapsible: true, open: !S.collapsed[k] };
       });
     } else {
       groups = [{ key: 'all', name: pageTitle || (S.view === 'favorites' ? 'Favoritos' : 'Todos os vídeos'), color: 'var(--cv-blue)',
                   items: list, collapsible: false, open: true, hint: sortName() }];
     }
+    S.groupKeys = groups.map(function (g) { return g.key; });
+    S.visible = list.map(function (v) { return v.id; });
+    // ordem em que aparecem (para o Shift+clique selecionar um intervalo)
+    S.order = [];
+    groups.forEach(function (g) { if (g.open) g.items.forEach(function (v) { S.order.push(v.id); }); });
     groups.forEach(function (g) { add(refs.body, groupSection(g)); });
   }
 
@@ -537,13 +632,19 @@
     var sel = h('select', { class: 'vs-select', 'aria-label': 'Ordenar', onchange: function (e) { S.sort = e.target.value; savePrefs(); render(); } },
       SORTS.map(function (s) { return h('option', { value: s[0], text: s[1] }); }));
     sel.value = S.sort;
+    var agrupar = h('select', { class: 'vs-select', 'aria-label': 'Agrupar por',
+      onchange: function (e) { S.groupBy = e.target.value; savePrefs(); render(); } },
+      GROUPS.map(function (g) { return h('option', { value: g[0], text: g[0] === 'none' ? 'Sem agrupar' : 'Agrupar: ' + g[1] }); }));
+    agrupar.value = S.groupBy;
     return h('div', { class: 'vs-filters' }, groups, chips,
       (chips.length || S.query.trim()) ? h('button', { type: 'button', class: 'vs-clear', onclick: resetAll }, 'Limpar tudo') : null,
-      h('button', { type: 'button', class: 'vs-toggle', 'aria-pressed': S.groupBy ? 'true' : 'false',
-        onclick: function () { S.groupBy = !S.groupBy; savePrefs(); render(); } }, 'Por categoria'),
-      S.groupBy ? [h('button', { type: 'button', class: 'vs-link', onclick: function () { S.collapsed = {}; render(); } }, 'Expandir tudo'),
+      agrupar,
+      S.groupBy !== 'none' ? [h('button', { type: 'button', class: 'vs-link', onclick: function () {
+                     (S.groupKeys || []).forEach(function (k) { delete S.collapsed[k]; }); render(); } }, 'Expandir tudo'),
                    h('button', { type: 'button', class: 'vs-link', onclick: function () {
-                     S.collapsed = {}; S.categories.forEach(function (c) { S.collapsed[String(c.id)] = true; }); S.collapsed._none = true; render(); } }, 'Recolher tudo')] : null,
+                     (S.groupKeys || []).forEach(function (k) { S.collapsed[k] = true; }); render(); } }, 'Recolher tudo')] : null,
+      h('button', { type: 'button', class: 'vs-link', onclick: function () { selectMany(S.visible || [], true); } },
+        'Selecionar todos (' + (S.visible || []).length + ')'),
       h('div', { class: 'vs-spacer' }), sel,
       h('div', { class: 'vs-seg', role: 'group', 'aria-label': 'Modo de exibição' },
         h('button', { type: 'button', 'aria-pressed': S.viewMode === 'grid' ? 'true' : 'false', onclick: function () { S.viewMode = 'grid'; savePrefs(); render(); } }, 'Grade'),
@@ -599,7 +700,14 @@
       h('span', { class: 'vs-group-name', text: g.name }),
       h('span', { class: 'vs-pill-count', text: plural(g.items.length, 'vídeo', 'vídeos') }),
       h('span', { class: 'vs-group-hint', text: g.collapsible ? (g.open ? 'Recolher' : 'Expandir') : (g.hint || '') }));
-    var sec = h('section', { class: 'vs-group', 'aria-label': g.name }, head);
+    var ids = g.items.map(function (v) { return v.id; });
+    var nSel = ids.filter(function (id) { return S.sel[id]; }).length;
+    var cx = h('input', { type: 'checkbox', class: 'vs-sel-group', 'aria-label': 'Selecionar todos de ' + g.name,
+      onclick: function (e) { e.stopPropagation(); selectMany(ids, nSel < ids.length); } });
+    cx.checked = nSel > 0 && nSel === ids.length;
+    cx.indeterminate = nSel > 0 && nSel < ids.length;
+    var bar = h('div', { class: 'vs-group-bar' }, cx, head);
+    var sec = h('section', { class: 'vs-group', 'aria-label': g.name }, bar);
     if (!g.open) return sec;
     add(sec, S.viewMode === 'list' ? listTable(g.items) : h('div', { class: 'vs-grid', role: 'list' }, g.items.map(gridCard)));
     return sec;
@@ -649,8 +757,10 @@
       add(cover, h('span', { class: 'vs-status vs-status-' + v.status, text: STATUS[v.status] }));
     }
     var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.state === 'queued' ? 'Na fila · ' + v.url : v.url);
-    return h('div', { role: 'listitem' }, h('button', { type: 'button', class: 'vs-card', onclick: function () { openDetail(v.id); },
-      'aria-label': 'Abrir ' + title }, cover,
+    var marcado = !!S.sel[v.id];
+    return h('div', { role: 'listitem', class: 'vs-card-wrap' + (marcado ? ' is-sel' : '') }, selBox(v, title),
+      h('button', { type: 'button', class: 'vs-card', onclick: function (e) { cardClick(v.id, e); },
+      'aria-label': (selIds().length ? (marcado ? 'Desmarcar ' : 'Selecionar ') : 'Abrir ') + title }, cover,
       h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'min-width': '0' } },
         h('div', { class: 'vs-card-title', text: title }),
         h('div', { class: 'vs-card-meta' }, v.state === 'ready' ? catPill(v) : null, v.author ? h('span', { text: v.author }) : null),
@@ -659,7 +769,13 @@
 
   function listTable(items) {
     var p = S.sort.split(':'), sKey = p[0], sDir = p[1];
-    var head = h('div', { class: 'vs-row vs-row-head', role: 'row' }, h('div', { role: 'columnheader' }),
+    var idsTab = items.map(function (v) { return v.id; });
+    var nTab = idsTab.filter(function (id) { return S.sel[id]; }).length;
+    var todos = h('input', { type: 'checkbox', class: 'vs-sel-row', 'aria-label': 'Selecionar todos desta tabela',
+      onclick: function () { selectMany(idsTab, nTab < idsTab.length); } });
+    todos.checked = nTab > 0 && nTab === idsTab.length;
+    todos.indeterminate = nTab > 0 && nTab < idsTab.length;
+    var head = h('div', { class: 'vs-row vs-row-head', role: 'row' }, h('div', { role: 'columnheader', style: { 'padding-left': '20px' } }, todos),
       COLS.map(function (c) {
         var on = sKey === c[0];
         return h('div', { role: 'columnheader', 'aria-sort': on ? (sDir === 'asc' ? 'ascending' : 'descending') : 'none',
@@ -670,9 +786,11 @@
       }));
     var rows = items.map(function (v) {
       var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.state === 'queued' ? 'Na fila · ' + v.url : v.url);
-      return h('div', { class: 'vs-row vs-row-item' + (snippetBox(v, true) ? ' has-snip' : ''), role: 'row', tabindex: '0', onclick: function () { openDetail(v.id); },
-        onkeydown: function (e) { if (e.key === 'Enter') openDetail(v.id); } },
-        h('div', { role: 'cell', style: { padding: '8px 8px 8px 20px' } }, h('div', { class: 'vs-thumb-s' }, coverImg(v))),
+      return h('div', { class: 'vs-row vs-row-item' + (snippetBox(v, true) ? ' has-snip' : '') + (S.sel[v.id] ? ' is-sel' : ''),
+        role: 'row', tabindex: '0', 'aria-selected': S.sel[v.id] ? 'true' : 'false', onclick: function (e) { cardClick(v.id, e); },
+        onkeydown: function (e) { if (e.key === 'Enter') cardClick(v.id, e); else if (e.key === ' ') { e.preventDefault(); toggleSel(v.id, e); } } },
+        h('div', { role: 'cell', style: { padding: '8px 8px 8px 20px', display: 'flex', 'align-items': 'center', gap: '10px' } },
+          selBox(v, title, true), h('div', { class: 'vs-thumb-s' }, coverImg(v))),
         h('div', { role: 'cell', style: { padding: '10px 8px', display: 'flex', 'flex-direction': 'column', gap: '4px' } },
           h('div', { style: { display: 'flex', 'align-items': 'center', gap: '8px' } }, h('span', { class: 'vs-row-title', text: title }),
             v.state === 'processing' ? h('span', { class: 'vs-spin', 'aria-label': 'Processando' }) : null,
@@ -690,6 +808,125 @@
         h('div', { role: 'cell', style: { display: 'flex', 'justify-content': 'center' } }, v.state === 'ready' ? favBtn(v, 'vs-fav-s') : null));
     });
     return h('div', { class: 'vs-table-wrap' }, h('div', { class: 'vs-table', role: 'table', 'aria-label': 'Vídeos' }, head, rows));
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  //  Seleção e ações em lote
+  // ─────────────────────────────────────────────────────────────
+  function selIds() {
+    return Object.keys(S.sel).map(Number).filter(function (id) { return videoById(id); });
+  }
+
+  function selBox(v, title, naLinha) {
+    var cx = h('input', { type: 'checkbox', class: naLinha ? 'vs-sel-row' : 'vs-sel', 'aria-label': 'Selecionar ' + title,
+      onclick: function (e) { e.stopPropagation(); toggleSel(v.id, e); } });
+    cx.checked = !!S.sel[v.id];
+    return cx;
+  }
+
+  /** Clique no card/linha: com seleção ativa (ou Cmd/Ctrl/Shift) marca; senão abre o vídeo. */
+  function cardClick(id, e) {
+    if (selIds().length || e.shiftKey || e.metaKey || e.ctrlKey) toggleSel(id, e);
+    else openDetail(id);
+  }
+
+  function toggleSel(id, e) {
+    if (e && e.shiftKey && S.lastSel != null && S.order.indexOf(S.lastSel) >= 0 && S.order.indexOf(id) >= 0) {
+      var a = S.order.indexOf(S.lastSel), b = S.order.indexOf(id);
+      var ligar = !S.sel[id] || !!S.sel[S.lastSel];
+      S.order.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(function (x) { if (ligar) S.sel[x] = true; else delete S.sel[x]; });
+    } else if (S.sel[id]) delete S.sel[id];
+    else S.sel[id] = true;
+    S.lastSel = id;
+    render();
+  }
+
+  function selectMany(ids, on) {
+    ids.forEach(function (id) { if (on) S.sel[id] = true; else delete S.sel[id]; });
+    render();
+  }
+
+  function clearSel() { S.sel = {}; S.lastSel = null; render(); }
+
+  function renderBulk() {
+    var bar = refs.bulk;
+    if (!bar) return;
+    var ids = selIds();
+    var lib = S.view === 'library' || S.view === 'favorites';
+    bar.hidden = !ids.length || !lib;
+    if (refs.main) refs.main.classList.toggle('vs-selecting', ids.length > 0);
+    clear(bar);
+    if (bar.hidden) return;
+    var vs = ids.map(videoById);
+    var comErro = vs.filter(function (v) { return v.state === 'error'; }).length;
+    var favs = vs.filter(function (v) { return v.favorite; }).length;
+    var escolha = function (rotulo, opts, fazer) {
+      var sel = h('select', { class: 'vs-select vs-bulk-sel', 'aria-label': rotulo, disabled: S.bulkBusy,
+        onchange: function (e) { var v = e.target.value; e.target.value = ''; if (v !== '') fazer(v); } },
+        h('option', { value: '', text: rotulo }), opts.map(function (o) { return h('option', { value: String(o[0]), text: o[1] }); }));
+      return sel;
+    };
+    var cats = S.categories.map(function (c) { return [c.id, c.name]; }).concat([['none', 'Sem categoria'], ['__new', '+ Nova categoria…']]);
+    var cols = S.collections.map(function (c) { return [c.id, c.name]; });
+    add(bar, h('div', { class: 'vs-bulk-inner' },
+      h('strong', { class: 'vs-bulk-n', 'aria-live': 'polite', text: plural(ids.length, 'selecionado', 'selecionados') }),
+      escolha('Mudar categoria', cats, async function (v) {
+        if (v === '__new') {
+          var nome = typeof window.showPrompt === 'function'
+            ? await window.showPrompt({ title: 'Nova categoria', message: 'Os ' + ids.length + ' vídeos selecionados vão para ela.', placeholder: 'Nome da categoria', confirmText: 'Criar e mover' })
+            : window.prompt('Nome da nova categoria');
+          if (!nome || !String(nome).trim()) return;
+          try { var c = await api('POST', '/categories', { name: String(nome).trim() }); v = c.id || (c.category && c.category.id); }
+          catch (e) { toast(e.message, 'error'); return; }
+        }
+        runBulk(ids, 'patch', { patch: { category_id: v === 'none' ? null : Number(v) } }, 'Categoria alterada');
+      }),
+      escolha('Status', Object.keys(STATUS).map(function (k) { return [k, STATUS[k]]; }), function (v) {
+        runBulk(ids, 'patch', { patch: { status: v } }, 'Status alterado');
+      }),
+      cols.length ? escolha('Pôr na coleção', cols, function (v) {
+        runBulk(ids, 'add_to_collection', { collection_id: Number(v) }, 'Adicionados à coleção');
+      }) : null,
+      cols.length ? escolha('Tirar da coleção', cols, function (v) {
+        runBulk(ids, 'remove_from_collection', { collection_id: Number(v) }, 'Tirados da coleção');
+      }) : null,
+      h('button', { type: 'button', class: 'vs-btn', disabled: S.bulkBusy, onclick: function () {
+        var ligar = favs < ids.length;
+        runBulk(ids, 'patch', { patch: { favorite: ligar } }, ligar ? 'Favoritados' : 'Tirados dos favoritos');
+      } }, favs < ids.length ? '★ Favoritar' : '☆ Desfavoritar'),
+      comErro ? h('button', { type: 'button', class: 'vs-btn', disabled: S.bulkBusy, onclick: function () {
+        runBulk(ids.filter(function (id) { return videoById(id).state === 'error'; }), 'retry', {}, 'Enviados de novo para a fila');
+      } }, 'Tentar de novo (' + comErro + ')') : null,
+      h('button', { type: 'button', class: 'vs-btn vs-btn-danger', disabled: S.bulkBusy, onclick: async function () {
+        var ok = typeof window.showConfirm === 'function'
+          ? await window.showConfirm({ title: 'Excluir ' + plural(ids.length, 'vídeo', 'vídeos') + '?',
+              message: 'Saem da biblioteca com transcrição, frames e o arquivo .md. Não dá para desfazer.', confirmText: 'Excluir', danger: true })
+          : window.confirm('Excluir ' + ids.length + ' vídeos?');
+        if (ok) runBulk(ids, 'delete', {}, 'Excluídos');
+      } }, 'Excluir'),
+      h('div', { class: 'vs-spacer' }),
+      h('button', { type: 'button', class: 'vs-link', onclick: clearSel }, 'Limpar seleção')));
+  }
+
+  async function runBulk(ids, action, extra, feito) {
+    if (!ids.length || S.bulkBusy) return;
+    S.bulkBusy = true; renderBulk();
+    try {
+      var r = await api('POST', '/bulk', Object.assign({ ids: ids, action: action }, extra));
+      var falhas = r.failed || [];
+      if (action === 'delete') (r.done || []).forEach(function (id) { delete S.sel[id]; });
+      var d = await api('GET', '');
+      S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
+      var msg = feito + ': ' + plural((r.done || []).length, 'vídeo', 'vídeos') + '.';
+      if (falhas.length) msg += ' ' + plural(falhas.length, 'não deu', 'não deram') + ': ' + falhas[0].detail;
+      toast(msg, falhas.length ? 'error' : 'success');
+      schedulePoll();
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      S.bulkBusy = false;
+      render();
+    }
   }
 
   async function patchVideo(id, patch) {
@@ -1509,7 +1746,7 @@
   if (typeof window !== 'undefined') window.VideosSalvos = VS;
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { fmtT: fmtT, fmtDate: fmtDate, daysAgo: daysAgo, detectPlatform: detectPlatform, hueColor: hueColor,
-      emptyFilters: emptyFilters, filterVideos: filterVideos, sortVideos: sortVideos, groupByCategory: groupByCategory,
+      emptyFilters: emptyFilters, filterVideos: filterVideos, sortVideos: sortVideos, groupByCategory: groupByCategory, groupVideos: groupVideos,
       countLabel: countLabel, plural: plural, uniqSorted: uniqSorted, fileTree: fileTree, jobSteps: jobSteps,
       parseLinks: parseLinks };
   }

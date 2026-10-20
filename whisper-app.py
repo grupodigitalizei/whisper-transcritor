@@ -7997,6 +7997,28 @@ class VSPatch(BaseModel):
     category_id: "int | str | None" = None
 
 
+class VSBulkPatch(BaseModel):
+    """Campos que fazem sentido para vários vídeos de uma vez (título é de um vídeo só)."""
+    model_config = ConfigDict(extra="forbid")
+    status: "str | None" = None
+    favorite: "bool | None" = None
+    is_new: "bool | None" = None
+    category_id: "int | str | None" = None
+
+
+class VSBulk(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[int] = Field(..., min_length=1, max_length=1000)
+    action: str = Field(..., pattern="^(patch|delete|add_to_collection|remove_from_collection|retry)$")
+    patch: "VSBulkPatch | None" = None
+    collection_id: "int | None" = None
+
+
+# o módulo usa `from __future__ import annotations` e é carregado por caminho nos testes:
+# a referência ao modelo aninhado é resolvida aqui, sem depender de sys.modules
+VSBulk.model_rebuild(_types_namespace={"VSBulkPatch": VSBulkPatch})
+
+
 class VSCategory(BaseModel):
     name: str = Field(..., max_length=120)
     description: str = Field("", max_length=1000)
@@ -8172,6 +8194,82 @@ async def api_vs_batch(body: VSBatch, request: Request):
             "queued": sum(1 for it in pedidos if it["status"] == "queued"),
             "duplicates": sum(1 for it in pedidos if it["status"] == "duplicate"),
             "invalid": sum(1 for it in pedidos if it["status"] in ("invalid", "full"))}
+
+
+@_vs_router.post("/bulk")
+async def api_vs_bulk(body: VSBulk, request: Request):
+    """Ação em lote nos vídeos selecionados na tela: mudar categoria/status/favorito, pôr ou
+    tirar de uma coleção, tentar de novo os que deram erro, excluir. Cada id passa pela
+    mesma regra de dono das rotas de um vídeo só; o que não pôde ser feito volta com o motivo."""
+    ids = list(dict.fromkeys(body.ids))
+    campos = body.patch.model_dump(exclude_unset=True) if body.patch else {}
+    if body.action == "patch" and not campos:
+        raise HTTPException(400, "Nada para mudar.")
+    if body.action in ("add_to_collection", "remove_from_collection"):
+        if body.collection_id is None:
+            raise HTTPException(400, "Escolha a coleção.")
+        _vs_collection_or_404(body.collection_id, request)
+    if body.action == "patch" and "category_id" in campos and campos["category_id"] not in ("", None):
+        try:
+            cid = int(campos["category_id"])
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Categoria inválida.") from None
+        if videos_repo.get_category(cid) is None:
+            raise HTTPException(400, "Categoria não encontrada.")
+
+    def _fazer() -> tuple[list, list, set]:
+        feitos, falhas, md, donos = [], [], set(), set()
+        for vid in ids:
+            try:
+                v = _vs_video_or_404(vid, request)
+            except HTTPException:
+                falhas.append({"id": vid, "detail": "Vídeo não encontrado."})
+                continue
+            try:
+                if body.action == "patch":
+                    videos_repo.patch_video(vid, campos)
+                    if set(campos) - {"is_new"}:
+                        md.add(vid)
+                elif body.action == "add_to_collection":
+                    videos_repo.set_in_collection(body.collection_id, vid, True)
+                    md.add(vid)
+                elif body.action == "remove_from_collection":
+                    videos_repo.set_in_collection(body.collection_id, vid, False)
+                    md.add(vid)
+                elif body.action == "retry":
+                    if v["state"] != "error":
+                        falhas.append({"id": vid, "detail": "Só vídeo com erro é processado de novo."})
+                        continue
+                    if _vs_room(v["owner"]) <= 0:
+                        falhas.append({"id": vid, "detail": f"A fila já tem {_VS_MAX_QUEUE} vídeos."})
+                        continue
+                    videos_repo.set_state(vid, "queued")
+                    donos.add(v["owner"])
+                elif body.action == "delete":
+                    job = carousel_jobs.get(v.get("job_id") or "") or {}
+                    if v["state"] == "processing" or job.get("status") == "running":
+                        if v.get("job_id"):
+                            carousel_jobs.cancel(v["job_id"])
+                        falhas.append({"id": vid, "detail": "Estava processando: cancelamento pedido, exclua de novo daqui a pouco."})
+                        continue
+                    apagado = videos_repo.delete_video(vid)
+                    if apagado:
+                        videos_md.remove_for(apagado.get("md_path"))
+                        videos_pipeline.remove_media(vid)
+                feitos.append(vid)
+            except videos_repo.NotFound:
+                falhas.append({"id": vid, "detail": "Vídeo não encontrado."})
+            except videos_repo.Invalid as e:
+                falhas.append({"id": vid, "detail": str(e)})
+        for vid in md:
+            _vs_sync_md(vid)
+        return feitos, falhas, donos
+
+    # em thread: centenas de UPDATEs e .md no disco não podem parar o laço de eventos
+    feitos, falhas, donos = await run_in_threadpool(_fazer)
+    for dono in donos:
+        _vs_dispatch(dono)
+    return {"ok": True, "done": feitos, "failed": falhas}
 
 
 @_vs_router.get("/jobs/{job_id}")
