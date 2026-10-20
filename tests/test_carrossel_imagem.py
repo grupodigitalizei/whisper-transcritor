@@ -289,7 +289,8 @@ def test_video_unico_continua_trazendo_um_arquivo(ydl, tmp_path):
 def test_post_so_de_foto_agora_baixa(ydl, tmp_path):
     """O yt-dlp não trata foto como formato — sem este caminho, não vinha nada."""
     cdn = ydl({"title": "Foto", **_foto("f")})
-    r = medialink.download_all("https://instagram.com/p/x", dest=str(tmp_path))
+    # o id do yt-dlp é o shortcode do post: o link precisa ser do mesmo post
+    r = medialink.download_all("https://instagram.com/p/f", dest=str(tmp_path))
     assert len(r["files"]) == 1 and cdn == ["https://cdn/f.webp"]
 
 

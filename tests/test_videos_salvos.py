@@ -677,7 +677,10 @@ const vids = [
   {id: 1, platform: 'ig', category_id: 2, status: 'pending', tags: ['a'], tools: ['X'], author: '@a', saved_at: now / 1000, favorite: true, title: 'b'},
   {id: 2, platform: 'tt', category_id: null, status: 'applied', tags: [], tools: [], author: '@b', saved_at: now / 1000 - 40 * 86400, favorite: false, title: 'A'}];
 out.data30 = m.filterVideos(vids, Object.assign(m.emptyFilters(), {date: '30'}), null, [], now).map(v => v.id);
-out.semCat = m.filterVideos(vids, Object.assign(m.emptyFilters(), {category: 'none'}), null, [], now).map(v => v.id);
+out.semCat = m.filterVideos(vids, Object.assign(m.emptyFilters(), {categories: ['none']}), null, [], now).map(v => v.id);
+out.duasCat = m.filterVideos(vids, Object.assign(m.emptyFilters(), {categories: [2, 'none']}), null, [], now).map(v => v.id);
+out.autores = m.filterVideos(vids, Object.assign(m.emptyFilters(), {authors: ['@a', '@b']}), null, [], now).map(v => v.id);
+out.ferrQualquer = m.filterVideos(vids, Object.assign(m.emptyFilters(), {tools: ['X', 'Y']}), null, [], now).map(v => v.id);
 out.hits = m.filterVideos(vids, m.emptyFilters(), {'2': null}, [], now).map(v => v.id);
 out.col = m.filterVideos(vids, Object.assign(m.emptyFilters(), {collection: 7}), null, [{id: 7, video_ids: [2]}], now).map(v => v.id);
 out.az = m.sortVideos(vids, 'title:asc', []).map(v => v.id);
@@ -692,6 +695,8 @@ console.log(JSON.stringify(out));
     assert o["t"] == "1:14" and o["hoje"] == "Hoje" and o["ontem"] == "Ontem"
     assert o["plat"] == ["tt", None]
     assert o["data30"] == [1] and o["semCat"] == [2] and o["hits"] == [2] and o["col"] == [2]
+    # vários marcados no mesmo filtro: vale qualquer um deles
+    assert o["duasCat"] == [1, 2] and o["autores"] == [1, 2] and o["ferrQualquer"] == [1]
     assert o["az"] == [2, 1] and o["grupos"] == ["C", "Sem categoria"]
     assert o["arvore"] == ["root", "file", "dir", "file"]
     assert o["links"]["valid"] == [{"url": "https://www.instagram.com/p/A1/", "platform": "ig"},
