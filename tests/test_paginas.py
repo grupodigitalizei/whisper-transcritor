@@ -219,12 +219,11 @@ def test_publicas_e_transcricoes_compartilham_template_e_script():
 
 # ── "/" vira redirect de compatibilidade ─────────────────────────────────────
 def _home(app, qs, papel):
-    import asyncio
     import types
     from starlette.datastructures import QueryParams
     req = types.SimpleNamespace(query_params=QueryParams(qs),
                                 state=types.SimpleNamespace(role=papel))
-    resp = asyncio.run(app.serve_home(req))
+    resp = app.serve_home(req)   # rota `def` desde a rodada 19 (roda no threadpool)
     assert resp.status_code == 303
     return resp.headers["location"]
 

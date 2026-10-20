@@ -73,7 +73,9 @@ R = _Rotas()
 
 
 def run(coro):
-    return asyncio.run(coro)
+    # desde a rodada 19 as rotas sem await são `def` (o FastAPI as roda no threadpool) e já
+    # devolvem o resultado; as que seguem async devolvem a corrotina
+    return asyncio.run(coro) if asyncio.iscoroutine(coro) else coro
 
 
 def up(data, name="x.png", ctype="image/png"):
@@ -126,9 +128,10 @@ def criar(**kw):
     return run(R.api_carousel_get(j["carousel_id"]))
 
 
-def http(coro, status):
+def http(chamada, status):
+    """`chamada`: lambda que chama a rota. As rotas `def` (rodada 19) levantam já na chamada."""
     with pytest.raises(HTTPException) as e:
-        run(coro)
+        run(chamada())
     assert e.value.status_code == status, (e.value.status_code, e.value.detail)
     return e.value
 
@@ -176,8 +179,8 @@ def test_criar_devolve_job_e_job_expoe_etapas():
 
 
 def test_job_inexistente_404():
-    http(R.api_carousel_job("naoexiste"), 404)
-    http(R.api_carousel_job_cancel("naoexiste"), 404)
+    http(lambda: R.api_carousel_job("naoexiste"), 404)
+    http(lambda: R.api_carousel_job_cancel("naoexiste"), 404)
 
 
 @pytest.mark.parametrize("kw,status", [
@@ -199,19 +202,19 @@ def test_criar_rejeita_entrada_invalida(kw, status):
                 video=None, audio=None, photos=[], avatar=None, style="editorial", format="4:5",
                 language="pt-BR", whisper_model="turbo", whisper_language="pt", transcript_from="")
     args.update(kw)
-    http(R.api_carousel_create(**args), status)
+    http(lambda: R.api_carousel_create(**args), status)
     base = app.carousel_store.base_dir()
     assert not [n for n in os.listdir(base) if n.startswith(".up_")]   # nada sobra no disco
 
 
 def test_criar_teto_de_upload_413(monkeypatch):
     monkeypatch.setattr(app, "_CAR_MAX_IMAGE_BYTES", 32)
-    http(R.api_carousel_create(
+    http(lambda: R.api_carousel_create(
         request=ADMIN, text=TEXTO, photos=[up(PNG)], image_source="manual", reel_url="", video=None,
         audio=None, avatar=None, name="", handle="", style="editorial", format="4:5",
         language="pt-BR", whisper_model="turbo", whisper_language="pt", transcript_from=""), 413)
     monkeypatch.setattr(app, "MAX_UPLOAD_BYTES", 8)
-    http(R.api_carousel_create(
+    http(lambda: R.api_carousel_create(
         request=ADMIN, text=TEXTO, video=up(b"0123456789", "v.mp4", "video/mp4"), image_source="none",
         reel_url="", audio=None, photos=[], avatar=None, name="", handle="", style="editorial",
         format="4:5", language="pt-BR", whisper_model="turbo", whisper_language="pt",
@@ -253,16 +256,16 @@ def test_put_409_por_versao_e_ignora_campos_do_servidor():
 def test_put_rejeita_asset_inexistente_e_invalido():
     doc = criar()
     sl = dict(doc["slides"][0], image="../../etc/passwd")
-    http(R.api_carousel_put(doc["id"], CarouselUpdate(slides=[sl])), 400)
+    http(lambda: R.api_carousel_put(doc["id"], CarouselUpdate(slides=[sl])), 400)
 
 
 def test_cid_invalido_ou_inexistente_404():
     for cid in ("..", "../x", "zzzzzzzzzzzz", "000000000000", "A" * 12):
-        http(R.api_carousel_get(cid), 404)
-        http(R.api_carousel_delete(cid), 404)
-        http(R.api_carousel_duplicate(cid), 404)
-        http(R.api_carousel_assets(cid), 404)
-        http(R.api_carousel_asset(cid, "a.png"), 404)
+        http(lambda: R.api_carousel_get(cid), 404)
+        http(lambda: R.api_carousel_delete(cid), 404)
+        http(lambda: R.api_carousel_duplicate(cid), 404)
+        http(lambda: R.api_carousel_assets(cid), 404)
+        http(lambda: R.api_carousel_asset(cid, "a.png"), 404)
 
 
 def test_duplicar_e_apagar():
@@ -274,8 +277,8 @@ def test_duplicar_e_apagar():
     assert dup["source_carousel_id"] == cid and dup["title"].endswith("(cópia)")
     r = run(R.api_carousel_delete(cid))
     assert r["ok"] is True and r["deleted_at"]                     # lixeira (o toast oferece Desfazer)
-    http(R.api_carousel_get(cid), 404)
-    http(R.api_carousel_delete(cid), 404)
+    http(lambda: R.api_carousel_get(cid), 404)
+    http(lambda: R.api_carousel_delete(cid), 404)
     assert [d["id"] for d in run(R.api_carousel_list())] == [novo]
     assert run(R.api_carousel_restore(cid)) == {"ok": True}
     assert run(R.api_carousel_get(cid))["id"] == cid
@@ -284,7 +287,7 @@ def test_duplicar_e_apagar():
 def test_apagar_com_geracao_em_curso_409():
     doc = criar()
     app.carousel_store.patch_server(doc["id"], lambda d: d.update(status="gerando_imagens"))
-    http(R.api_carousel_delete(doc["id"]), 409)
+    http(lambda: R.api_carousel_delete(doc["id"]), 409)
 
 
 # ── assets ─────────────────────────────────────────────────────────────────
@@ -304,10 +307,10 @@ def test_assets_upload_lista_e_serve():
 
 def test_assets_upload_invalido_400_e_teto_413(monkeypatch):
     cid = criar()["id"]
-    http(R.api_carousel_asset_upload(cid, up(b"<html>nao</html>", "a.png"), "upload"), 400)
-    http(R.api_carousel_asset_upload(cid, up(PNG), "outro"), 400)
+    http(lambda: R.api_carousel_asset_upload(cid, up(b"<html>nao</html>", "a.png"), "upload"), 400)
+    http(lambda: R.api_carousel_asset_upload(cid, up(PNG), "outro"), 400)
     monkeypatch.setattr(app, "_CAR_MAX_IMAGE_BYTES", 16)
-    http(R.api_carousel_asset_upload(cid, up(PNG), "upload"), 413)
+    http(lambda: R.api_carousel_asset_upload(cid, up(PNG), "upload"), 413)
     assert not [n for n in os.listdir(app.carousel_store.base_dir()) if n.startswith(".asset_")]
 
 
@@ -315,13 +318,13 @@ def test_assets_upload_invalido_400_e_teto_413(monkeypatch):
                                   "nao-existe.png", ".env"])
 def test_assets_traversal_e_inexistente_404(nome):
     cid = criar()["id"]
-    http(R.api_carousel_asset(cid, nome), 404)
+    http(lambda: R.api_carousel_asset(cid, nome), 404)
 
 
 def test_asset_de_outro_carrossel_nao_vaza():
     a, b = criar()["id"], criar()["id"]
     nome = run(R.api_carousel_asset_upload(a, up(PNG), "upload"))["name"]
-    http(R.api_carousel_asset(b, nome), 404)
+    http(lambda: R.api_carousel_asset(b, nome), 404)
 
 
 # ── IA: 503 sem chave, 200 com FakeLLM ─────────────────────────────────────
@@ -340,7 +343,7 @@ def test_ai_sem_chave_503_com_mensagem_exata(monkeypatch):
     doc = criar()
     monkeypatch.delenv("CARROSSEL_LLM")
     for coro in _chamadas(doc["id"], doc["slides"][0]["id"]):
-        e = http(coro, 503)
+        e = http(lambda: coro, 503)
         assert e.detail == ("A chave da Anthropic não está configurada. Adicione ANTHROPIC_API_KEY ao "
                             "arquivo .env na pasta do app e reinicie.")
     assert run(R.api_carousel_get(doc["id"]))["version"] == doc["version"]   # nada gravado
@@ -370,10 +373,10 @@ def test_ai_com_fakellm_200_e_so_score_grava():
 def test_ai_erros_de_validacao_e_slide_inexistente():
     doc = criar()
     cid = doc["id"]
-    http(R.api_carousel_ai_rewrite(cid, app._CarRewriteBody(slide_id="naoexiste", action="melhorar")), 404)
-    http(R.api_carousel_ai_rewrite(cid, app._CarRewriteBody(slide_id=doc["slides"][0]["id"], action="xyz")), 422)
-    http(R.api_carousel_ai_translate(cid, app._CarTranslateBody(language="  ")), 422)
-    http(R.api_carousel_ai_caption(cid, app._CarCaptionBody(tone="inventado")), 400)
+    http(lambda: R.api_carousel_ai_rewrite(cid, app._CarRewriteBody(slide_id="naoexiste", action="melhorar")), 404)
+    http(lambda: R.api_carousel_ai_rewrite(cid, app._CarRewriteBody(slide_id=doc["slides"][0]["id"], action="xyz")), 422)
+    http(lambda: R.api_carousel_ai_translate(cid, app._CarTranslateBody(language="  ")), 422)
+    http(lambda: R.api_carousel_ai_caption(cid, app._CarCaptionBody(tone="inventado")), 400)
     # v2: a legenda usa o prompt do admin e não exige @ (a identidade pode não ter)
     sem_handle = criar(handle="", name="")
     out = run(R.api_carousel_ai_caption(sem_handle["id"], app._CarCaptionBody(tone="curta")))
@@ -387,21 +390,21 @@ def test_ai_mapeia_status_da_llm_e_nao_ecoa_chave(monkeypatch):
         raise carousel.llm.LLMRateLimit("limite com sk-ant-abcdef123456 no meio")
 
     monkeypatch.setattr(app.carousel_ops, "covers", explode)
-    e = http(R.api_carousel_ai_covers(doc["id"]), 429)
+    e = http(lambda: R.api_carousel_ai_covers(doc["id"]), 429)
     assert "sk-ant" not in e.detail
 
     def inesperado(*a, **k):
         raise RuntimeError("detalhe interno")
 
     monkeypatch.setattr(app.carousel_ops, "covers", inesperado)
-    e = http(R.api_carousel_ai_covers(doc["id"]), 500)
+    e = http(lambda: R.api_carousel_ai_covers(doc["id"]), 500)
     assert "detalhe interno" not in e.detail
 
 
 # ── imagens por IA ─────────────────────────────────────────────────────────
 def test_images_generate_503_sem_provedor():
     doc = criar()
-    e = http(R.api_carousel_images_generate(doc["id"], body=None), 503)
+    e = http(lambda: R.api_carousel_images_generate(doc["id"], body=None), 503)
     assert "IA de imagens" in e.detail
     assert run(R.api_carousel_get(doc["id"]))["status"] == "pronto"
 
@@ -417,12 +420,12 @@ def test_images_generate_com_provedor_fake_e_409_se_ja_gerando(monkeypatch):
     assert novo["status"] == "pronto" and novo["slides"][0]["image"].startswith("ai-")
     assert novo["slides"][1]["image"] is None
     app.carousel_store.patch_server(cid, lambda d: d.update(status="gerando_imagens"))
-    http(R.api_carousel_images_generate(cid, body=None), 409)
+    http(lambda: R.api_carousel_images_generate(cid, body=None), 409)
 
 
 # ── quadros do vídeo ───────────────────────────────────────────────────────
 def test_frames_400_sem_video():
-    http(R.api_carousel_frames(criar()["id"], None), 400)
+    http(lambda: R.api_carousel_frames(criar()["id"], None), 400)
 
 
 @needs_ffmpeg
@@ -467,10 +470,10 @@ def _render_falso(ok=True, reason=None):
 
 def test_export_503_sem_render_e_com_render_indisponivel(monkeypatch):
     cid = criar()["id"]
-    http(R.api_carousel_export(cid, "jpg", "", ""), 503)             # módulo ausente
+    http(lambda: R.api_carousel_export(cid, "jpg", "", ""), 503)             # módulo ausente
     fake = _render_falso(False, "O Ego Browser não está aberto.")
     monkeypatch.setattr(app, "_car_render_module", lambda: fake)
-    e = http(R.api_carousel_export(cid, "jpg", "", ""), 503)
+    e = http(lambda: R.api_carousel_export(cid, "jpg", "", ""), 503)
     assert e.detail == "O Ego Browser não está aberto."
     c = run(R.api_carousel_config())
     assert c["render"] == {"ok": False, "reason": "O Ego Browser não está aberto."}
@@ -492,9 +495,9 @@ def test_export_zip_e_imagem_unica(monkeypatch):
     one = run(R.api_carousel_export(cid, "jpg", "", sid))
     assert isinstance(one, Response) and one.body == b"IMG-" + sid.encode()
     assert one.media_type == "image/jpeg" and "-03.jpg" in one.headers["content-disposition"]
-    http(R.api_carousel_export(cid, "jpg", "", "naoexiste"), 404)
-    http(R.api_carousel_export(cid, "gif", "", ""), 400)
-    http(R.api_carousel_export(cid, "jpg", "2:3", ""), 400)
+    http(lambda: R.api_carousel_export(cid, "jpg", "", "naoexiste"), 404)
+    http(lambda: R.api_carousel_export(cid, "gif", "", ""), 400)
+    http(lambda: R.api_carousel_export(cid, "jpg", "2:3", ""), 400)
 
 
 def test_export_render_error_vira_502(monkeypatch):
@@ -506,7 +509,7 @@ def test_export_render_error_vira_502(monkeypatch):
 
     fake.export_zip = falha
     monkeypatch.setattr(app, "_car_render_module", lambda: fake)
-    e = http(R.api_carousel_export(cid, "jpg", "", ""), 502)
+    e = http(lambda: R.api_carousel_export(cid, "jpg", "", ""), 502)
     assert e.detail == "Não consegui desenhar o slide."
 
 
@@ -524,8 +527,8 @@ def test_share_leitura_copy_e_desativar():
     assert pub["id"] == cid and "usage" not in pub and "source" not in pub and "analysis" not in pub
     assert tok not in json.dumps(pub)
     assert isinstance(run(R.api_carousel_share_asset(tok, nome)), FileResponse)
-    http(R.api_carousel_share_asset(tok, "../carousel.json"), 404)
-    http(R.api_carousel_share_asset(tok, solto), 404)        # só as imagens usadas nos slides
+    http(lambda: R.api_carousel_share_asset(tok, "../carousel.json"), 404)
+    http(lambda: R.api_carousel_share_asset(tok, solto), 404)        # só as imagens usadas nos slides
     # "Duplicar para mim": vale para qualquer sessão; a cópia é de quem clicou
     da_equipe = run(app.api_carousel_share_copy(tok, request=EQUIPE))["id"]
     cpe = app.carousel_store.get(da_equipe)
@@ -538,9 +541,9 @@ def test_share_leitura_copy_e_desativar():
     # desligar mata o link
     off = run(R.api_carousel_share(cid, app._CarShareBody(enabled=False)))
     assert off == {"enabled": False, "token": None, "url": None}
-    http(R.api_carousel_share_get(tok), 404)
-    http(app.api_carousel_share_copy(tok, request=ADMIN), 404)
-    http(R.api_carousel_share_get("tokeninventado"), 404)
+    http(lambda: R.api_carousel_share_get(tok), 404)
+    http(lambda: app.api_carousel_share_copy(tok, request=ADMIN), 404)
+    http(lambda: R.api_carousel_share_get("tokeninventado"), 404)
 
 
 def test_share_export_usa_o_mesmo_render(monkeypatch):
@@ -563,9 +566,9 @@ def test_export_recusa_navegacao_vinda_de_outro_site(monkeypatch, site):
     fake = _render_falso()
     monkeypatch.setattr(app, "_car_render_module", lambda: fake)
     fora = types.SimpleNamespace(headers={"sec-fetch-site": site, "sec-fetch-mode": "navigate"})
-    e = http(app.api_carousel_share_export(tok, "zip", "", "", request=fora), 403)
+    e = http(lambda: app.api_carousel_share_export(tok, "zip", "", "", request=fora), 403)
     assert "própria tela" in e.detail
-    http(app.api_carousel_export(doc["id"], "zip", "", "", request=fora), 403)
+    http(lambda: app.api_carousel_export(doc["id"], "zip", "", "", request=fora), 403)
     assert fake.chamadas == []                                    # nenhum render começou
     # endereço digitado / favorito (none) e navegador sem Sec-Fetch seguem valendo
     for req in (types.SimpleNamespace(headers={"sec-fetch-site": "none"}),

@@ -284,8 +284,20 @@ def _require_file_access(filename: str, request: Request) -> None:
     simplesmente não existe — não confirmamos nem a existência do arquivo."""
     if _is_admin(request):
         return
+    _exigir_visivel_para_equipe(filename)
+
+
+def _exigir_visivel_para_equipe(filename: str) -> None:
     if not _arquivo_visivel_para_equipe(filename):
         raise HTTPException(404, "Arquivo não encontrado")
+
+
+async def _exigir_acesso_ao_arquivo(filename: str, request: Request) -> None:
+    """`_require_file_access` para as rotas async: o papel (request.state) é lido aqui, no laço;
+    os catálogos (disco), numa thread (rodada 19)."""
+    if _is_admin(request):
+        return
+    await run_in_threadpool(_exigir_visivel_para_equipe, filename)
 
 
 def _acesso_em_lote(request: Request):
@@ -2292,6 +2304,15 @@ def _csrf_valido(request, sessao) -> bool:
 def _modulos_da_sessao(sessao) -> frozenset:
     return contas_modulos.do_usuario(sessao.usuario.id, sessao.usuario.is_admin)
 
+def _chave_invalida() -> int:
+    """Chave de API recusada: segundos de bloqueio que já valem ou, sem bloqueio, conta mais
+    uma tentativa inválida (que pode ligar o bloqueio para as próximas). Uma ida à thread."""
+    espera = apikeys.invalid_locked_for()
+    if not espera:
+        apikeys.record_invalid()
+    return espera
+
+
 @app.middleware("http")
 async def _auth_and_csrf_guard(request: Request, call_next):
     """Porteiro único: bearer (API) ou cookie de sessão (navegador).
@@ -2342,17 +2363,19 @@ async def _auth_and_csrf_guard(request: Request, call_next):
         scheme, _, cred = authz.partition(" ")
         if scheme.lower() != "bearer":
             return _guard_error(path, 401, "Use Authorization: Bearer <chave>.", None, bearer_hdr)
-        kid = apikeys.verify(cred.strip())
+        # apikeys guarda tudo sob uma trava que criar/revogar seguram enquanto gravam o JSON (com
+        # fsync), e o verify relê o arquivo quando ele muda: no pool do porteiro (rodada 19)
+        kid = await _em_thread_do_porteiro(apikeys.verify, cred.strip())
         if kid is None:
-            espera = apikeys.invalid_locked_for()
+            espera = await _em_thread_do_porteiro(_chave_invalida)
             if espera:
                 return _guard_error(path, 429, "Muitas chaves inválidas. Aguarde e tente de novo.",
                                     "rate_limited", {"Retry-After": str(espera)})
-            apikeys.record_invalid()
             return _guard_error(path, 401, "Chave de API inválida ou revogada.", None, bearer_hdr)
         if path.startswith(_BEARER_FORBIDDEN_PREFIXES):
             return _guard_error(path, 403, "Esta rota exige a sessão do navegador, não chave de API.")
-        ok, retry = apikeys.check_rate(kid, is_create=_eh_criacao(request))
+        ok, retry = await _em_thread_do_porteiro(
+            functools.partial(apikeys.check_rate, kid, is_create=_eh_criacao(request)))
         if not ok:
             return _guard_error(path, 429, "Limite de requisições excedido.",
                                 "rate_limited", {"Retry-After": str(retry)})
@@ -2369,7 +2392,7 @@ async def _auth_and_csrf_guard(request: Request, call_next):
             return grande
         resp = await call_next(request)
         try:
-            apikeys.touch(kid, request.method, path, resp.status_code)
+            await _em_thread_do_porteiro(apikeys.touch, kid, request.method, path, resp.status_code)
         except Exception:
             pass
         return resp
@@ -2616,7 +2639,7 @@ def _cookie_is_secure(request: Request) -> bool:
 app.include_router(contas_rotas.router)
 
 @app.get("/api/me")
-async def api_me(request: Request):
+def api_me(request: Request):
     """Quem sou eu — o frontend usa isso para decidir o que mostrar.
 
     `usuario` é null para chave de API (não é uma conta). `email_configurado`
@@ -2644,7 +2667,7 @@ async def api_me(request: Request):
 
 # ── Publicar / despublicar ─────────────────────────────────────
 @app.post("/api/visibility")
-async def api_set_visibility(request: Request,
+def api_set_visibility(request: Request,
                              files: str = Form(...),
                              visibility: str = Form(...)):
     """Marca itens como públicos ou privados. Só o admin.
@@ -2708,7 +2731,7 @@ def _home_redirect_for(query_params, role) -> str:
     return _PAGES[pid][0] + ("?" + qs if qs else "")
 
 @app.get("/")
-async def serve_home(request: Request):
+def serve_home(request: Request):
     role = _role_of(request)
     dest = _home_redirect_for(request.query_params, role)
     # Quem não tem o módulo do destino (ex.: sem Transcrições) vai direto para a
@@ -2769,21 +2792,21 @@ _registrar_pagina("admin-ia", "/admin/ia/uso")
 
 
 @app.get("/carrosseis/{cid}", response_class=HTMLResponse)
-async def pagina_carrossel_editor(cid: str, request: Request):
+def pagina_carrossel_editor(cid: str, request: Request):
     if cid == "novo" or not _carousel_valid_cid(cid):
         raise HTTPException(404, "Carrossel não encontrado.")
     return _render_page("carrosseis", _role_of(request), **_conta_do_request(request))
 
 
 @app.get("/c/{token}", response_class=HTMLResponse)
-async def pagina_carrossel_compartilhado(token: str, request: Request):
+def pagina_carrossel_compartilhado(token: str, request: Request):
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,128}", token or ""):
         raise HTTPException(404, "Link inválido.")
     return _render_page("carrosseis", _role_of(request), **_conta_do_request(request))
 
 # -- History & stats
 @app.get("/api/history")
-async def api_history(request: Request):
+def api_history(request: Request):
     """Returns the history with two computed fields injected per entry:
        - has_original: True if the original audio/video upload is still on disk.
                        Lets the UI badge each row as 'Original disponível' vs
@@ -2832,12 +2855,12 @@ async def api_history(request: Request):
     return out
 
 @app.get("/api/settings")
-async def api_get_settings():
+def api_get_settings():
     """Returns current concurrency settings."""
     return _load_settings()
 
 @app.post("/api/settings")
-async def api_set_settings(
+def api_set_settings(
     request: Request,
     download_concurrent:   str = Form(None),
     transcribe_concurrent: str = Form(None),
@@ -2908,7 +2931,9 @@ async def api_ytdlp_status():
     proactively — an outdated yt-dlp is the most common cause of YouTube
     downloads suddenly failing across the board."""
     installed = _ytdlp_installed_version()
-    latest    = _ytdlp_latest_version()
+    # consulta ao PyPI (até 4 s, com cache) numa thread, fora do laço (rodada 19). Não no pool de
+    # rede: a tela pergunta isto ao abrir, e um 429 ali só esconderia o aviso de versão velha
+    latest    = await run_in_threadpool(_ytdlp_latest_version)
     outdated  = False
     if installed and latest:
         try:
@@ -2927,10 +2952,12 @@ async def api_ytdlp_update(request: Request):
     _require_admin(request)
     import subprocess, sys
     try:
-        result = subprocess.run(
+        # pip leva até 90 s: no pool de rede (teto próprio), nem no laço nem no pool padrão
+        result = await _em_thread_de_rede(request, functools.partial(
+            subprocess.run,
             [sys.executable, "-m", "pip", "install", "-U", "yt-dlp", "yt-dlp-ejs"],
             capture_output=True, text=True, timeout=90,
-        )
+        ))
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "Tempo esgotado ao atualizar — verifique sua conexão e tente de novo.")
     if result.returncode != 0:
@@ -2986,13 +3013,14 @@ def _require_social():
 SOCIAL_MAX_POSTS = 5000
 
 @app.get("/api/social/status")
-async def api_social_status():
+def api_social_status():
     """Diz se o motor de coleta está pronto (ego-lite instalado)."""
     ego = SOCIAL_OK and social_collector.ego_available()
     return {"ok": SOCIAL_OK, "ego_browser": bool(ego)}
 
 @app.post("/api/social/collect")
 async def api_social_collect(
+    request:    Request,
     username:   str = Form(...),
     max_posts:  str = Form(""),   # "" = sem teto: vale o período escolhido
     since_days: str = Form(""),   # "" = sem limite de período (só Instagram)
@@ -3044,7 +3072,7 @@ async def api_social_collect(
         # Única rota de coleta que aceitava URL crua direto do formulário: sem
         # isto, um endereço interno (http://127.0.0.1:…) chegaria ao yt-dlp sem
         # passar pelo guard de SSRF que todas as outras rotas aplicam.
-        prof_url = _validate_media_url(target)
+        prof_url = await _em_thread_de_rede(request, _validate_media_url, target)   # DNS fora do laço
     else:
         prof_url = _PROFILE_URL[platform].format(u=target.lstrip("@"))
 
@@ -3060,7 +3088,7 @@ async def api_social_collect(
     return {"job_id": social_jobs.start("collect", _task_multi)}
 
 @app.post("/api/social/collect-urls")
-async def api_social_collect_urls(urls: str = Form(...)):
+def api_social_collect_urls(urls: str = Form(...)):
     """Resolve uma lista de URLs de posts/reels individuais do Instagram."""
     _require_social()
     if not social_collector.ego_available():
@@ -3085,7 +3113,7 @@ async def api_social_collect_urls(urls: str = Form(...)):
     return {"job_id": social_jobs.start("collect-urls", _task)}
 
 @app.get("/api/social/job/{job_id}")
-async def api_social_job(job_id: str):
+def api_social_job(job_id: str):
     _require_social()
     j = social_jobs.get(job_id)
     if not j:
@@ -3095,12 +3123,12 @@ async def api_social_job(job_id: str):
             "result": j["result"], "error": j["error"]}
 
 @app.get("/api/social/datasets")
-async def api_social_datasets():
+def api_social_datasets():
     _require_social()
     return social_core.list_datasets()
 
 @app.get("/api/social/dataset/{ds_id}")
-async def api_social_dataset(ds_id: str):
+def api_social_dataset(ds_id: str):
     _require_social()
     try:
         ds = social_core.load_dataset(social_core.dataset_path(ds_id))
@@ -3251,7 +3279,7 @@ def _social_start_transcription(file_path, filename, name, url, model,
     return task_id
 
 @app.post("/api/social/fetch")
-async def api_social_fetch(
+def api_social_fetch(
     ds_id:            str = Form(...),
     download_codes:   str = Form("[]"),   # JSON: shortcodes só p/ baixar
     transcribe_codes: str = Form("[]"),   # JSON: shortcodes p/ baixar + transcrever
@@ -3435,23 +3463,27 @@ async def api_social_fetch(
     return {"job_id": social_jobs.start("fetch", _task)}
 
 @app.post("/api/social/export")
-async def api_social_export(ds_id: str = Form(...), sort: str = Form("er")):
+async def api_social_export(request: Request, ds_id: str = Form(...), sort: str = Form("er")):
     """Gera Excel (+ CSV) da coleta, com aba de Tendências. Miniaturas entram só
     se o Pillow estiver instalado — sem ele, sai sem thumbs (resto igual)."""
     _require_social()
     if not SOCIAL_EXCEL_OK:
         raise HTTPException(500, "Exportação indisponível (openpyxl não instalado).")
-    try:
-        ds = social_core.load_dataset(social_core.dataset_path(ds_id))
-    except FileNotFoundError:
-        raise HTTPException(404, "coleta não encontrada")
-    res = social_excel.export_excel(ds, sort=sort, thumbs=social_excel.thumbs_supported())
+
+    def _exportar() -> dict:
+        try:
+            ds = social_core.load_dataset(social_core.dataset_path(ds_id))
+        except FileNotFoundError:
+            raise HTTPException(404, "coleta não encontrada")
+        return social_excel.export_excel(ds, sort=sort, thumbs=social_excel.thumbs_supported())
+    # a planilha baixa as miniaturas (rede) e grava o arquivo: no pool de rede (rodada 19)
+    res = await _em_thread_de_rede(request, _exportar)
     return {"excel": os.path.basename(res["excel"]),
             "csv": os.path.basename(res.get("csv", "")) if res.get("csv") else None,
             "thumbs": social_excel.thumbs_supported()}
 
 @app.post("/api/social/comments")
-async def api_social_comments(
+def api_social_comments(
     ds_id:        str = Form(...),
     codes:        str = Form(...),      # JSON com os códigos selecionados
     max_comments: int = Form(300),      # teto por post
@@ -3505,7 +3537,7 @@ async def api_social_comments(
     return {"job_id": social_jobs.start("comments", _task)}
 
 @app.get("/api/social/export-file/{name}")
-async def api_social_export_file(name: str):
+def api_social_export_file(name: str):
     """Baixa uma planilha já gerada (só arquivos dentro de EXPORT_DIR)."""
     _require_social()
     safe = os.path.basename(name)
@@ -3519,7 +3551,7 @@ async def api_social_export_file(name: str):
     return FileResponse(path, media_type=media, filename=safe)
 
 @app.get("/api/stats")
-async def api_stats(request: Request):
+def api_stats(request: Request):
     # Os números do topo da tela têm que bater com a lista que o usuário vê.
     history = _scope_entries(_load_history(), _role_of(request))
     total_secs = sum(h.get("duration_secs", 0) for h in history)
@@ -3543,7 +3575,7 @@ def _media_type_for(filename: str) -> str:
     return "other"
 
 @app.get("/api/media-history")
-async def api_media_history(request: Request):
+def api_media_history(request: Request):
     """Returns the media catalog enriched with live disk state:
        - on_disk: whether the original upload file is still physically present
          (the Biblioteca de Mídia tab only lists what's actually still on disk)
@@ -3645,20 +3677,22 @@ async def api_download_media_full(filename: str, request: Request):
     """
     _so_navegacao_da_casa(request)
     filename = _safe_filename(filename)
-    _require_file_access(filename, request)
+    await _exigir_acesso_ao_arquivo(filename, request)
     caminho = os.path.join(UPLOAD_DIR, filename)
-    if not os.path.isfile(caminho):
-        raise HTTPException(404, "Mídia não encontrada no servidor")
-
-    exibicao = _original_media_name_for(filename) or filename
-    base_exibicao = os.path.splitext(exibicao)[0]
-    zip_path = os.path.join(DATA_DIR, f"midia_{uuid.uuid4().hex[:8]}.zip")
-
     # A transcrição é do MESMO item — se existe, vai junto. Quem baixa "tudo"
     # não quer descobrir depois que o texto ficou noutra aba.
     dir_result = os.path.join(RESULTS_DIR, _result_base(filename))
-    if os.path.isdir(dir_result):
-        _ensure_markdown(filename)
+
+    def _preparar() -> str:
+        # catálogos e o .md da transcrição: disco, fora do laço (rodada 19)
+        if not os.path.isfile(caminho):
+            raise HTTPException(404, "Mídia não encontrada no servidor")
+        if os.path.isdir(dir_result):
+            _ensure_markdown(filename)
+        return _original_media_name_for(filename) or filename
+    exibicao = await run_in_threadpool(_preparar)
+    base_exibicao = os.path.splitext(exibicao)[0]
+    zip_path = os.path.join(DATA_DIR, f"midia_{uuid.uuid4().hex[:8]}.zip")
 
     # Fora do laço de eventos: comprimir um vídeo de GBs parava o servidor
     # inteiro (fila, Whisper, todas as abas) até o ZIP ficar pronto.
@@ -3679,7 +3713,7 @@ async def api_download_media_full(filename: str, request: Request):
 
 
 @app.get("/api/media-extra/{filename}/{kind}")
-async def api_media_extra(filename: str, kind: str, request: Request,
+def api_media_extra(filename: str, kind: str, request: Request,
                           inline: str = ""):
     """Serve a capa/legenda/metadados de uma mídia.
 
@@ -3706,7 +3740,7 @@ async def api_media_extra(filename: str, kind: str, request: Request,
 
 
 @app.get("/api/download-media/{filename}")
-async def api_download_media(filename: str, request: Request):
+def api_download_media(filename: str, request: Request):
     filename = _safe_filename(filename)
     _require_file_access(filename, request)
     path = os.path.join(UPLOAD_DIR, filename)
@@ -3919,7 +3953,7 @@ def _cleanup_social_sidecars(filename: str) -> None:
             _safe_remove(os.path.join(UPLOAD_DIR, base + ext))
 
 @app.delete("/api/delete-media/{filename}")
-async def api_delete_media(filename: str, request: Request):
+def api_delete_media(filename: str, request: Request):
     filename = _safe_filename(filename)
     _require_file_access(filename, request)
     if _active_task_for(filename):
@@ -3991,7 +4025,7 @@ def _audit_old_media(min_age_days: float = 7.0) -> dict:
     }
 
 @app.get("/api/media/older-than")
-async def api_media_older_than(request: Request, days: float = 7.0):
+def api_media_older_than(request: Request, days: float = 7.0):
     """List media files older than N days (default 7) so the UI can prompt
     cleanup. Transcriptions are NEVER included — only the audio/video originals
     in uploads/ that have aged past the retention window.
@@ -4001,7 +4035,7 @@ async def api_media_older_than(request: Request, days: float = 7.0):
     return _audit_old_media(days)
 
 @app.post("/api/media/cleanup")
-async def api_media_cleanup(request: Request, files: str = Form(...)):
+def api_media_cleanup(request: Request, files: str = Form(...)):
     """Bulk-delete a list of media uploads (audio/video originals only).
     `files` is a comma-separated list of safe filenames. Transcriptions linked
     to these files are preserved — they keep working from results/.
@@ -4047,6 +4081,38 @@ async def api_media_cleanup(request: Request, files: str = Form(...)):
 
 
 # -- Transcription
+def _gravar_upload_sync(origem, destino: str, teto: int, rotulo: str, msg_erro: str) -> int:
+    """Copia o upload para `destino` em blocos (nunca o arquivo inteiro na RAM), com teto de
+    tamanho; em erro, apaga o parcial. Ver `_gravar_upload`."""
+    size = 0
+    try:
+        with open(destino, "wb") as f:
+            while True:
+                chunk = origem.read(UPLOAD_CHUNK)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > teto:
+                    raise HTTPException(413, f"Arquivo excede o limite de {teto // (1024 * 1024)} MB")
+                f.write(chunk)
+    except HTTPException:
+        _safe_remove(destino)
+        raise
+    except Exception as e:  # noqa: BLE001
+        _safe_remove(destino)
+        _log_interno(rotulo, e)
+        raise HTTPException(500, msg_erro)
+    return size
+
+
+async def _gravar_upload(upload, destino: str, teto: int, rotulo: str,
+                         msg_erro: str = "Erro ao salvar o upload. Detalhes no log do servidor.") -> int:
+    """O Starlette já recebeu o corpo num arquivo temporário (`upload.file`, no início): copiar
+    para o destino é só disco, e vai inteiro para uma thread. No laço, cada bloco de 4 MiB
+    gravado parava o servidor (rodada 19)."""
+    return await run_in_threadpool(_gravar_upload_sync, upload.file, destino, teto, rotulo, msg_erro)
+
+
 @app.post("/api/transcribe")
 async def api_transcribe(
     request:         Request,
@@ -4077,39 +4143,23 @@ async def api_transcribe(
 
         # Validate/normalize destination folder (auto-create ancestors so the tree shows it)
         folder = _validate_folder_name(folder) if folder else ""
-        _pasta_nova_exige_modulo(request, folder)
-        _ensure_folder_tree(folder)
+        await _pasta_do_pedido(request, folder)
 
         # Stream the upload to disk in chunks (never buffer the whole file in RAM)
         # and enforce a size ceiling — prevents memory exhaustion (audit finding #2).
         upload_path = os.path.join(UPLOAD_DIR, filename)
-        size = 0
-        try:
-            with open(upload_path, "wb") as f:
-                while True:
-                    chunk = await file.read(UPLOAD_CHUNK)
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    if size > MAX_UPLOAD_BYTES:
-                        raise HTTPException(
-                            413, f"Arquivo excede o limite de {MAX_UPLOAD_BYTES // (1024*1024)} MB")
-                    f.write(chunk)
-        except HTTPException:
-            _safe_remove(upload_path)   # drop the partial upload
-            raise
-        except Exception as e:
-            _safe_remove(upload_path)
-            _log_interno("upload", e)
-            raise HTTPException(500, "Erro ao salvar o upload. Detalhes no log do servidor.")
+        await _gravar_upload(file, upload_path, MAX_UPLOAD_BYTES, "upload")
 
         _set_task(task_id, status="queued", progress=0,
                   name=original_name, filename=filename)
 
-    # Register immediately in history so it survives refresh
-    _save_to_history(filename, {}, model, status="queued", task_id=task_id, original_name=_result_base(original_name),
-                     folder=folder, source="upload", task_type=task, filter_fillers=(filter_fillers == "true"))
-    _save_media(filename, original_name, is_transcribed=True, status="queued")
+    def _registrar():
+        # Register immediately in history so it survives refresh (catálogos com fsync: numa thread)
+        _save_to_history(filename, {}, model, status="queued", task_id=task_id,
+                         original_name=_result_base(original_name), folder=folder, source="upload",
+                         task_type=task, filter_fillers=(filter_fillers == "true"))
+        _save_media(filename, original_name, is_transcribed=True, status="queued")
+    await run_in_threadpool(_registrar)
 
     t = threading.Thread(
         target=_run_transcription,
@@ -4139,7 +4189,8 @@ async def api_transcribe_existing(request: Request,
     """
     _validate_transcribe_params(model, task)
     folder = _validate_folder_name(folder) if folder else ""
-    _ensure_folder_tree(folder)
+    if folder:
+        await run_in_threadpool(_ensure_folder_tree, folder)   # folders.json com fsync
 
     pedidos = [_safe_filename(f.strip()) for f in (files or "").split("\n") if f.strip()]
     if not pedidos:
@@ -4224,7 +4275,7 @@ def _transcrever_existentes(pedidos, conferir, eh_admin, folder, model, language
 
 
 @app.get("/api/progress/{task_id}")
-async def api_progress(task_id: str, request: Request):
+def api_progress(task_id: str, request: Request):
     # task_id is a UUID; reject anything else to prevent abuse
     if not re.fullmatch(r"[0-9a-fA-F-]{8,40}", task_id or ""):
         raise HTTPException(400, "task_id inválido")
@@ -4236,7 +4287,7 @@ async def api_progress(task_id: str, request: Request):
     return task
 
 @app.post("/api/transcribe/{task_id}/pause")
-async def api_pause_download(task_id: str, request: Request):
+def api_pause_download(task_id: str, request: Request):
     """Pausa um download em andamento, preservando o que já baixou.
 
     Só vale para download: uma transcrição é uma única chamada ao Whisper que
@@ -4256,7 +4307,7 @@ async def api_pause_download(task_id: str, request: Request):
     return {"ok": True, "message": "Pausando… o download para no próximo trecho."}
 
 @app.post("/api/transcribe/{task_id}/resume")
-async def api_resume_download(task_id: str, request: Request):
+def api_resume_download(task_id: str, request: Request):
     """Retoma um download pausado, reaproveitando os arquivos parciais."""
     if not re.fullmatch(r"[0-9a-fA-F-]{8,40}", task_id or ""):
         raise HTTPException(400, "task_id inválido")
@@ -4274,8 +4325,14 @@ async def api_resume_download(task_id: str, request: Request):
     if not args.get("url"):
         raise HTTPException(400, "Não há dados suficientes para retomar este download.")
 
-    _set_task(task_id, status="queued", phase="download", pause_requested=False,
-              name="Retomando download…")
+    # conferir "paused" e trocar para "queued" num passo só: a rota é `def` e dois cliques
+    # chegavam em threads paralelas, cada um com o seu download (rodada 19)
+    with _tasks_lock:
+        atual = _tasks.get(task_id)
+        if not atual or atual.get("status") != "paused":
+            raise HTTPException(400, "Este download não está pausado.")
+        atual.update(status="queued", phase="download", pause_requested=False,
+                     name="Retomando download…")
     kwargs = {k: v for k, v in args.items() if k not in ("url", "media_type", "quality")}
     # Avisa a cascata de motores que os parciais no disco são para APROVEITAR,
     # não para limpar — do contrário a retomada apagaria o que a pausa guardou.
@@ -4290,7 +4347,7 @@ async def api_resume_download(task_id: str, request: Request):
     return {"ok": True, "message": "Retomando de onde parou."}
 
 @app.delete("/api/transcribe/{task_id}")
-async def api_cancel_transcribe(task_id: str, request: Request):
+def api_cancel_transcribe(task_id: str, request: Request):
     """Request cancellation of any task (download-only, URL→transcribe, or
     file→transcribe). Queued tasks are skipped immediately. In-flight downloads
     abort at the next yt-dlp progress tick. In-flight transcriptions finish the
@@ -4317,7 +4374,7 @@ async def api_cancel_transcribe(task_id: str, request: Request):
     return {"status": "cancel_requested", "task_id": task_id}
 
 @app.get("/api/active-tasks")
-async def api_active_tasks(request: Request, include_paused: bool = False):
+def api_active_tasks(request: Request, include_paused: bool = False):
     """Return all in-memory tasks that are still queued or processing.
     Um usuário público só recebe as tarefas dos itens que ele pode ver.
 
@@ -4338,7 +4395,7 @@ async def api_active_tasks(request: Request, include_paused: bool = False):
     return {tid: t for tid, t in alive.items() if visivel(t.get("filename") or "")}
 
 @app.post("/api/reset-stale")
-async def api_reset_stale(request: Request):
+def api_reset_stale(request: Request):
     """Mark queued/processing history entries whose task is no longer in memory as interrupted.
     Called by the frontend on page load after a server restart.
     Um usuário público só mexe nas entradas públicas — a tela dele não pode
@@ -4367,7 +4424,7 @@ async def api_reset_stale(request: Request):
 
 # -- Results
 @app.get("/api/result/{filename}")
-async def api_result(filename: str, request: Request):
+def api_result(filename: str, request: Request):
     filename = _safe_filename(filename)
     _require_file_access(filename, request)
     result = _load_result_files(filename)
@@ -4377,7 +4434,7 @@ async def api_result(filename: str, request: Request):
 
 # -- Downloads
 @app.get("/api/download/{filename}/{fmt}")
-async def api_download(filename: str, fmt: str, request: Request):
+def api_download(filename: str, fmt: str, request: Request):
     filename = _safe_filename(filename)
     _require_file_access(filename, request)
     base = _result_base(filename)
@@ -4410,19 +4467,21 @@ async def api_download_with_original(filename: str, request: Request):
     already cleaned up, the ZIP still contains the transcription files."""
     _so_navegacao_da_casa(request)
     filename = _safe_filename(filename)
-    _require_file_access(filename, request)
+    await _exigir_acesso_ao_arquivo(filename, request)
     base = _result_base(filename)
     d = os.path.join(RESULTS_DIR, base)
     # Defense-in-depth: keep the results dir inside RESULTS_DIR
     if os.path.commonpath([os.path.realpath(d), os.path.realpath(RESULTS_DIR)]) != os.path.realpath(RESULTS_DIR):
         raise HTTPException(400, "Filename inválido")
-    if not os.path.isdir(d):
-        raise HTTPException(404, "Resultado não encontrado")
 
-    _ensure_markdown(filename)  # inclui .md mesmo em transcrições salvas antes do export existir
-
-    display    = _nome_seguro_arquivo(_original_name_for(filename))        # user-facing stem, e.g. "Minha Aula"
-    media_name = _nome_seguro_arquivo(_original_media_name_for(filename))   # with extension, e.g. "Minha Aula.mp3"
+    def _preparar() -> tuple:
+        # .md e nomes de exibição leem/gravam no disco: fora do laço (rodada 19)
+        if not os.path.isdir(d):
+            raise HTTPException(404, "Resultado não encontrado")
+        _ensure_markdown(filename)  # inclui .md mesmo em transcrições salvas antes do export existir
+        return (_nome_seguro_arquivo(_original_name_for(filename)),         # user-facing stem, e.g. "Minha Aula"
+                _nome_seguro_arquivo(_original_media_name_for(filename)))   # with extension, e.g. "Minha Aula.mp3"
+    display, media_name = await run_in_threadpool(_preparar)
 
     zip_name = f"{base}_completo_{uuid.uuid4().hex[:8]}.zip"
     zip_path = os.path.join(DATA_DIR, zip_name)
@@ -4459,14 +4518,18 @@ async def api_download_all(request: Request):
     # inteiro. Montamos a lista de diretórios permitidos a partir do histórico
     # já filtrado pelo papel de quem pediu.
     papel = _role_of(request)
-    # equipe: além do recorte da lista, a regra inteira do acesso direto (nome exato + stem),
-    # com os catálogos lidos uma vez só
-    historico = _load_history()
-    visivel = None if papel == auth.ROLE_ADMIN else _visibilidade_da_equipe(historico, _load_media())
-    allowed_dirs = {_result_base(h.get("file") or "")
-                    for h in _scope_entries(historico, papel)
-                    if visivel is None or visivel(h.get("file") or "")}
-    allowed_dirs.discard("")
+
+    def _permitidos() -> set:
+        # equipe: além do recorte da lista, a regra inteira do acesso direto (nome exato + stem),
+        # com os catálogos lidos uma vez só — numa thread (rodada 19)
+        historico = _load_history()
+        visivel = None if papel == auth.ROLE_ADMIN else _visibilidade_da_equipe(historico, _load_media())
+        dirs = {_result_base(h.get("file") or "")
+                for h in _scope_entries(historico, papel)
+                if visivel is None or visivel(h.get("file") or "")}
+        dirs.discard("")
+        return dirs
+    allowed_dirs = await run_in_threadpool(_permitidos)
 
     def _montar():
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -4607,7 +4670,7 @@ async def api_download_selected_zip(request: Request, files: str = Form(...),
 
 # -- Delete
 @app.delete("/api/delete/{filename}")
-async def api_delete(filename: str, request: Request, scope: str = "both"):
+def api_delete(filename: str, request: Request, scope: str = "both"):
     """User-initiated delete from the transcriptions screen.
 
     `scope` controls what actually gets removed:
@@ -4673,7 +4736,7 @@ async def api_delete(filename: str, request: Request, scope: str = "both"):
 
 
 @app.get("/api/gaps/{filename}")
-async def api_gaps(filename: str, request: Request, min_gap: float = 1.0):
+def api_gaps(filename: str, request: Request, min_gap: float = 1.0):
     """Detecta silêncios/respiros entre segmentos de fala e gera texto intercalado."""
     filename = _safe_filename(filename)
     _require_file_access(filename, request)
@@ -5184,7 +5247,7 @@ async def api_transcribe_url(
         raise HTTPException(400, "yt-dlp não instalado. Execute: pip install yt-dlp")
 
     folder = _validate_folder_name(folder) if folder else ""
-    _pasta_nova_exige_modulo(request, folder)
+    await _pasta_do_pedido(request, folder, criar=False)   # a pasta é criada em _disparar
     # mesmo padrão do "só baixar" (revisão, volta 10): DNS fora do laço de eventos, no pool
     # de rede, e a vaga do teto reservada até a tarefa existir
     with _reservar_vagas(1):
@@ -5252,8 +5315,7 @@ async def api_transcribe_batch(
         do_transcribe = transcribe == "true"
         if do_transcribe:
             folder = _validate_folder_name(folder) if folder else ""
-            _pasta_nova_exige_modulo(request, folder)
-            _ensure_folder_tree(folder)
+            await _pasta_do_pedido(request, folder)
         elif not _is_admin(request):
             # "Só baixar" em lote é o /api/yt-download-only para até 150 links: mesma regra D5
             # (basta um dos módulos que baixam para o Repositório de Mídia).
@@ -5422,7 +5484,7 @@ def _retry_item_core(filename: str) -> dict:
 async def api_retry(filename: str, request: Request):
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado.")
-    _require_file_access(filename, request)
+    await _exigir_acesso_ao_arquivo(filename, request)
     # em thread de rede: refazer valida (DNS) a URL salva, e no laço de eventos um host lento
     # parava o servidor; a vaga no teto fica reservada até a tarefa existir
     with _reservar_vagas(1):
@@ -6444,10 +6506,20 @@ def _pasta_nova_exige_modulo(request: Request, folder: str) -> None:
     /api/folders/create no porteiro). As rotas de transcrever recebem `folder` e criavam a
     pasta e os ancestrais para qualquer conta; pasta que já existe continua valendo para
     todos (é só o destino do item)."""
+    _conferir_pasta_nova(folder, _pasta_nova_livre(request, folder))
+
+
+def _pasta_nova_livre(request: Request, folder: str) -> bool:
+    """A parte de `_pasta_nova_exige_modulo` que só lê request.state (barata, no laço)."""
     if not folder or _is_admin(request):
-        return
+        return True
     tem = getattr(request.state, "modulos", None) or frozenset()
-    if {"transcricoes", "biblioteca"} & set(tem):
+    return bool({"transcricoes", "biblioteca"} & set(tem))
+
+
+def _conferir_pasta_nova(folder: str, livre: bool) -> None:
+    """A parte que lê os catálogos (disco): roda numa thread nas rotas async."""
+    if livre:
         return
     # "Existe" = existe PARA A EQUIPE (a mesma árvore que /api/folders monta para ela): olhar a
     # lista inteira do admin respondia diferente para pasta privada e revelava o nome dela.
@@ -6455,6 +6527,21 @@ def _pasta_nova_exige_modulo(request: Request, folder: str) -> None:
         return
     raise HTTPException(403, "Você não tem acesso ao módulo Transcrições: escolha uma pasta "
                              "que já existe ou deixe na raiz.")
+
+
+async def _pasta_do_pedido(request: Request, folder: str, criar: bool = True) -> None:
+    """`_pasta_nova_exige_modulo` (+ `_ensure_folder_tree` com `criar`) para as rotas async: o
+    request.state é lido aqui, no laço; catálogos e folders.json (com fsync) vão para uma
+    thread (rodada 19). Raiz ("") não toca em disco."""
+    if not folder:
+        return
+    livre = _pasta_nova_livre(request, folder)
+
+    def _trabalho():
+        _conferir_pasta_nova(folder, livre)
+        if criar:
+            _ensure_folder_tree(folder)
+    await run_in_threadpool(_trabalho)
 
 
 def _ensure_folder_tree(folder: str) -> None:
@@ -6488,7 +6575,7 @@ def _add_public_folder(folder: str) -> None:
         _atomic_write_json(PUBLIC_FOLDERS_FILE, sorted(paths))
 
 @app.get("/api/folders")
-async def api_folders(request: Request):
+def api_folders(request: Request):
     """Returns every folder path (explicit + implicit from entries) with item counts.
     A folder's count includes items in that folder AND all its descendants.
 
@@ -6539,7 +6626,7 @@ async def api_folders(request: Request):
     return [{"path": p, "count": counts.get(p, 0)} for p in sorted(paths)]
 
 @app.post("/api/folders/create")
-async def api_folders_create(request: Request, path: str = Form(...)):
+def api_folders_create(request: Request, path: str = Form(...)):
     """Create a folder (and implicitly all ancestors). No-op if it already exists."""
     path = _validate_folder_name(path)
     if not path:
@@ -6555,7 +6642,7 @@ async def api_folders_create(request: Request, path: str = Form(...)):
     return {"ok": True, "path": path}
 
 @app.post("/api/folders/rename")
-async def api_folders_rename(request: Request, old_path: str = Form(...),
+def api_folders_rename(request: Request, old_path: str = Form(...),
                              new_path: str = Form(...)):
     """Rename a folder. Cascades to all descendants and all affected history/media entries.
     Admin-only: a cascata reescreve o campo `folder` de itens privados também."""
@@ -6621,7 +6708,7 @@ async def api_folders_rename(request: Request, old_path: str = Form(...),
     return {"ok": True, "path": new_path, "renamed": renamed_count}
 
 @app.post("/api/folders/delete")
-async def api_folders_delete(request: Request, path: str = Form(...),
+def api_folders_delete(request: Request, path: str = Form(...),
                              cascade: str = Form("move")):
     """Delete a folder. `cascade` controls what happens to items inside:
       - 'move'   (default): move all descendant items to the parent folder
@@ -6715,7 +6802,7 @@ async def api_folders_delete(request: Request, path: str = Form(...),
     }
 
 @app.post("/api/move-to-folder")
-async def api_move_to_folder(request: Request, filename: str = Form(...),
+def api_move_to_folder(request: Request, filename: str = Form(...),
                              folder: str = Form("")):
     """Moves a history entry and its matching media entry to a folder.
     Empty folder string = move back to root. Folder path may be nested (e.g. 'A/B/C')."""
@@ -6778,7 +6865,7 @@ def _validate_display_name(name: str) -> str:
     return name
 
 @app.post("/api/rename/{filename}")
-async def api_rename(filename: str, request: Request, new_name: str = Form(...)):
+def api_rename(filename: str, request: Request, new_name: str = Form(...)):
     """Renames the display name of a transcription (history entry) and, if
     present, its matching media-library entry. Does not touch the internal
     filename on disk — only the user-facing label shown in the UI and used
@@ -6931,7 +7018,7 @@ def _run_compression(task_id: str, filename: str, preset: str,
                   filename=filename, error=str(e))
 
 @app.get("/api/compress/capabilities")
-async def api_compress_capabilities(request: Request):
+def api_compress_capabilities(request: Request):
     _require_admin(request)          # a tela de compressão é só do admin (revisão, volta 12)
     caps = compressor.capabilities()
     return {**caps,
@@ -6994,28 +7081,12 @@ async def api_compress_upload(request: Request,
         raise HTTPException(400, "Formato não suportado — envie áudio ou vídeo.")
 
     # Streaming em blocos com teto, como o upload de transcrição.
-    size = 0
-    try:
-        with open(upload_path, "wb") as f:
-            while True:
-                chunk = await file.read(UPLOAD_CHUNK)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    raise HTTPException(
-                        413, f"Arquivo excede o limite de {MAX_UPLOAD_BYTES // (1024*1024)} MB")
-                f.write(chunk)
-    except HTTPException:
-        _safe_remove(upload_path)
-        raise
-    except Exception as e:
-        _safe_remove(upload_path)
-        _log_interno("compress-upload", e)
-        raise HTTPException(500, "Erro ao receber o arquivo. Detalhes no log do servidor.")
+    size = await _gravar_upload(file, upload_path, MAX_UPLOAD_BYTES, "compress-upload",
+                                "Erro ao receber o arquivo. Detalhes no log do servidor.")
 
     _mark_pending_visibility(filename, _visibility_for_new(request))
-    _save_media(filename, original_name, is_transcribed=False, status="processing")
+    await run_in_threadpool(_save_media, filename, original_name, is_transcribed=False,
+                            status="processing")
 
     task_id = str(uuid.uuid4())
     _set_task(task_id, status="queued", progress=0, phase="compress",
@@ -7027,7 +7098,7 @@ async def api_compress_upload(request: Request,
             "name": original_name, "size_bytes": size}
 
 @app.post("/api/compress")
-async def api_compress(request: Request, files: str = Form(...),
+def api_compress(request: Request, files: str = Form(...),
                        preset: str = Form("medio"),
                        replace: str = Form("true"),
                        prefer_hevc: str = Form("false")):
@@ -7057,12 +7128,18 @@ async def api_compress(request: Request, files: str = Form(...),
         # thread da transcrição segue com o nome ANTIGO capturado no início.
         # _save_media não achava mais aquele nome, criava uma entrada fantasma, e
         # o item real ficava presO em "processando" para sempre.
-        if _active_task_for(filename):
+        # Conferir e registrar num passo só (_reservar_arquivo): a rota é `def` e roda numa
+        # thread, então dois pedidos para o mesmo arquivo chegam em paralelo (rodada 19).
+        reserva = contextlib.ExitStack()
+        try:
+            reserva.enter_context(_reservar_arquivo(filename))
+        except HTTPException:
             ocupados.append(filename)
             continue
-        task_id = str(uuid.uuid4())
-        _set_task(task_id, status="queued", progress=0, phase="compress",
-                  name=f"Comprimindo {filename}", filename=filename)
+        with reserva:
+            task_id = str(uuid.uuid4())
+            _set_task(task_id, status="queued", progress=0, phase="compress",
+                      name=f"Comprimindo {filename}", filename=filename)
         threading.Thread(
             target=_run_compression,
             args=(task_id, filename, preset, replace == "true", prefer_hevc == "true"),
@@ -7124,13 +7201,17 @@ async def api_kb_set_folder(request: Request, folder: str = Form(...),
     if not folder:
         raise HTTPException(400, "Informe uma pasta.")
     ligar = ativo.strip().lower() == "true"
-    if ligar:
-        _ensure_folder_tree(folder)
-    try:
-        kb.kb_path_for(KB_DIR, folder)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    kb.set_kb_folder(DATA_DIR, folder, ligar)
+
+    def _gravar():
+        # folders.json e a config da base: disco com fsync, fora do laço (rodada 19)
+        if ligar:
+            _ensure_folder_tree(folder)
+        try:
+            kb.kb_path_for(KB_DIR, folder)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        kb.set_kb_folder(DATA_DIR, folder, ligar)
+    await run_in_threadpool(_gravar)
     if ligar:
         try:
             await asyncio.to_thread(kb.exportar, DATA_DIR, KB_DIR, [folder])
@@ -7170,7 +7251,7 @@ async def api_kb_zip(request: Request, folder: str):
                         background=BackgroundTask(_safe_remove, zip_path))
 
 @app.get("/api/storage")
-async def api_storage(request: Request):
+def api_storage(request: Request):
     """Quanto cada tipo de dado ocupa. Admin-only: enxerga o acervo inteiro."""
     _require_admin(request)
     resumo = storage.overview()
@@ -7178,7 +7259,7 @@ async def api_storage(request: Request):
     return resumo
 
 @app.get("/api/storage/{cat_id}")
-async def api_storage_itens(request: Request, cat_id: str):
+def api_storage_itens(request: Request, cat_id: str):
     _require_admin(request)
     try:
         return storage.listar_itens(cat_id)
@@ -7186,7 +7267,7 @@ async def api_storage_itens(request: Request, cat_id: str):
         raise HTTPException(404, "Categoria desconhecida")
 
 @app.get("/api/storage/{cat_id}/preview/{item_id}")
-async def api_storage_preview(request: Request, cat_id: str, item_id: str):
+def api_storage_preview(request: Request, cat_id: str, item_id: str):
     """Prévia do conteúdo de um item, para conferir antes de apagar."""
     _require_admin(request)
     try:
@@ -7207,7 +7288,7 @@ _MIME_POR_EXT = {
 }
 
 @app.get("/api/storage/{cat_id}/stream/{item_id}")
-async def api_storage_stream(request: Request, cat_id: str, item_id: str):
+def api_storage_stream(request: Request, cat_id: str, item_id: str):
     """Serve mídia para TOCAR na página, não para baixar.
 
     /api/download-media manda Content-Disposition: attachment — correto para o
@@ -7240,7 +7321,7 @@ _PREVIEW_HDRS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy":
 
 
 @app.get("/api/storage/{cat_id}/arquivo/{item_id}")
-async def api_storage_arquivo(request: Request, cat_id: str, item_id: str):
+def api_storage_arquivo(request: Request, cat_id: str, item_id: str):
     """Serve o arquivo em si (miniatura, planilha) para a prévia."""
     _require_admin(request)
     try:
@@ -7256,7 +7337,7 @@ async def api_storage_arquivo(request: Request, cat_id: str, item_id: str):
                         filename=os.path.basename(caminho), headers=_PREVIEW_HDRS)
 
 @app.post("/api/storage/{cat_id}/delete")
-async def api_storage_delete(request: Request, cat_id: str, ids: str = Form(...)):
+def api_storage_delete(request: Request, cat_id: str, ids: str = Form(...)):
     """Apaga itens escolhidos. `ids` vem separado por \\n (nome de arquivo
     pode conter vírgula)."""
     _require_admin(request)
@@ -7274,7 +7355,7 @@ async def api_storage_delete(request: Request, cat_id: str, ids: str = Form(...)
     return res
 
 @app.post("/api/storage/{cat_id}/clear")
-async def api_storage_clear(request: Request, cat_id: str):
+def api_storage_clear(request: Request, cat_id: str):
     """Esvazia uma categoria inteira — oferecido só para as regeneráveis."""
     _require_admin(request)
     cfg = storage.CATEGORIAS.get(cat_id)
@@ -7374,7 +7455,7 @@ def _configure_subscriptions() -> None:
     )
 
 @app.get("/api/subscriptions")
-async def api_subscriptions(request: Request):
+def api_subscriptions(request: Request):
     """Assinaturas são ferramenta de administração: baixam sozinhas para o
     acervo e usam a sessão logada do ego-lite. Só o admin."""
     _require_admin(request)
@@ -7383,7 +7464,7 @@ async def api_subscriptions(request: Request):
             "poller_running": True}
 
 @app.post("/api/subscriptions")
-async def api_subscriptions_add(request: Request,
+def api_subscriptions_add(request: Request,
                                 platform: str = Form(...),
                                 target: str = Form(...),
                                 label: str = Form(""),
@@ -7410,7 +7491,7 @@ async def api_subscriptions_add(request: Request,
         raise HTTPException(400, str(e))
 
 @app.post("/api/subscriptions/{sub_id}")
-async def api_subscriptions_update(request: Request, sub_id: str,
+def api_subscriptions_update(request: Request, sub_id: str,
                                    label: str = Form(None),
                                    auto_transcribe: str = Form(None),
                                    model: str = Form(None),
@@ -7441,14 +7522,14 @@ async def api_subscriptions_update(request: Request, sub_id: str,
         raise HTTPException(400, str(e))
 
 @app.delete("/api/subscriptions/{sub_id}")
-async def api_subscriptions_delete(request: Request, sub_id: str):
+def api_subscriptions_delete(request: Request, sub_id: str):
     _require_admin(request)
     if not subscriptions.remove_subscription(sub_id):
         raise HTTPException(404, "Assinatura não encontrada")
     return {"ok": True}
 
 @app.post("/api/subscriptions/{sub_id}/download-latest")
-async def api_subscriptions_download_latest(request: Request, sub_id: str,
+def api_subscriptions_download_latest(request: Request, sub_id: str,
                                             quantidade: int = Form(5)):
     """Baixa agora os N mais recentes do canal, sem esperar sair novidade."""
     _require_admin(request)
@@ -7461,7 +7542,7 @@ async def api_subscriptions_download_latest(request: Request, sub_id: str,
     return {"ok": True, "message": f"Buscando os {quantidade} mais recentes…"}
 
 @app.post("/api/subscriptions/{sub_id}/check")
-async def api_subscriptions_check(request: Request, sub_id: str):
+def api_subscriptions_check(request: Request, sub_id: str):
     """Checa agora, sem esperar o intervalo. Roda em thread: a coleta pode
     demorar (abre o navegador nas redes sociais) e não pode travar o request."""
     _require_admin(request)
@@ -7717,25 +7798,7 @@ def _car_asset_response(path: str) -> FileResponse:
 
 async def _car_save_upload(upload, dest_path: str, cap: int) -> int:
     """Grava o upload em streaming, com teto (mesmo padrão de /api/transcribe)."""
-    size = 0
-    try:
-        with open(dest_path, "wb") as f:
-            while True:
-                chunk = await upload.read(UPLOAD_CHUNK)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > cap:
-                    raise HTTPException(413, f"Arquivo excede o limite de {cap // (1024 * 1024)} MB")
-                f.write(chunk)
-    except HTTPException:
-        _safe_remove(dest_path)
-        raise
-    except Exception as e:  # noqa: BLE001
-        _safe_remove(dest_path)
-        _log_interno("carousel-upload", e)
-        raise HTTPException(500, "Erro ao salvar o upload. Detalhes no log do servidor.")
-    return size
+    return await _gravar_upload(upload, dest_path, cap, "carousel-upload")
 
 
 def _car_ext(upload, allowed) -> str:
@@ -7872,7 +7935,7 @@ async def api_carousel_ai_status():
 
 
 @_car_router.get("")
-async def api_carousel_list(request: Request):
+def api_carousel_list(request: Request):
     role = _role_of(request)
     itens = carousel_store.list_summaries(owner=None if role == auth.ROLE_ADMIN else role)
     for it in itens:
@@ -7930,20 +7993,22 @@ async def api_carousel_create(
     name, handle = name.strip()[:100], handle.strip()[:60]
     # Quem assina: a identidade escolhida (do próprio papel). Sem ela, nome/@ soltos (cliente
     # antigo) viram/encontram uma identidade; sem nada, vale a padrão.
-    identity_id = identity_id.strip()
-    if identity_id:
-        ident = carousel_identities.get(identity_id)
-        if not ident or ident.get("owner") != role:
-            raise HTTPException(400, "Identidade inválida.")
-    elif name:
-        try:
-            achada = next((i for i in carousel_identities.list_for(role)
-                           if i["name"] == name and i["handle"] == carousel_identities.clean_handle(handle)), None)
-            identity_id = (achada or carousel_identities.create(role, name, handle))["id"]
-        except carousel_identities.IdentityError as e:
-            raise HTTPException(400, str(e))
-    else:
-        identity_id = carousel_identities.ensure_default(role)["id"]
+    def _identidade(escolhida: str) -> str:
+        # identidades ficam em JSON no disco: numa thread (rodada 19)
+        if escolhida:
+            ident = carousel_identities.get(escolhida)
+            if not ident or ident.get("owner") != role:
+                raise HTTPException(400, "Identidade inválida.")
+            return escolhida
+        if name:
+            try:
+                achada = next((i for i in carousel_identities.list_for(role)
+                               if i["name"] == name and i["handle"] == carousel_identities.clean_handle(handle)), None)
+                return (achada or carousel_identities.create(role, name, handle))["id"]
+            except carousel_identities.IdentityError as e:
+                raise HTTPException(400, str(e))
+        return carousel_identities.ensure_default(role)["id"]
+    identity_id = await run_in_threadpool(_identidade, identity_id.strip())
     reel_url = reel_url.strip()
     if reel_url:
         # SSRF + esquema (400). No pool de rede: resolve DNS, e no laço de eventos um host lento
@@ -7951,14 +8016,20 @@ async def api_carousel_create(
         reel_url = await _em_thread_de_rede(request, _validate_media_url, reel_url)
     transcript_from = transcript_from.strip()
     if transcript_from:
-        try:
-            _safe_filename(transcript_from)
-            _require_file_access(transcript_from, request)   # equipe: só transcrição pública
-            _carousel_load_transcript(transcript_from)
-        except HTTPException:
-            raise HTTPException(400, "Transcrição não encontrada na biblioteca.")
-        except ValueError as e:
-            raise HTTPException(400, str(e))
+        eh_admin = role == auth.ROLE_ADMIN   # request.state lido aqui, antes da thread
+
+        def _conferir_transcricao():
+            # catálogos e o arquivo da transcrição: disco, numa thread (rodada 19)
+            try:
+                _safe_filename(transcript_from)
+                if not eh_admin:
+                    _exigir_visivel_para_equipe(transcript_from)   # equipe: só transcrição pública
+                _carousel_load_transcript(transcript_from)
+            except HTTPException:
+                raise HTTPException(400, "Transcrição não encontrada na biblioteca.")
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+        await run_in_threadpool(_conferir_transcricao)
     fotos = [p for p in (photos or []) if _car_has(p)]
     if len(fotos) > _CAR_MAX_PHOTOS:
         raise HTTPException(400, f"No máximo {_CAR_MAX_PHOTOS} fotos.")
@@ -7983,11 +8054,11 @@ async def api_carousel_create(
         for i, up in enumerate(fotos, 1):
             raw = os.path.join(tmp, f"photo-{i:02d}.raw")
             await _car_save_upload(up, raw, _CAR_MAX_IMAGE_BYTES)
-            photo_paths.append(_car_finalize_image(raw))
+            photo_paths.append(await run_in_threadpool(_car_finalize_image, raw))
         if _car_has(avatar):
             raw = os.path.join(tmp, "avatar.raw")
             await _car_save_upload(avatar, raw, _CAR_MAX_IMAGE_BYTES)
-            avatar_path = _car_finalize_image(raw)
+            avatar_path = await run_in_threadpool(_car_finalize_image, raw)
         req = carousel_source.CreateRequest(
             reel_url=reel_url, text=text, video_path=video_path, audio_path=audio_path,
             photo_paths=photo_paths, avatar_path=avatar_path, name=name, handle=handle,
@@ -8029,24 +8100,24 @@ def _car_finalize_image(raw_path: str) -> str:
 
 # ── job ────────────────────────────────────────────────────────
 @_car_router.get("/job/{job_id}")
-async def api_carousel_job(job_id: str, request: Request):
+def api_carousel_job(job_id: str, request: Request):
     return _car_job_view(_car_job_check(job_id, request))
 
 
 @_car_router.post("/job/{job_id}/cancel")
-async def api_carousel_job_cancel(job_id: str, request: Request):
+def api_carousel_job_cancel(job_id: str, request: Request):
     _car_job_check(job_id, request)
     return {"ok": bool(carousel_jobs.cancel(job_id))}
 
 
 # ── CRUD ───────────────────────────────────────────────────────
 @_car_router.get("/{cid}")
-async def api_carousel_get(cid: str):
+def api_carousel_get(cid: str):
     return _car_with_identity(_car_doc(cid))
 
 
 @_car_router.put("/{cid}")
-async def api_carousel_put(cid: str, payload: CarouselUpdate):
+def api_carousel_put(cid: str, payload: CarouselUpdate):
     doc = _car_doc(cid)
     if payload.identity_id is not None:
         ident = carousel_identities.get(payload.identity_id)
@@ -8066,7 +8137,7 @@ async def api_carousel_put(cid: str, payload: CarouselUpdate):
 
 
 @_car_router.delete("/{cid}")
-async def api_carousel_delete(cid: str):
+def api_carousel_delete(cid: str):
     """Vai para a lixeira (o toast oferece Desfazer; some de vez em 7 dias)."""
     doc = _car_doc(cid)
     if doc.get("status") in carousel_store.STALE_STATUSES:
@@ -8076,13 +8147,13 @@ async def api_carousel_delete(cid: str):
 
 
 @_car_router.post("/{cid}/restore")
-async def api_carousel_restore(cid: str):
+def api_carousel_restore(cid: str):
     carousel_store.restore(cid)
     return {"ok": True}
 
 
 @_car_router.post("/{cid}/duplicate")
-async def api_carousel_duplicate(cid: str, request: Request):
+def api_carousel_duplicate(cid: str, request: Request):
     _car_doc(cid)
     try:
         return {"id": carousel_store.duplicate(cid, owner=_role_of(request))}
@@ -8100,7 +8171,7 @@ def _car_read_input(cid: str, nome: str) -> str:
 
 
 @_car_router.get("/{cid}/fonte")
-async def api_carousel_fonte(cid: str):
+def api_carousel_fonte(cid: str):
     """Aba Fonte do editor (não aparece no link compartilhado)."""
     doc = _car_doc(cid)
     src = dict(doc.get("source") or {})
@@ -8138,7 +8209,7 @@ _CAR_ASSET_KINDS = (("frame-", "frame"), ("up-", "upload"), ("ai-", "ai"), ("ava
 
 
 @_car_router.get("/{cid}/assets")
-async def api_carousel_assets(cid: str):
+def api_carousel_assets(cid: str):
     _car_doc(cid)
     out = []
     for nome in carousel_store.list_assets(cid):
@@ -8172,7 +8243,7 @@ async def api_carousel_asset_upload(cid: str, file: UploadFile = File(...),
 
 
 @_car_router.get("/{cid}/assets/{name}")
-async def api_carousel_asset(cid: str, name: str):
+def api_carousel_asset(cid: str, name: str):
     _car_doc(cid)
     return _car_asset_response(_car_asset_file(cid, name))
 
@@ -8192,16 +8263,14 @@ def _car_video_of(cid: str):
 
 _CAR_MAX_FRAMES_JOBS = 2        # extrações de quadros (ffmpeg) ao mesmo tempo, por papel
 _car_frames_owner: dict = {}
+# a rota é `def` (roda numa thread): contar os que rodam e registrar o novo num passo só
+_car_frames_lock = threading.Lock()
 
 
 @_car_router.post("/{cid}/frames", status_code=202)
-async def api_carousel_frames(cid: str, body: _CarFramesBody | None = None):
+def api_carousel_frames(cid: str, body: _CarFramesBody | None = None):
     doc = _car_doc(cid)
     dono = carousel_store.owner_of(doc)
-    rodando = sum(1 for jid, r in list(_car_frames_owner.items())
-                  if r == dono and (carousel_jobs.get(jid) or {}).get("status") == "running")
-    if rodando >= _CAR_MAX_FRAMES_JOBS:
-        raise HTTPException(429, "Já há quadros sendo extraídos. Espere terminar.")
     video = _car_video_of(cid)
     if not video:
         raise HTTPException(400, "Este carrossel não tem vídeo para extrair quadros.")
@@ -8240,8 +8309,13 @@ async def api_carousel_frames(cid: str, body: _CarFramesBody | None = None):
         carousel_store.patch_server(cid, fn)
         return {"carousel_id": cid, "frames": nomes}
 
-    jid = carousel_jobs.start("frames", _target, carousel_id=cid)
-    _car_frames_owner[jid] = dono
+    with _car_frames_lock:
+        rodando = sum(1 for jid, r in list(_car_frames_owner.items())
+                      if r == dono and (carousel_jobs.get(jid) or {}).get("status") == "running")
+        if rodando >= _CAR_MAX_FRAMES_JOBS:
+            raise HTTPException(429, "Já há quadros sendo extraídos. Espere terminar.")
+        jid = carousel_jobs.start("frames", _target, carousel_id=cid)
+        _car_frames_owner[jid] = dono
     return {"job_id": jid}
 
 
@@ -8255,7 +8329,7 @@ class _CarBusy(Exception):
 
 
 @_car_router.post("/{cid}/images/generate", status_code=202)
-async def api_carousel_images_generate(cid: str, request: Request, body: _CarImagesBody | None = None):
+def api_carousel_images_generate(cid: str, request: Request, body: _CarImagesBody | None = None):
     _car_doc(cid)
     role = _role_of(request)
     provider = carousel_ai.image("Gerar imagem no editor", role, cid)
@@ -8466,7 +8540,7 @@ class _CarShareBody(BaseModel):
 
 
 @_car_router.post("/{cid}/share")
-async def api_carousel_share(cid: str, body: _CarShareBody):
+def api_carousel_share(cid: str, body: _CarShareBody):
     _car_doc(cid)
     try:
         r = carousel_store.share_enable(cid, body.enabled)
@@ -8484,12 +8558,12 @@ def _car_shared(token: str) -> dict:
 
 
 @_car_share_router.get("/{token}")
-async def api_carousel_share_get(token: str):
+def api_carousel_share_get(token: str):
     return _car_public_view(_car_shared(token))
 
 
 @_car_share_router.post("/{token}/copy")
-async def api_carousel_share_copy(token: str, request: Request):
+def api_carousel_share_copy(token: str, request: Request):
     """"Duplicar para mim": a cópia é de quem clicou e assina com a identidade
     padrão dele (a do dono original é de outro papel)."""
     role = _role_of(request)
@@ -8506,7 +8580,7 @@ async def api_carousel_share_copy(token: str, request: Request):
 
 
 @_car_share_router.get("/{token}/assets/{name}")
-async def api_carousel_share_asset(token: str, name: str):
+def api_carousel_share_asset(token: str, name: str):
     doc = _car_shared(token)
     usados = {s.get("image") for s in doc.get("slides") or [] if isinstance(s, dict)}
     usados |= {(doc.get(k) or {}).get("avatar") for k in ("collab", "identity") if isinstance(doc.get(k), dict)}
@@ -8564,18 +8638,18 @@ def _car_ident_call(fn, *a, **kw):
 
 
 @_car_ident_router.get("")
-async def api_carousel_identities(request: Request, owner: str = ""):
+def api_carousel_identities(request: Request, owner: str = ""):
     return carousel_identities.list_for(_car_ident_owner(request, owner))
 
 
 @_car_ident_router.post("")
-async def api_carousel_identity_create(body: _CarIdentBody, request: Request, owner: str = ""):
+def api_carousel_identity_create(body: _CarIdentBody, request: Request, owner: str = ""):
     return _car_ident_call(carousel_identities.create, _car_ident_owner(request, owner),
                            body.name, body.handle, body.is_default)
 
 
 @_car_ident_router.patch("/{iid}")
-async def api_carousel_identity_patch(iid: str, body: _CarIdentPatch, request: Request,
+def api_carousel_identity_patch(iid: str, body: _CarIdentPatch, request: Request,
                                       owner: str = ""):
     return _car_ident_call(carousel_identities.update, _car_ident_owner(request, owner), iid,
                            name=body.name, handle=body.handle, is_default=body.is_default)
@@ -8736,7 +8810,11 @@ def _vs_owner_filter(role: str):
 
 
 def _vs_video_or_404(vid: int, request: Request) -> dict:
-    role = _role_of(request)
+    return _vs_video_do_papel(vid, _role_of(request))
+
+
+def _vs_video_do_papel(vid: int, role: str) -> dict:
+    """O vídeo, se `role` pode vê-lo (SQLite). Nas rotas async: papel lido no laço, isto na thread."""
     v = videos_repo.get_video(vid)
     if v is None or (role != auth.ROLE_ADMIN and v["owner"] != role):
         raise HTTPException(404, "Vídeo não encontrado.")
@@ -8744,7 +8822,11 @@ def _vs_video_or_404(vid: int, request: Request) -> dict:
 
 
 def _vs_collection_or_404(col_id: int, request: Request) -> None:
-    if videos_repo.collection_owner(col_id) != _role_of(request):
+    _vs_colecao_do_papel(col_id, _role_of(request))
+
+
+def _vs_colecao_do_papel(col_id: int, role: str) -> None:
+    if videos_repo.collection_owner(col_id) != role:
         raise HTTPException(404, "Coleção não encontrada.")
 
 
@@ -9007,22 +9089,24 @@ async def api_vs_batch(body: VSBatch, request: Request):
     transcrito, lido pela IA e categorizado na sua vez. Opcionalmente todos
     (inclusive os que já estavam na biblioteca) entram numa coleção."""
     role = _role_of(request)
-    # coleção primeiro: erro aqui não pode deixar metade dos links na fila
-    col_id = None
-    if body.new_collection and body.new_collection.strip():
-        nome = body.new_collection.strip()
-        existente = next((c for c in videos_repo.list_collections(role)
-                          if c["name"].lower() == nome.lower()), None)
-        if existente:
-            col_id = existente["id"]
-        else:
+
+    def _colecao() -> "int | None":
+        # coleção primeiro: erro aqui não pode deixar metade dos links na fila (SQLite: numa thread)
+        if body.new_collection and body.new_collection.strip():
+            nome = body.new_collection.strip()
+            existente = next((c for c in videos_repo.list_collections(role)
+                              if c["name"].lower() == nome.lower()), None)
+            if existente:
+                return existente["id"]
             try:
-                col_id = videos_repo.create_collection(role, nome)["id"]
+                return videos_repo.create_collection(role, nome)["id"]
             except videos_repo.Invalid as e:
                 _vs_invalid(e)
-    elif body.collection_id is not None:
-        _vs_collection_or_404(body.collection_id, request)
-        col_id = body.collection_id
+        elif body.collection_id is not None:
+            _vs_colecao_do_papel(body.collection_id, role)
+            return body.collection_id
+        return None
+    col_id = await run_in_threadpool(_colecao)
 
     vistos: dict = {}
     pedidos = []
@@ -9076,11 +9160,14 @@ async def api_vs_batch(body: VSBatch, request: Request):
     await _vs_na_fila(_enfileirar)
 
     if col_id is not None:
-        for it in pedidos:
-            if it.get("video_id"):
-                videos_repo.set_in_collection(col_id, it["video_id"], True)
-                if it["status"] == "duplicate":      # já pronto: o .md passa a citar a coleção
-                    await run_in_threadpool(_vs_sync_md, it["video_id"])
+        def _na_colecao():
+            # até 50 UPDATEs e .md no disco: numa thread (rodada 19)
+            for it in pedidos:
+                if it.get("video_id"):
+                    videos_repo.set_in_collection(col_id, it["video_id"], True)
+                    if it["status"] == "duplicate":      # já pronto: o .md passa a citar a coleção
+                        _vs_sync_md(it["video_id"])
+        await run_in_threadpool(_na_colecao)
     await _vs_despachar(role)
     for it in pedidos:
         it.pop("key", None)
@@ -9099,17 +9186,23 @@ async def api_vs_bulk(body: VSBulk, request: Request):
     campos = body.patch.model_dump(exclude_unset=True) if body.patch else {}
     if body.action == "patch" and not campos:
         raise HTTPException(400, "Nada para mudar.")
-    if body.action in ("add_to_collection", "remove_from_collection"):
-        if body.collection_id is None:
-            raise HTTPException(400, "Escolha a coleção.")
-        _vs_collection_or_404(body.collection_id, request)
+    role = _role_of(request)
+    if body.action in ("add_to_collection", "remove_from_collection") and body.collection_id is None:
+        raise HTTPException(400, "Escolha a coleção.")
+    cid = None
     if body.action == "patch" and "category_id" in campos and campos["category_id"] not in ("", None):
         try:
             cid = int(campos["category_id"])
         except (TypeError, ValueError):
             raise HTTPException(400, "Categoria inválida.") from None
-        if videos_repo.get_category(cid) is None:
+
+    def _conferir():
+        # coleção e categoria no SQLite: numa thread, na mesma ordem de antes (rodada 19)
+        if body.action in ("add_to_collection", "remove_from_collection"):
+            _vs_colecao_do_papel(body.collection_id, role)
+        if cid is not None and videos_repo.get_category(cid) is None:
             raise HTTPException(400, "Categoria não encontrada.")
+    await run_in_threadpool(_conferir)
 
     def _fazer() -> tuple[list, list, set]:
         feitos, falhas, md, donos = [], [], set(), set()
@@ -9187,7 +9280,7 @@ async def api_vs_labels_normalize(request: Request, apply: bool = False):
 
 
 @_vs_router.get("/jobs/{job_id}")
-async def api_vs_job(job_id: str, request: Request):
+def api_vs_job(job_id: str, request: Request):
     role = _role_of(request)
     j = carousel_jobs.get(job_id)
     if not j or (role != auth.ROLE_ADMIN and _vs_job_owner.get(job_id) != role) \
@@ -9198,7 +9291,7 @@ async def api_vs_job(job_id: str, request: Request):
 
 
 @_vs_router.post("/jobs/{job_id}/cancel")
-async def api_vs_job_cancel(job_id: str, request: Request):
+def api_vs_job_cancel(job_id: str, request: Request):
     role = _role_of(request)
     j = carousel_jobs.get(job_id)
     if not j or (role != auth.ROLE_ADMIN and _vs_job_owner.get(job_id) != role) \
@@ -9217,7 +9310,7 @@ async def api_vs_library_md(request: Request):
 
 # ── categorias (leitura: todos; escrita: admin) ────────────────
 @_vs_router.post("/categories")
-async def api_vs_cat_create(body: VSCategory, request: Request):
+def api_vs_cat_create(body: VSCategory, request: Request):
     _require_admin(request)
     try:
         return videos_repo.create_category(body.name, body.description, body.hue)
@@ -9226,7 +9319,7 @@ async def api_vs_cat_create(body: VSCategory, request: Request):
 
 
 @_vs_router.patch("/categories/{cat_id}")
-async def api_vs_cat_update(cat_id: int, body: VSCategoryPatch, request: Request):
+def api_vs_cat_update(cat_id: int, body: VSCategoryPatch, request: Request):
     _require_admin(request)
     try:
         cat = videos_repo.update_category(cat_id, body.name, body.description, body.hue)
@@ -9235,24 +9328,24 @@ async def api_vs_cat_update(cat_id: int, body: VSCategoryPatch, request: Request
     except videos_repo.Invalid as e:
         _vs_invalid(e)
     if body.name is not None:
-        await run_in_threadpool(videos_md.sync_all)     # {category} pode estar no caminho
+        videos_md.sync_all()     # {category} pode estar no caminho
     return cat
 
 
 @_vs_router.delete("/categories/{cat_id}")
-async def api_vs_cat_delete(cat_id: int, request: Request):
+def api_vs_cat_delete(cat_id: int, request: Request):
     _require_admin(request)
     try:
         out = videos_repo.delete_category(cat_id)
     except videos_repo.NotFound:
         raise HTTPException(404, "Categoria não encontrada.") from None
     for vid in out["video_ids"]:
-        await run_in_threadpool(_vs_sync_md, vid)
+        _vs_sync_md(vid)
     return out
 
 
 @_vs_router.post("/categories/restore")
-async def api_vs_cat_restore(body: VSCategoryRestore, request: Request):
+def api_vs_cat_restore(body: VSCategoryRestore, request: Request):
     _require_admin(request)
     try:
         cat = videos_repo.restore_category(body.category, body.video_ids)
@@ -9260,13 +9353,13 @@ async def api_vs_cat_restore(body: VSCategoryRestore, request: Request):
         _vs_invalid(e)
     for vid in body.video_ids:
         if str(vid).isdigit():
-            await run_in_threadpool(_vs_sync_md, int(vid))
+            _vs_sync_md(int(vid))
     return cat
 
 
 # ── coleções (por papel) ───────────────────────────────────────
 @_vs_router.post("/collections")
-async def api_vs_col_create(body: VSCollection, request: Request):
+def api_vs_col_create(body: VSCollection, request: Request):
     try:
         return videos_repo.create_collection(_role_of(request), body.name)
     except videos_repo.Invalid as e:
@@ -9274,7 +9367,7 @@ async def api_vs_col_create(body: VSCollection, request: Request):
 
 
 @_vs_router.patch("/collections/{col_id}")
-async def api_vs_col_rename(col_id: int, body: VSCollection, request: Request):
+def api_vs_col_rename(col_id: int, body: VSCollection, request: Request):
     _vs_collection_or_404(col_id, request)
     try:
         videos_repo.rename_collection(col_id, body.name)
@@ -9284,46 +9377,46 @@ async def api_vs_col_rename(col_id: int, body: VSCollection, request: Request):
 
 
 @_vs_router.delete("/collections/{col_id}")
-async def api_vs_col_delete(col_id: int, request: Request):
+def api_vs_col_delete(col_id: int, request: Request):
     _vs_collection_or_404(col_id, request)
     membros = next((c["video_ids"] for c in videos_repo.list_collections(_role_of(request))
                     if c["id"] == col_id), [])
     videos_repo.delete_collection(col_id)
     for vid in membros:              # o .md desses vídeos ainda citava a coleção apagada
-        await run_in_threadpool(_vs_sync_md, vid)
+        _vs_sync_md(vid)
     return {"ok": True}
 
 
 @_vs_router.put("/collections/{col_id}/videos/{vid}")
-async def api_vs_col_add(col_id: int, vid: int, request: Request):
+def api_vs_col_add(col_id: int, vid: int, request: Request):
     _vs_collection_or_404(col_id, request)
     _vs_video_or_404(vid, request)
     videos_repo.set_in_collection(col_id, vid, True)
-    await run_in_threadpool(_vs_sync_md, vid)
+    _vs_sync_md(vid)
     return {"ok": True}
 
 
 @_vs_router.delete("/collections/{col_id}/videos/{vid}")
-async def api_vs_col_remove(col_id: int, vid: int, request: Request):
+def api_vs_col_remove(col_id: int, vid: int, request: Request):
     _vs_collection_or_404(col_id, request)
     _vs_video_or_404(vid, request)
     videos_repo.set_in_collection(col_id, vid, False)
-    await run_in_threadpool(_vs_sync_md, vid)
+    _vs_sync_md(vid)
     return {"ok": True}
 
 
 # ── configurações do módulo (admin) ────────────────────────────
 @_vs_router.get("/settings")
-async def api_vs_settings(request: Request):
+def api_vs_settings(request: Request):
     _require_admin(request)
     settings = videos_repo.get_settings()
-    arvore = await run_in_threadpool(videos_md.file_tree, None)
+    arvore = videos_md.file_tree(None)
     return {"settings": settings, "storage_root": videos_md.storage_root(settings),
             "files": arvore["files"], "ai": _vs_ai_status()}
 
 
 @_vs_router.put("/settings")
-async def api_vs_settings_save(body: VSSettings, request: Request):
+def api_vs_settings_save(body: VSSettings, request: Request):
     _require_admin(request)
     antes = videos_repo.get_settings()
     raiz_antiga = videos_md.storage_root(antes)
@@ -9345,15 +9438,15 @@ async def api_vs_settings_save(body: VSSettings, request: Request):
                      or novo["file_pattern"] != antes["file_pattern"])
     movidos = 0
     if mudou_caminho:
-        movidos = await run_in_threadpool(videos_md.sync_all, novo, raiz_antiga)
+        movidos = videos_md.sync_all(novo, raiz_antiga)
     return {"settings": novo, "storage_root": videos_md.storage_root(novo), "rewritten": movidos}
 
 
 # ── um vídeo ───────────────────────────────────────────────────
 @_vs_router.get("/{vid}")
-async def api_vs_get(vid: int, request: Request):
+def api_vs_get(vid: int, request: Request):
     v = _vs_video_or_404(vid, request)
-    out = await run_in_threadpool(videos_md.render, vid)
+    out = videos_md.render(vid)
     v["markdown"] = out[0] if out else ""
     v["md_rel"] = out[2] if out else ""
     v.pop("video_file", None)
@@ -9362,7 +9455,7 @@ async def api_vs_get(vid: int, request: Request):
 
 
 @_vs_router.patch("/{vid}")
-async def api_vs_patch(vid: int, body: VSPatch, request: Request):
+def api_vs_patch(vid: int, body: VSPatch, request: Request):
     _vs_video_or_404(vid, request)
     try:
         videos_repo.patch_video(vid, body.model_dump(exclude_unset=True))
@@ -9372,12 +9465,12 @@ async def api_vs_patch(vid: int, body: VSPatch, request: Request):
         _vs_invalid(e)
     campos = body.model_dump(exclude_unset=True)
     if set(campos) - {"is_new"}:
-        await run_in_threadpool(_vs_sync_md, vid)
+        _vs_sync_md(vid)
     return {"ok": True}
 
 
 @_vs_router.delete("/{vid}")
-async def api_vs_delete(vid: int, request: Request):
+def api_vs_delete(vid: int, request: Request):
     v = _vs_video_or_404(vid, request)
     job = carousel_jobs.get(v.get("job_id") or "") or {}
     if v["state"] == "processing" or job.get("status") == "running":
@@ -9397,7 +9490,7 @@ async def api_vs_delete(vid: int, request: Request):
 @_vs_router.post("/{vid}/retry")
 async def api_vs_retry(vid: int, request: Request):
     """Vídeo em erro: roda o pipeline inteiro de novo (mesmo id, mesmo link)."""
-    v = _vs_video_or_404(vid, request)
+    v = await run_in_threadpool(_vs_video_do_papel, vid, _role_of(request))   # SQLite
     if v["state"] == "processing":
         raise HTTPException(409, "Este vídeo já está sendo processado.")
     if v["state"] != "error":
@@ -9416,21 +9509,24 @@ async def api_vs_retry(vid: int, request: Request):
 
 
 @_vs_router.post("/{vid}/reanalyze")
-async def api_vs_reanalyze(vid: int, request: Request):
+def api_vs_reanalyze(vid: int, request: Request):
     """Refaz só a análise pela IA (resumo, categoria, tags, texto na tela) e o .md."""
-    v = _vs_video_or_404(vid, request)
-    if v["state"] != "ready":
-        raise HTTPException(409, "O vídeo precisa estar pronto para ser analisado de novo.")
-    if v.get("job_id") and (carousel_jobs.get(v["job_id"]) or {}).get("status") == "running":
-        raise HTTPException(409, "Já há uma análise em andamento.")
-    _vs_check_cap(v["owner"])
-    jid = _vs_start_job("video-reanalyze", vid, v["owner"],
-                        lambda job: videos_pipeline.run_reanalyze(job, vid, v["owner"]))
+    # a rota é `def` (roda numa thread): dois cliques chegam em paralelo, então conferir e
+    # começar ficam sob a trava do despachante, a mesma que conta o teto (rodada 19)
+    with _vs_dispatch_lock:
+        v = _vs_video_or_404(vid, request)
+        if v["state"] != "ready":
+            raise HTTPException(409, "O vídeo precisa estar pronto para ser analisado de novo.")
+        if v.get("job_id") and (carousel_jobs.get(v["job_id"]) or {}).get("status") == "running":
+            raise HTTPException(409, "Já há uma análise em andamento.")
+        _vs_check_cap(v["owner"])
+        jid = _vs_start_job("video-reanalyze", vid, v["owner"],
+                            lambda job: videos_pipeline.run_reanalyze(job, vid, v["owner"]))
     return {"video_id": vid, "job_id": jid}
 
 
 @_vs_router.get("/{vid}/frames/{name}")
-async def api_vs_frame(vid: int, name: str, request: Request):
+def api_vs_frame(vid: int, name: str, request: Request):
     _vs_video_or_404(vid, request)
     if not re.fullmatch(r"frame-\d{2}\.jpg", name):
         raise HTTPException(404, "Frame não encontrado.")
@@ -9442,7 +9538,7 @@ async def api_vs_frame(vid: int, name: str, request: Request):
 
 
 @_vs_router.get("/{vid}/video")
-async def api_vs_video(vid: int, request: Request):
+def api_vs_video(vid: int, request: Request):
     v = _vs_video_or_404(vid, request)
     nome = videos_repo.get_video(vid).get("video_file") or ""
     if not re.fullmatch(r"video\.(mp4|mov|webm|mkv|m4v)", nome):
@@ -9454,9 +9550,9 @@ async def api_vs_video(vid: int, request: Request):
 
 
 @_vs_router.get("/{vid}/markdown")
-async def api_vs_markdown(vid: int, request: Request):
+def api_vs_markdown(vid: int, request: Request):
     _vs_video_or_404(vid, request)
-    out = await run_in_threadpool(videos_md.render, vid)
+    out = videos_md.render(vid)
     if not out:
         raise HTTPException(404, "Vídeo não encontrado.")
     texto, _abs, rel = out
@@ -9724,7 +9820,7 @@ async def api_rt_transcricoes(request: Request, q: str = Query("", max_length=20
 
 
 @_rt_router.post("")
-async def api_rt_create(body: RTCreate, request: Request):
+def api_rt_create(body: RTCreate, request: Request):
     role = _role_of(request)
     model, effort = _rt_choose_model(request, body.model, body.effort)
     _rt_ready_or_503()
@@ -9739,7 +9835,7 @@ async def api_rt_create(body: RTCreate, request: Request):
                                  "admin ou o provedor escolhido não pesquisa). Cole o texto da fonte.")
     transcricao = None
     if form["fonte"] == "transcricao":
-        transcricao = await run_in_threadpool(_rt_transcript_text, form["transcricao"], role)
+        transcricao = _rt_transcript_text(form["transcricao"], role)
         if transcricao is None:
             raise HTTPException(404, "Transcrição não encontrada.")
     texto = roteiros_service.first_message(form, web, transcricao)
@@ -9751,17 +9847,17 @@ async def api_rt_create(body: RTCreate, request: Request):
                                             model, effort, web)
         roteiros_repo.add_message(cid, "user", roteiros_service.user_content(texto), texto)
         return cid
-    cid = await run_in_threadpool(_criar)
+    cid = _criar()
     _rt_reserve(cid, _rt_owner(request))
     jid = _rt_start(cid, role, model, effort, roteiros_service.FEATURE_CRIAR)
     return {"id": cid, "job_id": jid}
 
 
 @_rt_router.get("/{cid}")
-async def api_rt_get(cid: int, request: Request):
+def api_rt_get(cid: int, request: Request):
     c = _rt_conv_or_404(cid, request)
     role = _role_of(request)
-    msgs = await run_in_threadpool(roteiros_repo.list_messages, cid)
+    msgs = roteiros_repo.list_messages(cid)
     c.pop("job_id", None)
     if role != auth.ROLE_ADMIN:
         c.pop("model", None)
@@ -9771,13 +9867,13 @@ async def api_rt_get(cid: int, request: Request):
 
 
 @_rt_router.get("/{cid}/live")
-async def api_rt_live(cid: int, request: Request):
+def api_rt_live(cid: int, request: Request):
     c = _rt_conv_or_404(cid, request)
     return {"state": c["state"], "error": c["error"], "live": _rt_live_view(cid)}
 
 
 @_rt_router.post("/{cid}/mensagens")
-async def api_rt_message(cid: int, body: RTMessage, request: Request):
+def api_rt_message(cid: int, body: RTMessage, request: Request):
     _rt_conv_or_404(cid, request)
     role = _role_of(request)
     model, effort = _rt_choose_model(request, body.model, body.effort)
@@ -9787,8 +9883,8 @@ async def api_rt_message(cid: int, body: RTMessage, request: Request):
         raise HTTPException(400, "Escreva o que você quer ajustar.")
     _rt_reserve(cid, _rt_owner(request))
     try:
-        await run_in_threadpool(roteiros_repo.add_message, cid, "user",
-                                roteiros_service.user_content(texto), texto)
+        roteiros_repo.add_message(cid, "user",
+                                  roteiros_service.user_content(texto), texto)
     except roteiros_repo.Invalid as e:
         roteiros_repo.set_state(cid, "idle")
         raise HTTPException(400, str(e)) from None
@@ -9797,13 +9893,13 @@ async def api_rt_message(cid: int, body: RTMessage, request: Request):
 
 
 @_rt_router.post("/{cid}/tentar-de-novo")
-async def api_rt_retry(cid: int, request: Request, body: "RTRetry | None" = None):
+def api_rt_retry(cid: int, request: Request, body: "RTRetry | None" = None):
     c = _rt_conv_or_404(cid, request)
     role = _role_of(request)
     body = body or RTRetry()
     model, effort = _rt_choose_model(request, body.model, body.effort)
     _rt_ready_or_503()
-    msgs = await run_in_threadpool(roteiros_repo.list_messages, cid)
+    msgs = roteiros_repo.list_messages(cid)
     if c["state"] == "running" or not msgs or msgs[-1]["role"] != "user":
         raise HTTPException(409, "Não há nada para tentar de novo neste roteiro.")
     _rt_reserve(cid, _rt_owner(request))
@@ -9813,7 +9909,7 @@ async def api_rt_retry(cid: int, request: Request, body: "RTRetry | None" = None
 
 
 @_rt_router.post("/{cid}/cancelar")
-async def api_rt_cancel(cid: int, request: Request):
+def api_rt_cancel(cid: int, request: Request):
     c = _rt_conv_or_404(cid, request)
     if c["state"] != "running" or not c.get("job_id"):
         return {"ok": False}
@@ -9821,26 +9917,26 @@ async def api_rt_cancel(cid: int, request: Request):
 
 
 @_rt_router.patch("/{cid}")
-async def api_rt_rename(cid: int, body: RTRename, request: Request):
+def api_rt_rename(cid: int, body: RTRename, request: Request):
     _rt_conv_or_404(cid, request)
-    await run_in_threadpool(roteiros_repo.rename, cid, body.title)
+    roteiros_repo.rename(cid, body.title)
     return {"ok": True}
 
 
 @_rt_router.delete("/{cid}")
-async def api_rt_delete(cid: int, request: Request):
+def api_rt_delete(cid: int, request: Request):
     c = _rt_conv_or_404(cid, request)
     if c["state"] == "running":
         raise HTTPException(409, "Cancele a geração antes de apagar este roteiro.")
-    await run_in_threadpool(roteiros_repo.delete_conversa, cid)
+    roteiros_repo.delete_conversa(cid)
     roteiros_live.drop(cid)
     return {"ok": True}
 
 
 @_rt_router.get("/{cid}/mensagens/{mid}/download")
-async def api_rt_download(cid: int, mid: int, request: Request):
+def api_rt_download(cid: int, mid: int, request: Request):
     c = _rt_conv_or_404(cid, request)
-    m = await run_in_threadpool(roteiros_repo.get_message, cid, mid)
+    m = roteiros_repo.get_message(cid, mid)
     if m is None or m["role"] != "assistant":
         raise HTTPException(404, "Mensagem não encontrada.")
     nome = re.sub(r"[^\w\- ]+", "", c["title"], flags=re.UNICODE).strip()[:60] or "roteiro"
@@ -9905,7 +10001,7 @@ async def api_rt_admin_chave_testar(body: "RTChave | None" = None):
 
 
 @_rt_admin_router.put("/config")
-async def api_rt_admin_config_save(body: RTConfig):
+def api_rt_admin_config_save(body: RTConfig):
     try:
         return {"settings": roteiros_settings.save(body.model_dump(exclude_none=True))}
     except roteiros_settings.SettingsError as e:
@@ -10479,19 +10575,21 @@ def _v1_item_for(item_id: str, request: Request) -> dict:
     file, job, task = _v1_resolve(item_id)
     return _v1_item(file, job, task, base=_v1_base(request), item_id=item_id)
 
-def _v1_created(request: Request, task_id: str, filename: str, wh_url, wh_inc,
+def _v1_created(base: str, kid, task_id: str, filename: str, wh_url, wh_inc,
                 metadata, idem_k: "str | None", fp: str, replayed: bool = False) -> JSONResponse:
-    base = _v1_base(request)
+    """Registra o job da API e monta a resposta 202. Disco (api_jobs.json, catálogos) e a trava
+    disputada pelos jobs: as rotas chamam numa thread, com `base` e `kid` (a chave de API, de
+    request.state) lidos antes, no laço (rodada 19)."""
     if not replayed:
-        _api_jobs_register(task_id, filename, task_id, getattr(request.state, "api_key_id", None),
-                           base, wh_url, wh_inc, metadata)
+        _api_jobs_register(task_id, filename, task_id, kid, base, wh_url, wh_inc, metadata)
         if idem_k:
             _v1_idem_commit(idem_k, fp, task_id)
         # Corrida: o pipeline pode ter terminado antes do registro existir (o
         # gancho do _set_task não achou o job). Idempotente pelo flag `notified`.
         if _get_task(task_id).get("status") in _TERMINAL_STATES:
             _api_job_terminal(task_id)
-    item = _v1_item_for(task_id, request)
+    file, job, task = _v1_resolve(task_id)
+    item = _v1_item(file, job, task, base=base, item_id=task_id)
     headers = {"Location": item["links"]["self"]}
     if replayed:
         headers["Idempotent-Replayed"] = "true"
@@ -10500,7 +10598,7 @@ def _v1_created(request: Request, task_id: str, filename: str, wh_url, wh_inc,
 # ── rotas ──
 @v1_router.get("/me", tags=["Conta"], summary="Testa a chave de API",
                responses=_V1_ERRORS)
-async def v1_me(request: Request):
+def v1_me(request: Request):
     """Devolve a identidade da chave usada. Serve para testar a autenticação."""
     kid = getattr(request.state, "api_key_id", None)
     nome = next((k.get("name") for k in apikeys.list_keys() if k.get("id") == kid), None)
@@ -10508,7 +10606,7 @@ async def v1_me(request: Request):
 
 @v1_router.get("/models", tags=["Conta"], summary="Modelos, idiomas e limites",
                responses=_V1_ERRORS)
-async def v1_models(request: Request):
+def v1_models(request: Request):
     return {
         "models": sorted(_VALID_MODELS),
         "tasks": sorted(_VALID_TASKS),
@@ -10555,12 +10653,15 @@ async def v1_create_transcription(
     idem_k = _v1_idem_key(request, idempotency_key)
     fp = _v1_fingerprint("upload", file.filename, getattr(file, "size", None), model, language,
                          task, folder, filter_fillers, wh_url, wh_inc, meta)
+    base, kid = _v1_base(request), getattr(request.state, "api_key_id", None)
     if idem_k:
-        existente = _v1_idem_begin(idem_k, fp)
+        # a trava do registro da API é disputada pelos jobs, e a 1ª leitura vem do disco
+        existente = await run_in_threadpool(_v1_idem_begin, idem_k, fp)
         if existente:
-            return _v1_created(request, existente, "", None, None, None, None, fp, replayed=True)
+            return await run_in_threadpool(functools.partial(
+                _v1_created, base, kid, existente, "", None, None, None, None, fp, replayed=True))
     try:
-        _v1_queue_check()
+        await run_in_threadpool(_v1_queue_check)
         res = await api_transcribe(request, BackgroundTasks(), file=file, model=model,
                                    language=language, task=task,
                                    filter_fillers="true" if filter_fillers else "false",
@@ -10568,7 +10669,8 @@ async def v1_create_transcription(
     except BaseException:
         _v1_idem_abort(idem_k)
         raise
-    return _v1_created(request, res["task_id"], res["filename"], wh_url, wh_inc, meta, idem_k, fp)
+    return await run_in_threadpool(_v1_created, base, kid, res["task_id"], res["filename"],
+                                   wh_url, wh_inc, meta, idem_k, fp)
 
 @v1_router.post("/transcriptions/from-url", status_code=202, response_model=V1Item,
                 responses=_V1_ERRORS, tags=["Transcrições"],
@@ -10590,23 +10692,30 @@ async def v1_create_from_url(
     idem_k = _v1_idem_key(request, idempotency_key)
     fp = _v1_fingerprint("url", url, body.model, language, body.task, folder,
                          body.filter_fillers, wh_url, wh_inc, meta)
+    base, kid = _v1_base(request), getattr(request.state, "api_key_id", None)
     if idem_k:
-        existente = _v1_idem_begin(idem_k, fp)
+        existente = await run_in_threadpool(_v1_idem_begin, idem_k, fp)
         if existente:
-            return _v1_created(request, existente, "", None, None, None, None, fp, replayed=True)
-    try:
+            return await run_in_threadpool(functools.partial(
+                _v1_created, base, kid, existente, "", None, None, None, None, fp, replayed=True))
+
+    def _disparar() -> dict:
+        # teto da fila, folders.json e catálogos (com fsync): numa thread (rodada 19)
         _v1_queue_check()
         _ensure_folder_tree(folder)
-        res = _kickoff_url_transcription(url, body.model, language, body.task,
-                                         body.filter_fillers, folder, visibility=VIS_PRIVATE)
+        return _kickoff_url_transcription(url, body.model, language, body.task,
+                                          body.filter_fillers, folder, visibility=VIS_PRIVATE)
+    try:
+        res = await run_in_threadpool(_disparar)
     except BaseException:
         _v1_idem_abort(idem_k)
         raise
-    return _v1_created(request, res["task_id"], res["filename"], wh_url, wh_inc, meta, idem_k, fp)
+    return await run_in_threadpool(_v1_created, base, kid, res["task_id"], res["filename"],
+                                   wh_url, wh_inc, meta, idem_k, fp)
 
 @v1_router.get("/transcriptions", response_model=V1List, responses=_V1_ERRORS,
                tags=["Transcrições"], summary="Lista transcrições")
-async def v1_list_transcriptions(
+def v1_list_transcriptions(
     request: Request,
     status: "str | None" = None,
     folder: "str | None" = None,
@@ -10667,12 +10776,12 @@ async def v1_list_transcriptions(
 
 @v1_router.get("/transcriptions/{item_id}", response_model=V1Item, responses=_V1_ERRORS,
                tags=["Transcrições"], summary="Consulta uma transcrição")
-async def v1_get_transcription(item_id: str, request: Request):
+def v1_get_transcription(item_id: str, request: Request):
     return _v1_item_for(item_id, request)
 
 @v1_router.get("/transcriptions/{item_id}/result", responses=_V1_ERRORS,
                tags=["Transcrições"], summary="Texto, texto com tempos e SRT")
-async def v1_get_result(item_id: str, request: Request):
+def v1_get_result(item_id: str, request: Request):
     file, job, task = _v1_resolve(item_id)
     item = _v1_item(file, job, task, item_id=item_id)
     if item["status"] != "done":
@@ -10684,15 +10793,15 @@ async def v1_get_result(item_id: str, request: Request):
 
 @v1_router.get("/transcriptions/{item_id}/files/{fmt}", responses=_V1_ERRORS,
                tags=["Transcrições"], summary="Baixa um arquivo (txt, srt, json, md, timestamps)")
-async def v1_get_file(item_id: str, fmt: str, request: Request):
+def v1_get_file(item_id: str, fmt: str, request: Request):
     if fmt not in _V1_FORMATS:
         raise _V1HTTPError(400, "invalid_request", f"fmt deve ser um de: {', '.join(_V1_FORMATS)}.")
     file, _job, _task = _v1_resolve(item_id)
-    return await api_download(file, fmt, request)
+    return api_download(file, fmt, request)
 
 @v1_router.post("/transcriptions/{item_id}/cancel", response_model=V1Item,
                 responses=_V1_ERRORS, tags=["Transcrições"], summary="Cancela uma transcrição em andamento")
-async def v1_cancel(item_id: str, request: Request):
+def v1_cancel(item_id: str, request: Request):
     file, job, task = _v1_resolve(item_id)
     tid = None
     if job and (task or {}).get("status") in _ACTIVE_STATES:
@@ -10701,17 +10810,17 @@ async def v1_cancel(item_id: str, request: Request):
         tid = _active_task_for(file)
     if not tid:
         raise _V1HTTPError(409, "conflict", "Esta transcrição não está em andamento.")
-    await api_cancel_transcribe(tid, request)
+    api_cancel_transcribe(tid, request)
     return _v1_item_for(item_id, request)
 
 @v1_router.delete("/transcriptions/{item_id}", responses=_V1_ERRORS,
                   tags=["Transcrições"], summary="Apaga uma transcrição")
-async def v1_delete(item_id: str, request: Request, scope: str = "both"):
+def v1_delete(item_id: str, request: Request, scope: str = "both"):
     """`scope`: both (padrão), transcription (mantém a mídia) ou media (só o original)."""
     if scope not in ("both", "transcription", "media"):
         raise _V1HTTPError(400, "invalid_request", "scope deve ser both, transcription ou media.")
     file, job, _task = _v1_resolve(item_id)
-    await api_delete(file, request, scope=scope)
+    api_delete(file, request, scope=scope)
     if scope in ("both", "transcription"):
         _api_jobs_remove_file(file)
         if job:
@@ -10719,12 +10828,12 @@ async def v1_delete(item_id: str, request: Request, scope: str = "both"):
     return {"ok": True, "id": item_id, "scope": scope}
 
 @v1_router.get("/folders", responses=_V1_ERRORS, tags=["Pastas"], summary="Lista as pastas")
-async def v1_folders(request: Request):
-    return {"data": await api_folders(request)}
+def v1_folders(request: Request):
+    return {"data": api_folders(request)}
 
 @v1_router.post("/folders", responses=_V1_ERRORS, tags=["Pastas"], summary="Cria uma pasta")
-async def v1_folders_create(body: V1FolderIn, request: Request):
-    return await api_folders_create(request, path=body.path)
+def v1_folders_create(body: V1FolderIn, request: Request):
+    return api_folders_create(request, path=body.path)
 
 @v1_router.get("/knowledge-base", responses=_V1_ERRORS, tags=["Base de conhecimento"],
                summary="Estado da base de conhecimento")
@@ -10741,7 +10850,7 @@ async def v1_kb_folder(body: V1KbFolderIn, request: Request):
 _v1_openapi_cache: dict = {}
 
 @v1_router.get("/openapi.json", include_in_schema=False)
-async def v1_openapi():
+def v1_openapi():
     if not _v1_openapi_cache:
         _v1_openapi_cache.update(get_openapi(
             title="Whisper Transcritor API", version="1.0.0",
@@ -10793,7 +10902,7 @@ def _swagger_html() -> tuple[str, str]:
 
 
 @v1_router.get("/docs", include_in_schema=False)
-async def v1_docs():
+def v1_docs():
     html, csp = _swagger_html()
     return HTMLResponse(html, headers={"Content-Security-Policy": csp,
                                        "X-Frame-Options": "DENY",
@@ -10851,7 +10960,7 @@ def _exigir_2fa_integracao(request: Request) -> None:
         raise HTTPException(409, _MSG_INTEG_PRECISA_2FA)
 
 @app.get("/api/integracoes/info")
-async def api_integracoes_info(request: Request):
+def api_integracoes_info(request: Request):
     _require_admin(request)
     return {
         "base": _v1_base(request),
@@ -10865,7 +10974,7 @@ async def api_integracoes_info(request: Request):
     }
 
 @app.get("/api/integracoes/chaves")
-async def api_integracoes_chaves(request: Request):
+def api_integracoes_chaves(request: Request):
     _require_admin(request)
     return JSONResponse(apikeys.list_keys(), headers=_NO_STORE)
 
@@ -10875,11 +10984,13 @@ async def api_integracoes_chaves_criar(request: Request, name: str = Form(...),
     """Cria a chave. O texto dela só existe nesta resposta (mostrar uma vez)."""
     _require_admin(request)
     _exigir_2fa_integracao(request)
+    quem = getattr(request.state, "usuario", None)
     try:
-        quem = getattr(request.state, "usuario", None)
-        rec, chave = apikeys.create_key(name, description,
-                                        created_by=quem.id if quem is not None else None,
-                                        created_by_label=(quem.nome or quem.email) if quem is not None else "")
+        # apikeys.json com fsync, sob a trava que o porteiro usa em todo pedido com chave: numa thread
+        rec, chave = await run_in_threadpool(
+            functools.partial(apikeys.create_key, name, description,
+                              created_by=quem.id if quem is not None else None,
+                              created_by_label=(quem.nome or quem.email) if quem is not None else ""))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     # D1, corrida: o porteiro viu a pessoa como admin no começo do pedido; se outro admin a
@@ -10888,7 +10999,7 @@ async def api_integracoes_chaves_criar(request: Request, name: str = Form(...),
     if quem is not None:
         atual = await run_in_threadpool(contas_usuarios.obter, quem.id)
         if atual is None or not atual.is_admin or not atual.ativo:
-            apikeys.revoke(rec["id"])
+            await run_in_threadpool(apikeys.revoke, rec["id"])
             raise HTTPException(403, "Você não é mais administrador: a chave não foi criada.")
     await _auditar_integracao(request, f"Criou a chave de API \u201c{rec.get('name')}\u201d "
                                        f"({rec.get('prefix')})")
@@ -10897,13 +11008,13 @@ async def api_integracoes_chaves_criar(request: Request, name: str = Form(...),
 @app.post("/api/integracoes/chaves/{kid}/revogar")
 async def api_integracoes_chaves_revogar(kid: str, request: Request):
     _require_admin(request)
-    if not apikeys.revoke(kid):
+    if not await run_in_threadpool(apikeys.revoke, kid):
         raise HTTPException(404, "Chave não encontrada.")
     await _auditar_integracao(request, f"Revogou a chave de API {apikeys.KEY_PREFIX}{kid}"[:300])
     return JSONResponse({"ok": True}, headers=_NO_STORE)
 
 @app.get("/api/integracoes/webhook")
-async def api_integracoes_webhook(request: Request):
+def api_integracoes_webhook(request: Request):
     _require_admin(request)
     return JSONResponse({**webhooks.public_config(), "insecure_local": _insecure_local_on()},
                         headers=_NO_STORE)
@@ -10923,7 +11034,8 @@ async def api_integracoes_webhook_salvar(request: Request):
             kw["include_text_default"] = str(form["include_text"]).strip().lower() == "true"
         if "public_base_url" in form:
             kw["public_base_url"] = _validar_base_publica(str(form["public_base_url"]))
-        cfg = webhooks.set_config(**kw)
+        # set_config valida a URL (resolve DNS) e grava o JSON: no pool de rede (rodada 19)
+        cfg = await _em_thread_de_rede(request, functools.partial(webhooks.set_config, **kw))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     if kw:
@@ -10936,32 +11048,33 @@ async def api_integracoes_webhook_segredo(request: Request):
     """Gera (ou rotaciona) o segredo. Aparece uma única vez, nesta resposta."""
     _require_admin(request)
     _exigir_2fa_integracao(request)
-    segredo = webhooks.rotate_secret()
+    segredo = await run_in_threadpool(webhooks.rotate_secret)      # JSON no disco, sob a trava
     await _auditar_integracao(request, "Gerou um novo segredo do webhook")
     return JSONResponse({"secret": segredo, "hint": webhooks.secret_hint(segredo),
-                         **webhooks.public_config()}, headers=_NO_STORE)
+                         **(await run_in_threadpool(webhooks.public_config))}, headers=_NO_STORE)
 
 @app.post("/api/integracoes/webhook/teste")
 async def api_integracoes_webhook_teste(request: Request):
     """Envia um `webhook.test` para a URL padrão e devolve o resultado (HTTP e tempo)."""
     _require_admin(request)
-    cfg = webhooks.get_config()
+    # config e entregas ficam em JSON sob a trava do módulo, que o envio segura: tudo numa thread
+    cfg = await run_in_threadpool(webhooks.get_config)
     if not cfg["default_url"]:
         raise HTTPException(400, "Defina a URL padrão do webhook antes de testar.")
     if not cfg["secret"]:
         raise HTTPException(409, "Gere o segredo do webhook antes de testar.")
-    did = webhooks.enqueue("webhook.test", None,
-                           {"message": "Teste de webhook do Whisper Transcritor."},
-                           cfg["default_url"], max_attempts=1)
+    did = await run_in_threadpool(functools.partial(
+        webhooks.enqueue, "webhook.test", None,
+        {"message": "Teste de webhook do Whisper Transcritor."}, cfg["default_url"], max_attempts=1))
     worker_vivo = webhooks._worker is not None and webhooks._worker.is_alive()
     if not worker_vivo:
         await asyncio.to_thread(webhooks.attempt_now, did)
     for _ in range(300):      # até ~15 s: o worker envia, a gente só espera a 1ª tentativa
-        d = webhooks.get_delivery(did)
+        d = await run_in_threadpool(webhooks.get_delivery, did)
         if d and (d["attempts"] or d["status"] != "pending"):
             break
         await asyncio.sleep(0.05)
-    d = webhooks.get_delivery(did) or {}
+    d = await run_in_threadpool(webhooks.get_delivery, did) or {}
     att = (d.get("attempts") or [{}])[-1]
     return JSONResponse({"ok": d.get("status") == "delivered", "delivery_id": did,
                          "http_status": att.get("http_status"), "ms": att.get("ms"),
@@ -10969,12 +11082,12 @@ async def api_integracoes_webhook_teste(request: Request):
                         headers=_NO_STORE)
 
 @app.get("/api/integracoes/entregas")
-async def api_integracoes_entregas(request: Request):
+def api_integracoes_entregas(request: Request):
     _require_admin(request)
     return JSONResponse(webhooks.list_deliveries(100), headers=_NO_STORE)
 
 @app.post("/api/integracoes/entregas/{delivery_id}/reenviar")
-async def api_integracoes_entregas_reenviar(delivery_id: str, request: Request):
+def api_integracoes_entregas_reenviar(delivery_id: str, request: Request):
     _require_admin(request)
     novo = webhooks.resend(delivery_id)
     if not novo:
@@ -10982,7 +11095,7 @@ async def api_integracoes_entregas_reenviar(delivery_id: str, request: Request):
     return JSONResponse({"ok": True, "id": novo}, headers=_NO_STORE)
 
 @app.get("/api/integracoes/uso")
-async def api_integracoes_uso(request: Request):
+def api_integracoes_uso(request: Request):
     """Últimas 50 chamadas feitas com chave (sem headers, query nem corpo)."""
     _require_admin(request)
     nomes = {k["id"]: k["name"] for k in apikeys.list_keys()}

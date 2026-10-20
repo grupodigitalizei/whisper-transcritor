@@ -1,6 +1,6 @@
 """Revisão volta 9: conferir e registrar em passos separados (com `await` no meio) deixava
 pedidos simultâneos furarem o teto de tarefas e a trava por arquivo."""
-import asyncio, importlib.util, os, sys, types, time, json
+import asyncio, importlib.util, io, os, sys, types, time, json
 
 import pytest
 _ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -225,6 +225,9 @@ class _UploadLento:
     def __init__(self):
         self.filename = "a.mp3"
         self.n = 0
+        # desde a rodada 19 a gravação lê `file` (o temporário do Starlette) numa thread: o
+        # pedido cede a vez no await dessa thread, entre reservar a vaga e registrar a tarefa
+        self.file = io.BytesIO(b"x")
 
     async def read(self, _k):
         await asyncio.sleep(0.05)
