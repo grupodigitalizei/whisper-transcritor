@@ -217,6 +217,8 @@
     return shown + ' de ' + total + (total === 1 ? ' vídeo' : ' vídeos');
   }
 
+  function uniq(a) { return (a || []).filter(function (x, i, t) { return t.indexOf(x) === i; }); }
+
   function plural(n, um, varios) { return n + ' ' + (n === 1 ? um : varios); }
 
   function uniqSorted(arrs) {
@@ -300,6 +302,7 @@
     role: 'public', view: 'library', f: emptyFilters(), query: '', hits: null, searching: false,
     sort: 'saved:desc', viewMode: 'grid', groupBy: 'none', collapsed: {}, drop: null, dropQ: '',
     cardMin: 200, cols: 'auto', sel: {}, lastSel: null, order: [], bulkBusy: false,
+    lim: {}, limAssin: '', selCx: [],
     openId: null, detail: null, tab: 'transcript', newCatHue: 200,
     add: null, undo: null, settingsInfo: null
   };
@@ -325,7 +328,17 @@
 
   function isAdmin() { return S.role === 'admin'; }
   function cat(id) { return catById(S.categories, id); }
-  function videoById(id) { return S.videos.find(function (v) { return v.id === id; }) || null; }
+  // índice por id, refeito quando a lista é trocada: com "Selecionar todos" num acervo de mil
+  // vídeos, procurar um a um na lista deixava cada redesenho quadrático
+  var porId = null, porIdDe = null;
+  function videoById(id) {
+    if (porIdDe !== S.videos) {
+      porId = new Map();
+      S.videos.forEach(function (v) { porId.set(v.id, v); });
+      porIdDe = S.videos;
+    }
+    return porId.get(id) || null;
+  }
 
   async function load() {
     try {
@@ -348,9 +361,15 @@
         var d = await api('GET', '');
         var antes = {};
         S.videos.forEach(function (v) { antes[v.id] = v.state; });
-        S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
-        if (S.query.trim()) runSearch();
-        render();
+        // a cada 3 s a lista inteira volta do servidor; redesenhar mil cards sem nada novo
+        // travava a tela enquanto a fila andava
+        var mudou = JSON.stringify([d.videos, d.categories, d.collections]) !==
+                    JSON.stringify([S.videos, S.categories, S.collections]);
+        if (mudou) {
+          S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
+          if (S.query.trim()) runSearch();
+          render();
+        }
         var agora = (videoById(S.openId) || {}).state;
         if (S.openId != null && agora && antes[S.openId] !== agora) openDetail(S.openId, true);
       } catch (e) { /* tenta de novo no próximo ciclo */ }
@@ -465,7 +484,11 @@
     if (sc && sc.scrollTop !== y) sc.scrollTop = y;
   }
 
+  var maisObs = [];
   function renderSemPerderRolagem() {
+    maisObs.forEach(function (o) { o.disconnect(); });
+    maisObs = [];
+    S.selCx = [];
     renderTabs();
     renderBanner();
     var lib = S.view === 'library' || S.view === 'favorites';
@@ -577,6 +600,10 @@
     if (refs.search.value !== S.query) refs.search.value = S.query;
     // antes da barra de filtros: o "Selecionar todos (N)" dela usa a lista já filtrada
     S.visible = list.map(function (v) { return v.id; });
+    // quantos cards cada grupo já mostra: volta ao começo só quando o conjunto muda (filtro,
+    // busca, ordem, agrupamento, modo); um redesenho do poll mantém o que já foi rolado
+    var assin = [S.view, JSON.stringify(f), S.query, S.sort, S.groupBy, S.viewMode].join('|');
+    if (assin !== S.limAssin) { S.lim = {}; S.limAssin = assin; }
 
     add(refs.body, filterBar(list));
     if (S.drop) add(refs.body, h('div', { class: 'vs-scrim-click', onclick: function () { S.drop = null; render(); } }));
@@ -641,9 +668,12 @@
       if (sem === 'date') g.date = 'any'; else g[sem] = Array.isArray(f[sem]) ? [] : f[sem];
       return filterVideos(S.videos, g, S.hits, S.collections);
     };
-    var facet = function (sem, opts, test) {
-      var vs = base(sem);
-      return opts.map(function (o) { o.n = vs.filter(function (v) { return test(v, o.v); }).length; return o; })
+    // conta numa passada só: `chaves(v)` diz em quais opções o vídeo entra. Testar cada opção
+    // contra todos os vídeos era tags × vídeos (milhões de comparações) a cada redesenho
+    var facet = function (sem, opts, chaves) {
+      var vs = base(sem), cont = {};
+      vs.forEach(function (v) { (chaves(v) || []).forEach(function (k) { cont[k] = (cont[k] || 0) + 1; }); });
+      return opts.map(function (o) { o.n = cont[o.v] || 0; return o; })
         .filter(function (o) { return o.n > 0 || (Array.isArray(f[sem]) ? f[sem].indexOf(o.v) >= 0 : f[sem] === o.v); })
         .sort(function (a, b) { return ['tools', 'tags', 'authors'].indexOf(sem) < 0 ? 0 : (b.n - a.n) || a.label.localeCompare(b.label, 'pt'); });
     };
@@ -661,29 +691,29 @@
     })();
     var groups = [
       dropdown('plat', 'Plataforma', facet('platforms', Object.keys(PLAT).map(function (p) { return { v: p, label: PLAT[p] }; }),
-          function (v, p) { return v.platform === p; }),
+          function (v) { return [v.platform]; }),
         function (v) { return f.platforms.indexOf(v) >= 0; }, function (v) { tog('platforms', v); }, f.platforms.length, function () { setF({ platforms: [] }); }),
       dropdown('cat', 'Categoria', facet('categories', S.categories.map(function (c) { return { v: c.id, label: c.name, dot: hueColor(c.hue) }; })
           .concat([{ v: 'none', label: 'Sem categoria', dot: hueColor(null) }]),
-          function (v, id) { return (v.category_id == null ? 'none' : v.category_id) === id; }),
+          function (v) { return [v.category_id == null ? 'none' : v.category_id]; }),
         function (v) { return f.categories.indexOf(v) >= 0; }, function (v) { tog('categories', v); }, f.categories.length,
         function () { setF({ categories: [] }); }, true),
       dropdown('status', 'Status', facet('status', Object.keys(STATUS).map(function (k) { return { v: k, label: STATUS[k] }; }),
-          function (v, k) { return v.status === k; }),
+          function (v) { return [v.status]; }),
         function (v) { return f.status.indexOf(v) >= 0; }, function (v) { tog('status', v); }, f.status.length, function () { setF({ status: [] }); }),
       dropdown('date', 'Salvo', facet('date', [['7', 'Últimos 7 dias'], ['30', 'Últimos 30 dias'], ['90', 'Últimos 90 dias']].map(function (x) { return { v: x[0], label: x[1] }; }),
-          function (v, d) { return daysAgo(v.saved_at) <= Number(d); }),
+          function (v) { var d = daysAgo(v.saved_at); return ['7', '30', '90'].filter(function (x) { return d <= Number(x); }); }),
         function (v) { return f.date === v; }, function (v) { setF({ date: f.date === v ? 'any' : v }); }, f.date !== 'any' ? 1 : 0,
         function () { setF({ date: 'any' }); }, false, true),
       dropdown('author', 'Autor', facet('authors', uniqSorted(vids.map(function (v) { return v.author ? [v.author] : []; })).map(function (a) { return { v: a, label: a }; }),
-          function (v, a) { return v.author === a; }),
+          function (v) { return v.author ? [v.author] : []; }),
         function (v) { return f.authors.indexOf(v) >= 0; }, function (v) { tog('authors', v); }, f.authors.length,
         function () { setF({ authors: [] }); }, true),
       dropdown('tools', 'Ferramentas', facet('tools', uniqSorted(vids.map(function (v) { return v.tools; })).map(function (x) { return { v: x, label: x, group: familiaFerramenta(x) }; }),
-          function (v, x) { return (v.tools || []).indexOf(x) >= 0; }),
+          function (v) { return uniq(v.tools); }),
         function (v) { return f.tools.indexOf(v) >= 0; }, function (v) { tog('tools', v); }, f.tools.length, function () { setF({ tools: [] }); }, true),
       dropdown('tags', 'Tags da IA', facet('tags', uniqSorted(vids.map(function (v) { return v.tags; })).map(function (x) { return { v: x, label: '#' + x, group: catDaTag[x] || 'Sem categoria' }; }),
-          function (v, x) { return (v.tags || []).indexOf(x) >= 0; }),
+          function (v) { return uniq(v.tags); }),
         function (v) { return f.tags.indexOf(v) >= 0; }, function (v) { tog('tags', v); }, f.tags.length, function () { setF({ tags: [] }); }, true)
     ];
     var chips = activeChips().map(function (c) {
@@ -775,16 +805,59 @@
       h('span', { class: 'vs-pill-count', text: plural(g.items.length, 'vídeo', 'vídeos') }),
       h('span', { class: 'vs-group-hint', text: g.collapsible ? (g.open ? 'Recolher' : 'Expandir') : (g.hint || '') }));
     var ids = g.items.map(function (v) { return v.id; });
-    var nSel = ids.filter(function (id) { return S.sel[id]; }).length;
     var cx = h('input', { type: 'checkbox', class: 'vs-sel-group', 'aria-label': 'Selecionar todos de ' + g.name,
-      onclick: function (e) { e.stopPropagation(); selectMany(ids, nSel < ids.length); } });
-    cx.checked = nSel > 0 && nSel === ids.length;
-    cx.indeterminate = nSel > 0 && nSel < ids.length;
+      onclick: function (e) { e.stopPropagation(); selectMany(ids, nMarcados(ids) < ids.length); } });
+    marcarCaixa(cx, ids);
+    S.selCx.push([cx, ids]);
     var bar = h('div', { class: 'vs-group-bar' }, cx, head);
     var sec = h('section', { class: 'vs-group', 'aria-label': g.name }, bar);
     if (!g.open) return sec;
-    add(sec, S.viewMode === 'list' ? listTable(g.items) : h('div', { class: 'vs-grid', role: 'list' }, g.items.map(gridCard)));
+    if (S.viewMode === 'list') {
+      var tab = listTable(g.items);
+      add(sec, tab.wrap);
+      emPartes(g.key, g.items, tab.corpo, listRow, sec);
+    } else {
+      var grade = h('div', { class: 'vs-grid', role: 'list' });
+      add(sec, grade);
+      emPartes(g.key, g.items, grade, gridCard, sec);
+    }
     return sec;
+  }
+
+  function nMarcados(ids) { return ids.filter(function (id) { return S.sel[id]; }).length; }
+  function marcarCaixa(cx, ids) {
+    var n = nMarcados(ids);
+    cx.checked = n > 0 && n === ids.length;
+    cx.indeterminate = n > 0 && n < ids.length;
+  }
+
+  /** Põe os cards em `dest` aos poucos: PARTE de cada vez, e mais uma parte quando a rolagem
+   *  chega perto do fim (IntersectionObserver). Mil cards de uma vez eram 20 mil nós no DOM e
+   *  cada clique redesenhava tudo; sem IntersectionObserver vai tudo de uma vez. */
+  var PARTE = 120;
+  function emPartes(chave, itens, dest, fazer, depois) {
+    var feitos = 0;
+    var alvo = Math.max(PARTE, S.lim[chave] || 0);
+    var marca = null, obs = null;
+    function mais(n) {
+      var fim = Math.min(itens.length, feitos + n);
+      var frag = document.createDocumentFragment();
+      for (var i = feitos; i < fim; i++) frag.appendChild(fazer(itens[i]));
+      dest.appendChild(frag);
+      feitos = fim;
+      S.lim[chave] = feitos;
+      if (feitos >= itens.length && marca) { obs.disconnect(); marca.remove(); marca = null; }
+    }
+    if (typeof IntersectionObserver === 'undefined') { mais(itens.length); return; }
+    mais(alvo);
+    if (feitos >= itens.length) return;
+    marca = h('div', { class: 'vs-mais', 'aria-hidden': 'true' });
+    add(depois, marca);
+    obs = new IntersectionObserver(function (es) {
+      if (es.some(function (e) { return e.isIntersecting; })) mais(PARTE);
+    }, { rootMargin: '1200px 0px' });
+    obs.observe(marca);
+    maisObs.push(obs);
   }
 
   function coverImg(v) {
@@ -832,9 +905,9 @@
     }
     var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.state === 'queued' ? 'Na fila · ' + v.url : v.url);
     var marcado = !!S.sel[v.id];
-    return h('div', { role: 'listitem', class: 'vs-card-wrap' + (marcado ? ' is-sel' : '') }, selBox(v, title),
-      h('button', { type: 'button', class: 'vs-card', onclick: function (e) { cardClick(v.id, e); },
-      'aria-label': (selIds().length ? (marcado ? 'Desmarcar ' : 'Selecionar ') : 'Abrir ') + title }, cover,
+    return h('div', { role: 'listitem', class: 'vs-card-wrap' + (marcado ? ' is-sel' : ''), 'data-vid': v.id }, selBox(v, title),
+      h('button', { type: 'button', class: 'vs-card', onclick: function (e) { cardClick(v.id, e); }, 'data-title': title,
+      'aria-label': rotuloCard(marcado, title) }, cover,
       h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'min-width': '0' } },
         h('div', { class: 'vs-card-title', text: title }),
         h('div', { class: 'vs-card-meta' }, v.state === 'ready' ? catPill(v) : null, v.author ? h('span', { text: v.author }) : null),
@@ -844,11 +917,10 @@
   function listTable(items) {
     var p = S.sort.split(':'), sKey = p[0], sDir = p[1];
     var idsTab = items.map(function (v) { return v.id; });
-    var nTab = idsTab.filter(function (id) { return S.sel[id]; }).length;
     var todos = h('input', { type: 'checkbox', class: 'vs-sel-row', 'aria-label': 'Selecionar todos desta tabela',
-      onclick: function () { selectMany(idsTab, nTab < idsTab.length); } });
-    todos.checked = nTab > 0 && nTab === idsTab.length;
-    todos.indeterminate = nTab > 0 && nTab < idsTab.length;
+      onclick: function () { selectMany(idsTab, nMarcados(idsTab) < idsTab.length); } });
+    marcarCaixa(todos, idsTab);
+    S.selCx.push([todos, idsTab]);
     var head = h('div', { class: 'vs-row vs-row-head', role: 'row' }, h('div', { role: 'columnheader', style: { 'padding-left': '20px' } }, todos),
       COLS.map(function (c) {
         var on = sKey === c[0];
@@ -858,30 +930,32 @@
             S.sort = c[0] + ':' + (on ? (sDir === 'asc' ? 'desc' : 'asc') : c[2]); savePrefs(); render(); } },
             c[1], h('span', { class: 'vs-arrow', text: on ? (sDir === 'asc' ? '↑' : '↓') : '' })));
       }));
-    var rows = items.map(function (v) {
-      var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.state === 'queued' ? 'Na fila · ' + v.url : v.url);
-      return h('div', { class: 'vs-row vs-row-item' + (snippetBox(v, true) ? ' has-snip' : '') + (S.sel[v.id] ? ' is-sel' : ''),
-        role: 'row', tabindex: '0', 'aria-selected': S.sel[v.id] ? 'true' : 'false', onclick: function (e) { cardClick(v.id, e); },
-        onkeydown: function (e) { if (e.key === 'Enter') cardClick(v.id, e); else if (e.key === ' ') { e.preventDefault(); toggleSel(v.id, e); } } },
-        h('div', { role: 'cell', style: { padding: '8px 8px 8px 20px', display: 'flex', 'align-items': 'center', gap: '10px' } },
-          selBox(v, title, true), h('div', { class: 'vs-thumb-s' }, coverImg(v))),
-        h('div', { role: 'cell', style: { padding: '10px 8px', display: 'flex', 'flex-direction': 'column', gap: '4px' } },
-          h('div', { style: { display: 'flex', 'align-items': 'center', gap: '8px' } }, h('span', { class: 'vs-row-title', text: title }),
-            v.state === 'processing' ? h('span', { class: 'vs-spin', 'aria-label': 'Processando' }) : null,
-            v.state === 'queued' ? h('span', { class: 'vs-status', text: 'Na fila' }) : null,
-            v.state === 'error' ? h('span', { class: 'vs-status', style: { background: 'var(--cv-danger-bg)', color: 'var(--cv-danger)' }, text: 'Erro' }) : null,
-            v.is_new && v.state === 'ready' ? h('span', { class: 'vs-tag-new', style: { padding: '1px 8px' }, text: 'Novo' }) : null),
-          h('div', { class: 'vs-row-sub', text: [v.author, v.duration ? fmtT(v.duration) : ''].filter(Boolean).join(' · ') }),
-          snippetBox(v, true)),
-        h('div', { role: 'cell' }, v.state === 'ready' ? catPill(v) : null),
-        h('div', { role: 'cell', text: PLAT[v.platform] }),
-        // até 2 linhas (com a lista inteira no title): todas as linhas da tabela com a mesma altura
-        h('div', { role: 'cell', class: 'vs-row-tools', title: (v.tools || []).join(', '), text: (v.tools || []).join(', ') || '—' }),
-        h('div', { role: 'cell' }, v.state === 'ready' ? h('span', { class: 'vs-status vs-status-' + v.status, text: STATUS[v.status] }) : null),
-        h('div', { role: 'cell', style: { 'font-size': '12px', color: 'var(--cv-muted)', 'font-variant-numeric': 'tabular-nums' }, text: fmtDate(v.saved_at) }),
-        h('div', { role: 'cell', style: { display: 'flex', 'justify-content': 'center' } }, v.state === 'ready' ? favBtn(v, 'vs-fav-s') : null));
-    });
-    return h('div', { class: 'vs-table-wrap' }, h('div', { class: 'vs-table', role: 'table', 'aria-label': 'Vídeos' }, head, rows));
+    var tabela = h('div', { class: 'vs-table', role: 'table', 'aria-label': 'Vídeos' }, head);
+    return { wrap: h('div', { class: 'vs-table-wrap' }, tabela), corpo: tabela };
+  }
+
+  function listRow(v) {
+    var title = v.title || (v.state === 'processing' ? 'Processando link…' : v.state === 'queued' ? 'Na fila · ' + v.url : v.url);
+    return h('div', { class: 'vs-row vs-row-item' + (snippetBox(v, true) ? ' has-snip' : '') + (S.sel[v.id] ? ' is-sel' : ''),
+      role: 'row', 'data-vid': v.id, tabindex: '0', 'aria-selected': S.sel[v.id] ? 'true' : 'false', onclick: function (e) { cardClick(v.id, e); },
+      onkeydown: function (e) { if (e.key === 'Enter') cardClick(v.id, e); else if (e.key === ' ') { e.preventDefault(); toggleSel(v.id, e); } } },
+      h('div', { role: 'cell', style: { padding: '8px 8px 8px 20px', display: 'flex', 'align-items': 'center', gap: '10px' } },
+        selBox(v, title, true), h('div', { class: 'vs-thumb-s' }, coverImg(v))),
+      h('div', { role: 'cell', style: { padding: '10px 8px', display: 'flex', 'flex-direction': 'column', gap: '4px' } },
+        h('div', { style: { display: 'flex', 'align-items': 'center', gap: '8px' } }, h('span', { class: 'vs-row-title', text: title }),
+          v.state === 'processing' ? h('span', { class: 'vs-spin', 'aria-label': 'Processando' }) : null,
+          v.state === 'queued' ? h('span', { class: 'vs-status', text: 'Na fila' }) : null,
+          v.state === 'error' ? h('span', { class: 'vs-status', style: { background: 'var(--cv-danger-bg)', color: 'var(--cv-danger)' }, text: 'Erro' }) : null,
+          v.is_new && v.state === 'ready' ? h('span', { class: 'vs-tag-new', style: { padding: '1px 8px' }, text: 'Novo' }) : null),
+        h('div', { class: 'vs-row-sub', text: [v.author, v.duration ? fmtT(v.duration) : ''].filter(Boolean).join(' · ') }),
+        snippetBox(v, true)),
+      h('div', { role: 'cell' }, v.state === 'ready' ? catPill(v) : null),
+      h('div', { role: 'cell', text: PLAT[v.platform] }),
+      // até 2 linhas (com a lista inteira no title): todas as linhas da tabela com a mesma altura
+      h('div', { role: 'cell', class: 'vs-row-tools', title: (v.tools || []).join(', '), text: (v.tools || []).join(', ') || '—' }),
+      h('div', { role: 'cell' }, v.state === 'ready' ? h('span', { class: 'vs-status vs-status-' + v.status, text: STATUS[v.status] }) : null),
+      h('div', { role: 'cell', style: { 'font-size': '12px', color: 'var(--cv-muted)', 'font-variant-numeric': 'tabular-nums' }, text: fmtDate(v.saved_at) }),
+      h('div', { role: 'cell', style: { display: 'flex', 'justify-content': 'center' } }, v.state === 'ready' ? favBtn(v, 'vs-fav-s') : null));
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -912,15 +986,39 @@
     } else if (S.sel[id]) delete S.sel[id];
     else S.sel[id] = true;
     S.lastSel = id;
-    render();
+    aplicarSelecao();
   }
 
   function selectMany(ids, on) {
     ids.forEach(function (id) { if (on) S.sel[id] = true; else delete S.sel[id]; });
-    render();
+    aplicarSelecao();
   }
 
-  function clearSel() { S.sel = {}; S.lastSel = null; render(); }
+  function clearSel() { S.sel = {}; S.lastSel = null; aplicarSelecao(); }
+
+  function rotuloCard(marcado, title) {
+    return (selIds().length ? (marcado ? 'Desmarcar ' : 'Selecionar ') : 'Abrir ') + title;
+  }
+
+  /** Marcar/desmarcar muda só os cards e caixas já na tela e a barra de lote: redesenhar a
+   *  biblioteca inteira a cada clique levava meio segundo (segundos numa máquina carregada). */
+  function aplicarSelecao() {
+    var lib = S.view === 'library' || S.view === 'favorites';
+    if (!refs.body || !S.loaded || !lib) { render(); return; }
+    var algum = selIds().length > 0;
+    var els = refs.body.querySelectorAll('[data-vid]');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i], on = !!S.sel[Number(el.getAttribute('data-vid'))];
+      el.classList.toggle('is-sel', on);
+      if (el.getAttribute('role') === 'row') el.setAttribute('aria-selected', on ? 'true' : 'false');
+      var cx = el.querySelector('input.vs-sel, input.vs-sel-row');
+      if (cx) cx.checked = on;
+      var card = el.querySelector('.vs-card');
+      if (card) card.setAttribute('aria-label', (algum ? (on ? 'Desmarcar ' : 'Selecionar ') : 'Abrir ') + card.getAttribute('data-title'));
+    }
+    S.selCx.forEach(function (par) { marcarCaixa(par[0], par[1]); });
+    renderBulk();
+  }
 
   function renderBulk() {
     var bar = refs.bulk;
