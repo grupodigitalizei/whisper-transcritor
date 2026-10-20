@@ -3984,3 +3984,33 @@ def test_disparo_por_link_roda_fora_do_laco_de_eventos(monkeypatch):
     assert s == 200 and json_de(b)["task_id"] == "t4", (s, b)
     assert no_laco == [False, False, False, False]
     assert pastas and pastas[-1] is False      # a do transcribe-url (a do lote fica antes, como sempre foi)
+
+
+def test_zip_de_transcricoes_nao_entrega_privado_para_a_equipe(monkeypatch, tmp_path):
+    """Revisão volta 16: a regra da equipe no ZIP de transcrições não tinha teste — apagar
+    a conferência de visibilidade passava calado."""
+    res = tmp_path / "results"
+    res.mkdir()
+    monkeypatch.setattr(wa, "RESULTS_DIR", str(res))
+    for n in ("pub.mp4", "priv.mp4"):
+        (res / wa._result_base(n)).mkdir()
+        (res / wa._result_base(n) / (wa._result_base(n) + ".txt")).write_text("segredo" if n == "priv.mp4" else "oi")
+    catalogo = [{"file": "pub.mp4", "status": "done", "visibility": "public"},
+                {"file": "priv.mp4", "status": "done", "visibility": "private"}]
+    monkeypatch.setattr(wa, "_ler_history", lambda: [dict(e) for e in catalogo])
+    monkeypatch.setattr(wa, "_ler_media", lambda: [])
+    montados = []
+
+    async def zip_falso(montar, zip_path):
+        montados.append(zip_path)
+        raise wa.HTTPException(418, "montou")
+    monkeypatch.setattr(wa, "_zip_em_thread", zip_falso)
+    equipe = sessao("public", modulos=["transcricoes", "biblioteca"])
+    s, _h, b = _form_lote("/api/download-selected-zip",
+                          {"files": json.dumps(["pub.mp4", "priv.mp4"]), "formats": "txt"}, equipe)
+    assert s == 404 and montados == [], (s, b)
+    s, _h, b = _form_lote("/api/download-selected-zip", {"files": json.dumps(["pub.mp4"]), "formats": "txt"}, equipe)
+    assert s == 418, (s, b)                                   # o público passa
+    s, _h, b = _form_lote("/api/download-selected-zip",
+                          {"files": json.dumps(["pub.mp4", "priv.mp4"]), "formats": "txt"}, sessao("admin"))
+    assert s == 418, (s, b)                                   # o admin vê os dois

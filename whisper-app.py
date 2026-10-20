@@ -8801,9 +8801,18 @@ def _vs_check_cap(role: str) -> None:
 _VS_MAX_QUEUE = 200            # fila + processando, por papel
 _VS_BATCH_MAX = 50             # links por envio em lote
 _vs_dispatch_lock = threading.Lock()
-# conferir a vaga (_vs_room) e pôr na fila numa vez só: o lote roda numa thread e
-# poderia intercalar com outro pedido e passar do teto (revisão, volta 13)
+# conferir a vaga (_vs_room) e pôr na fila numa vez só, senão dois pedidos simultâneos
+# passavam do teto (revisão, volta 13). Quem segura a trava roda sempre numa thread
+# (_vs_na_fila): uma espera pelo SQLite ocupado não pode parar o laço de eventos (volta 16).
 _vs_fila_lock = threading.Lock()
+
+
+async def _vs_na_fila(fn, *args):
+    """Roda `fn` numa thread, com a trava da fila presa durante toda a chamada."""
+    def _com_trava():
+        with _vs_fila_lock:
+            return fn(*args)
+    return await run_in_threadpool(_com_trava)
 
 
 def _vs_start_pipeline(vid: int, url: str, owner: str) -> str:
@@ -8963,11 +8972,12 @@ async def api_vs_add(body: VSAdd, request: Request):
     if existente is not None:
         return JSONResponse({"detail": "Este vídeo já está na sua biblioteca.",
                              "video_id": existente, "duplicate": True}, status_code=409)
+    def _enfileirar() -> int:
+        if _vs_room(role) <= 0:
+            raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
+        return videos_repo.create_processing(role, url, state="queued")
     try:
-        with _vs_fila_lock:
-            if _vs_room(role) <= 0:
-                raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
-            vid = videos_repo.create_processing(role, url, state="queued")
+        vid = await _vs_na_fila(_enfileirar)
     except videos_repo.Duplicate as e:
         return JSONResponse({"detail": "Este vídeo já está na sua biblioteca.",
                              "video_id": e.video_id, "duplicate": True}, status_code=409)
@@ -9028,8 +9038,7 @@ async def api_vs_batch(body: VSBatch, request: Request):
                 it.update(status="invalid", detail=str(e))
     await run_in_threadpool(_validar, pedidos)
 
-    criados = []
-    with _vs_fila_lock:
+    def _enfileirar() -> None:
         vaga = _vs_room(role)
         for it in pedidos:
             if it["status"] != "pending":
@@ -9051,8 +9060,8 @@ async def api_vs_batch(body: VSBatch, request: Request):
                 it.update(status="invalid", detail=str(e))
                 continue
             vaga -= 1
-            criados.append(vid)
             it.update(status="queued", video_id=vid)
+    await _vs_na_fila(_enfileirar)
 
     if col_id is not None:
         for it in pedidos:
@@ -9378,10 +9387,11 @@ async def api_vs_retry(vid: int, request: Request):
         raise HTTPException(409, "Este vídeo já está sendo processado.")
     if v["state"] != "error":
         raise HTTPException(409, "Só um vídeo com erro pode ser processado de novo.")
-    with _vs_fila_lock:
+    def _enfileirar() -> None:
         if _vs_room(v["owner"]) <= 0:
             raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
         videos_repo.set_state(vid, "queued")    # volta para a fila: respeita o teto de vagas
+    await _vs_na_fila(_enfileirar)
     _vs_dispatch(v["owner"])
     nv = videos_repo.get_video(vid) or {}
     return {"video_id": vid, "job_id": nv.get("job_id") if nv.get("state") == "processing" else None,

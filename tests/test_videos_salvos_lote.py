@@ -1,6 +1,7 @@
 """Ações em lote na Biblioteca de conhecimento (POST /api/videos-salvos/bulk): recategorizar,
 status, favorito, coleção, tentar de novo e excluir vários vídeos de uma vez, com a mesma
 regra de dono das rotas de um vídeo só."""
+import asyncio
 import threading
 
 from test_videos_salvos import env, repo, req, wa  # noqa: F401  (env é autouse)
@@ -118,12 +119,18 @@ def test_vaga_conferida_e_fila_gravada_sob_a_mesma_trava(monkeypatch):
     repo.set_state(ruim, "error", error="falhou")
     monkeypatch.setattr(wa, "_vs_dispatch", lambda dono=None: None)
     eventos = []
+    no_laco = []
 
     class Trava:
         def __init__(self):
             self._t = threading.Lock()
 
         def __enter__(self):
+            try:                      # volta 16: nunca no laço de eventos (o SQLite pode esperar 10 s)
+                asyncio.get_running_loop()
+                no_laco.append(True)
+            except RuntimeError:
+                no_laco.append(False)
             self._t.acquire()
             eventos.append("pega")
             return self
@@ -160,3 +167,4 @@ def test_vaga_conferida_e_fila_gravada_sob_a_mesma_trava(monkeypatch):
     assert req("admin", "POST", "/api/videos-salvos/batch",
                {"urls": ["https://www.tiktok.com/@a/video/772"]})[0] == 200
     assert eventos == ["pega", "confere", "grava", "solta"] * 4, eventos
+    assert no_laco == [False] * 4, no_laco
