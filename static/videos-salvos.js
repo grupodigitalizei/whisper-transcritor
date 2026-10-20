@@ -970,21 +970,34 @@
   async function runBulk(ids, action, extra, feito) {
     if (!ids.length || S.bulkBusy) return;
     S.bulkBusy = true; renderBulk();
+    // o servidor aceita até BULK_MAX ids por pedido: "Selecionar todos" num acervo maior vai em blocos.
+    // Se um bloco do meio falha, os anteriores já valeram: o aviso diz quantos e a lista é relida.
+    var r = { done: [], failed: [] };
+    var erro = null;
     try {
-      // o servidor aceita até BULK_MAX ids por pedido: "Selecionar todos" num acervo maior vai em blocos
-      var r = { done: [], failed: [] };
       for (var i = 0; i < ids.length; i += BULK_MAX) {
         var parte = await api('POST', '/bulk', Object.assign({ ids: ids.slice(i, i + BULK_MAX), action: action }, extra));
         r.done = r.done.concat(parte.done || []); r.failed = r.failed.concat(parte.failed || []);
       }
+    } catch (e) {
+      erro = e;
+    }
+    try {
+      if (action === 'delete') r.done.forEach(function (id) { delete S.sel[id]; });
       var falhas = r.failed;
-      if (action === 'delete') (r.done || []).forEach(function (id) { delete S.sel[id]; });
-      var d = await api('GET', '');
-      S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
-      var msg = feito + ': ' + plural((r.done || []).length, 'vídeo', 'vídeos') + '.';
-      if (falhas.length) msg += ' ' + plural(falhas.length, 'não deu', 'não deram') + ': ' + falhas[0].detail;
-      toast(msg, falhas.length ? 'error' : 'success');
-      schedulePoll();
+      var msg;
+      if (erro) {
+        msg = r.done.length ? feito + ': ' + plural(r.done.length, 'vídeo', 'vídeos') + ' antes do erro. ' + erro.message : erro.message;
+      } else {
+        msg = feito + ': ' + plural(r.done.length, 'vídeo', 'vídeos') + '.';
+        if (falhas.length) msg += ' ' + plural(falhas.length, 'não deu', 'não deram') + ': ' + falhas[0].detail;
+      }
+      toast(msg, erro || falhas.length ? 'error' : 'success');
+      if (!erro || r.done.length) {
+        var d = await api('GET', '');
+        S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
+        schedulePoll();
+      }
     } catch (e) {
       toast(e.message, 'error');
     } finally {

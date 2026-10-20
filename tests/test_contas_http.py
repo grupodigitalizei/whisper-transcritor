@@ -3966,7 +3966,15 @@ def test_disparo_por_link_roda_fora_do_laco_de_eventos(monkeypatch):
     monkeypatch.setattr(wa, "_validate_media_url", lambda u: u)
     monkeypatch.setattr(wa, "_kickoff_url_transcription", kick)
     monkeypatch.setattr(wa, "_kickoff_download_only", kick)
-    monkeypatch.setattr(wa, "_ensure_folder_tree", lambda f: None)
+    pastas = []
+
+    def pasta(f):
+        try:
+            asyncio.get_running_loop()
+            pastas.append(True)
+        except RuntimeError:
+            pastas.append(False)
+    monkeypatch.setattr(wa, "_ensure_folder_tree", pasta)
     ck = sessao("admin")
     s, _h, b = _form_lote("/api/transcribe-batch", {"urls": "https://a.exemplo/1\nhttps://a.exemplo/2"}, ck)
     assert s == 200 and json_de(b)["submitted"] == 2, (s, b)
@@ -3975,3 +3983,4 @@ def test_disparo_por_link_roda_fora_do_laco_de_eventos(monkeypatch):
     s, _h, b = _form_lote("/api/transcribe-url", {"url": "https://a.exemplo/4"}, ck)
     assert s == 200 and json_de(b)["task_id"] == "t4", (s, b)
     assert no_laco == [False, False, False, False]
+    assert pastas and pastas[-1] is False      # a do transcribe-url (a do lote fica antes, como sempre foi)

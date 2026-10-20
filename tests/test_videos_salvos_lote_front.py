@@ -153,3 +153,37 @@ console.log(JSON.stringify({ admin: rodar('admin'), equipe: rodar('public') }));
     d = json.loads(r.stdout.strip().splitlines()[-1])
     assert "__new" in d["admin"] and "1" in d["admin"]
     assert "__new" not in d["equipe"] and "1" in d["equipe"] and "none" in d["equipe"]
+
+
+def test_bloco_do_meio_falha_e_o_aviso_conta_o_que_ja_foi_feito():
+    """Revisão volta 14: com o 2º bloco recusado, os 1000 já apagados sumiam do aviso e
+    continuavam na tela e na seleção."""
+    codigo = "var BULK_MAX = 1000;\n" + _trecho("  async function runBulk(", "\n  async function patchVideo(")
+    script = f"const CODIGO = {json.dumps(codigo)};\n" + r"""
+const vm = require('vm');
+const avisos = []; let gets = 0; let posts = 0;
+const ids = Array.from({ length: 2500 }, (_, i) => i + 1);
+const sel = {}; ids.forEach(id => { sel[id] = true; });
+const ctx = { console, JSON, Promise, Object,
+  S: { bulkBusy: false, sel, videos: ['velho'], categories: [], collections: [] },
+  api: async (m, path, body) => {
+    if (path !== '/bulk') { gets++; return { videos: ['novo'], categories: [], collections: [] }; }
+    posts++;
+    if (posts === 2) throw new Error('Muitos pedidos');
+    return { done: body.ids, failed: [] };
+  },
+  plural: (n, a, b) => n + ' ' + (n === 1 ? a : b), toast: (m, t) => avisos.push([m, t]),
+  renderBulk() {}, render() {}, schedulePoll() {} };
+vm.createContext(ctx);
+vm.runInContext(CODIGO + '\nthis.runBulk = runBulk;', ctx);
+(async () => {
+  await ctx.runBulk(ids, 'delete', {}, 'Excluídos');
+  console.log(JSON.stringify({ posts, gets, avisos, videos: ctx.S.videos, sel: Object.keys(ctx.S.sel).length, busy: ctx.S.bulkBusy }));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    r = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-2000:]
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert d["posts"] == 2 and d["gets"] == 1 and d["videos"] == ["novo"] and d["busy"] is False
+    assert d["sel"] == 1500
+    assert d["avisos"] == [["Excluídos: 1000 vídeos antes do erro. Muitos pedidos", "error"]]

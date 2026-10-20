@@ -1,6 +1,8 @@
 """Ações em lote na Biblioteca de conhecimento (POST /api/videos-salvos/bulk): recategorizar,
 status, favorito, coleção, tentar de novo e excluir vários vídeos de uma vez, com a mesma
 regra de dono das rotas de um vídeo só."""
+import threading
+
 from test_videos_salvos import env, repo, req, wa  # noqa: F401  (env é autouse)
 
 
@@ -109,25 +111,43 @@ def test_normaliza_tags_e_ferramentas_e_reaproveita_a_grafia_existente():
 
 
 def test_vaga_conferida_e_fila_gravada_sob_a_mesma_trava(monkeypatch):
-    """Revisão volta 13: o lote roda numa thread; conferir a vaga e pôr na fila sem trava
-    deixava dois pedidos simultâneos passarem do teto."""
+    """Revisão volta 13/14: o lote roda numa thread; conferir a vaga e pôr na fila em duas
+    vezes (ou sem trava) deixava dois pedidos simultâneos passarem do teto. Cada rota tem de
+    conferir e gravar dentro de UMA mesma posse da trava."""
     ruim = repo.create_processing("admin", "https://www.instagram.com/reel/LoteTrava/")
     repo.set_state(ruim, "error", error="falhou")
     monkeypatch.setattr(wa, "_vs_dispatch", lambda dono=None: None)
-    vistos = []
+    eventos = []
+
+    class Trava:
+        def __init__(self):
+            self._t = threading.Lock()
+
+        def __enter__(self):
+            self._t.acquire()
+            eventos.append("pega")
+            return self
+
+        def __exit__(self, *a):
+            eventos.append("solta")
+            self._t.release()
+
+        def locked(self):
+            return self._t.locked()
+    monkeypatch.setattr(wa, "_vs_fila_lock", Trava())
     original_room, original_set, original_criar = wa._vs_room, repo.set_state, repo.create_processing
 
     def room(dono):
-        vistos.append(("room", wa._vs_fila_lock.locked()))
+        eventos.append("confere")
         return original_room(dono)
 
     def set_state(vid, state, *a, **k):
         if state == "queued":
-            vistos.append(("fila", wa._vs_fila_lock.locked()))
+            eventos.append("grava")
         return original_set(vid, state, *a, **k)
 
     def criar(*a, **k):
-        vistos.append(("fila", wa._vs_fila_lock.locked()))
+        eventos.append("grava")
         return original_criar(*a, **k)
     monkeypatch.setattr(wa, "_vs_room", room)
     monkeypatch.setattr(repo, "set_state", set_state)
@@ -139,4 +159,4 @@ def test_vaga_conferida_e_fila_gravada_sob_a_mesma_trava(monkeypatch):
     assert req("admin", "POST", "/api/videos-salvos", {"url": "https://www.tiktok.com/@a/video/771"})[0] == 200
     assert req("admin", "POST", "/api/videos-salvos/batch",
                {"urls": ["https://www.tiktok.com/@a/video/772"]})[0] == 200
-    assert len(vistos) == 8 and all(trava for _o, trava in vistos), vistos
+    assert eventos == ["pega", "confere", "grava", "solta"] * 4, eventos
