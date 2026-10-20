@@ -8807,6 +8807,15 @@ _vs_dispatch_lock = threading.Lock()
 _vs_fila_lock = threading.Lock()
 
 
+async def _vs_despachar(owner: str, vid: "int | None" = None) -> dict:
+    """_vs_dispatch numa thread (a trava do despachante é disputada pelas threads dos jobs, e
+    ele faz SQLite) e, com `vid`, o vídeo relido depois. Nas rotas async (revisão, volta 17)."""
+    def _fazer():
+        _vs_dispatch(owner)
+        return (videos_repo.get_video(vid) or {}) if vid is not None else {}
+    return await run_in_threadpool(_fazer)
+
+
 async def _vs_na_fila(fn, *args):
     """Roda `fn` numa thread, com a trava da fila presa durante toda a chamada."""
     def _com_trava():
@@ -8964,14 +8973,18 @@ async def api_vs_add(body: VSAdd, request: Request):
         url = "https://" + url
     if videos_repo.detect_platform(url) is None:
         raise HTTPException(400, "Cole um link do Instagram, TikTok ou Facebook.")
-    try:
-        _carousel_validate_url(url)
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from None
-    existente = videos_repo.find_by_key(role, videos_repo.url_key(url))
+    def _conferir():
+        # DNS (validação do link) e SQLite numa thread, como no lote (revisão, volta 17)
+        try:
+            _carousel_validate_url(url)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        return videos_repo.find_by_key(role, videos_repo.url_key(url))
+    existente = await run_in_threadpool(_conferir)
     if existente is not None:
         return JSONResponse({"detail": "Este vídeo já está na sua biblioteca.",
                              "video_id": existente, "duplicate": True}, status_code=409)
+
     def _enfileirar() -> int:
         if _vs_room(role) <= 0:
             raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
@@ -8983,8 +8996,7 @@ async def api_vs_add(body: VSAdd, request: Request):
                              "video_id": e.video_id, "duplicate": True}, status_code=409)
     except videos_repo.Invalid as e:
         _vs_invalid(e)
-    _vs_dispatch(role)
-    v = videos_repo.get_video(vid) or {}
+    v = await _vs_despachar(role, vid)
     return {"video_id": vid, "job_id": v.get("job_id") if v.get("state") == "processing" else None,
             "queued": v.get("state") == "queued"}
 
@@ -9069,7 +9081,7 @@ async def api_vs_batch(body: VSBatch, request: Request):
                 videos_repo.set_in_collection(col_id, it["video_id"], True)
                 if it["status"] == "duplicate":      # já pronto: o .md passa a citar a coleção
                     await run_in_threadpool(_vs_sync_md, it["video_id"])
-    _vs_dispatch(role)
+    await _vs_despachar(role)
     for it in pedidos:
         it.pop("key", None)
     return {"results": pedidos, "collection_id": col_id,
@@ -9153,7 +9165,7 @@ async def api_vs_bulk(body: VSBulk, request: Request):
     # em thread: centenas de UPDATEs e .md no disco não podem parar o laço de eventos
     feitos, falhas, donos = await run_in_threadpool(_fazer)
     for dono in donos:
-        _vs_dispatch(dono)
+        await _vs_despachar(dono)
     return {"ok": True, "done": feitos, "failed": falhas}
 
 
@@ -9392,8 +9404,7 @@ async def api_vs_retry(vid: int, request: Request):
             raise HTTPException(429, f"A fila já tem {_VS_MAX_QUEUE} vídeos. Espere alguns terminarem.")
         videos_repo.set_state(vid, "queued")    # volta para a fila: respeita o teto de vagas
     await _vs_na_fila(_enfileirar)
-    _vs_dispatch(v["owner"])
-    nv = videos_repo.get_video(vid) or {}
+    nv = await _vs_despachar(v["owner"], vid)
     return {"video_id": vid, "job_id": nv.get("job_id") if nv.get("state") == "processing" else None,
             "queued": nv.get("state") == "queued"}
 
@@ -10533,7 +10544,8 @@ async def v1_create_transcription(
     cru = await request.form()
     if "webhook_url" in cru:
         webhook_url = str(cru["webhook_url"])
-    wh_url, wh_inc = _v1_webhook_plan(webhook_url, webhook_include_text)
+    # em thread: a validação resolve o DNS do host do webhook (revisão, volta 17)
+    wh_url, wh_inc = await run_in_threadpool(_v1_webhook_plan, webhook_url, webhook_include_text)
     idem_k = _v1_idem_key(request, idempotency_key)
     fp = _v1_fingerprint("upload", file.filename, getattr(file, "size", None), model, language,
                          task, folder, filter_fillers, wh_url, wh_inc, meta)
@@ -10568,7 +10580,7 @@ async def v1_create_from_url(
     url = await run_in_threadpool(_validate_media_url, body.url)
     language, folder = _v1_validate_common(body.model, body.task, body.language, body.folder)
     meta = _v1_parse_metadata(body.metadata)
-    wh_url, wh_inc = _v1_webhook_plan(body.webhook_url, body.webhook_include_text)
+    wh_url, wh_inc = await run_in_threadpool(_v1_webhook_plan, body.webhook_url, body.webhook_include_text)
     idem_k = _v1_idem_key(request, idempotency_key)
     fp = _v1_fingerprint("url", url, body.model, language, body.task, folder,
                          body.filter_fillers, wh_url, wh_inc, meta)

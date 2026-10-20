@@ -410,3 +410,29 @@ def test_guia_documenta_todas_as_rotas_v1():
         assert base in guia, f"rota sem documentação no guia: {r.path}"
     assert "hmac.compare_digest" in guia and "timingSafeEqual" in guia
     assert "wt_live_SUA_CHAVE" in guia and not __import__("re").search(r"wt_live_[0-9a-f]{8}_", guia)
+
+
+def test_dns_do_webhook_fora_do_laco(env, monkeypatch):
+    """Revisão volta 17: o host do webhook era resolvido no laço de eventos (um DNS lento
+    parava o servidor); a URL de mídia já ia para uma thread desde a volta 11."""
+    import asyncio
+    import socket
+    vistos = []
+
+    def resolver(host, *a, **k):
+        try:
+            asyncio.get_running_loop()
+            vistos.append((host, True))
+        except RuntimeError:
+            vistos.append((host, False))
+        return [(socket.AF_INET, 1, 6, "", ("93.184.216.34", 0))]
+    monkeypatch.setattr(socket, "getaddrinfo", resolver)
+    monkeypatch.setattr(wa, "YT_DLP_OK", True)
+    monkeypatch.setattr(wa, "_kickoff_url_transcription", lambda *a, **k: {"task_id": "t", "filename": "x.mp3"})
+    body = json.dumps({"url": "https://example.com/v", "model": "tiny",
+                       "webhook_url": "https://hooks.example.org/x"}).encode()
+    chamar(wa.app, "POST", "/api/v1/transcriptions/from-url",
+           headers=H(env, **{"Content-Type": "application/json"}), body=body)
+    hosts = [h for h, _ in vistos]
+    assert "hooks.example.org" in hosts, vistos
+    assert not any(v for _h, v in vistos), vistos

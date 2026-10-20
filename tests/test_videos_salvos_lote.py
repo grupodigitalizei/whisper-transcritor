@@ -168,3 +168,53 @@ def test_vaga_conferida_e_fila_gravada_sob_a_mesma_trava(monkeypatch):
                {"urls": ["https://www.tiktok.com/@a/video/772"]})[0] == 200
     assert eventos == ["pega", "confere", "grava", "solta"] * 4, eventos
     assert no_laco == [False] * 4, no_laco
+
+
+def _no_laco(registro):
+    try:
+        asyncio.get_running_loop()
+        registro.append(True)
+    except RuntimeError:
+        registro.append(False)
+
+
+def test_despachante_e_dns_do_link_fora_do_laco(monkeypatch):
+    """Revisão volta 17: as rotas async chamavam _vs_dispatch (trava disputada pelas threads
+    dos jobs + SQLite) e o adicionar de um link resolvia DNS no laço de eventos."""
+    import socket
+    despacho, dns = [], []
+
+    class Trava:
+        def __init__(self):
+            self._t = threading.Lock()
+
+        def __enter__(self):
+            _no_laco(despacho)
+            self._t.acquire()
+            return self
+
+        def __exit__(self, *a):
+            self._t.release()
+    monkeypatch.setattr(wa, "_vs_dispatch_lock", Trava())
+    monkeypatch.setattr(wa, "_vs_start_pipeline", lambda vid, url, owner: "job")
+
+    def resolver(host, *a, **k):
+        _no_laco(dns)
+        return [(socket.AF_INET, 1, 6, "", ("93.184.216.34", 0))]
+    monkeypatch.setattr(socket, "getaddrinfo", resolver)
+
+    def validar(url):
+        try:
+            return wa._validate_media_url(url)
+        except wa.HTTPException as e:
+            raise ValueError(str(e.detail)) from None
+    monkeypatch.setattr(wa, "_carousel_validate_url", validar)
+    assert req("admin", "POST", "/api/videos-salvos", {"url": "https://www.tiktok.com/@a/video/991"})[0] == 200
+    assert req("admin", "POST", "/api/videos-salvos/batch", {"urls": ["https://www.tiktok.com/@a/video/992"]})[0] == 200
+    ruim = repo.create_processing("admin", "https://www.instagram.com/reel/LoteDespacho/")
+    repo.set_state(ruim, "error", error="falhou")
+    assert req("admin", "POST", f"/api/videos-salvos/{ruim}/retry")[0] == 200
+    repo.set_state(ruim, "error", error="falhou")
+    assert req("admin", "POST", "/api/videos-salvos/bulk", {"ids": [ruim], "action": "retry"})[0] == 200
+    assert len(despacho) >= 4 and not any(despacho), despacho
+    assert dns and not any(dns), dns
