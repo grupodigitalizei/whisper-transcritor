@@ -415,6 +415,73 @@ def save_frames(video_id: int, frames: list[dict]) -> None:
                       (video_id, i, float(f.get("t") or 0), _clean(f.get("caption"), 300), f["file"]))
 
 
+def chave_rotulo(valor: str) -> str:
+    """Chave para achar a mesma tag/ferramenta escrita de jeitos diferentes: sem maiúsculas,
+    acentos, espaços, hífens e pontuação, e sem o "s" do plural ("Open-Source", "open source",
+    "opensource"; "Claude Skills" e "Claude Skill"). Palavras diferentes continuam diferentes
+    ("Meta" ≠ "Meta AI")."""
+    x = unicodedata.normalize("NFKD", str(valor or "")).encode("ascii", "ignore").decode().lower()
+    x = re.sub(r"[^a-z0-9]+", "", x)
+    if len(x) > 3 and x.endswith("s"):
+        x = x[:-1]
+    return x
+
+
+def _escolhe_canonico(variantes: list[tuple[str, int]]) -> str:
+    """A grafia acentuada primeiro ("anúncios" e não "anuncios": a IA às vezes tira o acento);
+    depois a mais usada; no empate, a com maiúscula e sem hífen, e por fim A–Z."""
+    def nota(item):
+        v, n = item
+        return (-(any(ord(ch) > 127 for ch in v)), -n, -(v != v.lower()), "-" in v, v)
+    return sorted(variantes, key=nota)[0][0]
+
+
+def _canonicos(c, tabela: str, coluna: str, valores: list[str]) -> list[str]:
+    """Troca cada valor pela grafia que já existe no banco com a mesma chave (a mais usada)."""
+    if not valores:
+        return valores
+    existentes: dict = {}
+    for v, n in c.execute(f"SELECT {coluna}, COUNT(*) FROM {tabela} GROUP BY {coluna}"):
+        existentes.setdefault(chave_rotulo(v), []).append((v, n))
+    out, vistos = [], set()
+    for v in valores:
+        k = chave_rotulo(v)
+        canon = _escolhe_canonico(existentes[k]) if k in existentes else v
+        if k and k not in vistos:
+            vistos.add(k)
+            out.append(canon)
+    return out
+
+
+def normalizar_rotulos(aplicar: bool = False) -> dict:
+    """Junta as variantes de tags e de ferramentas na grafia canônica. Com aplicar=False só
+    devolve o que faria. Devolve {"tags": [...], "tools": [...], "videos": [ids afetados]}."""
+    relatorio = {"tags": [], "tools": [], "videos": []}
+    afetados: set = set()
+    with db.write() as c:
+        for tabela, coluna, chave in (("video_tags", "tag", "tags"), ("video_tools", "tool", "tools")):
+            grupos: dict = {}
+            for v, n in c.execute(f"SELECT {coluna}, COUNT(*) FROM {tabela} GROUP BY {coluna}"):
+                grupos.setdefault(chave_rotulo(v), []).append((v, n))
+            for variantes in grupos.values():
+                if len(variantes) < 2:
+                    continue
+                canon = _escolhe_canonico(variantes)
+                outros = [v for v, _ in variantes if v != canon]
+                relatorio[chave].append({"canonico": canon, "variantes": outros,
+                                         "usos": sum(n for _, n in variantes)})
+                for v in outros:
+                    ids = [r[0] for r in c.execute(f"SELECT video_id FROM {tabela} WHERE {coluna} = ?", (v,))]
+                    afetados.update(ids)
+                    if aplicar:
+                        # o vídeo que já tem a grafia canônica não ganha uma linha repetida
+                        c.execute(f"UPDATE OR IGNORE {tabela} SET {coluna} = ? WHERE {coluna} = ?", (canon, v))
+                        c.execute(f"DELETE FROM {tabela} WHERE {coluna} = ?", (v,))
+            relatorio[chave].sort(key=lambda g: -g["usos"])
+    relatorio["videos"] = sorted(afetados)
+    return relatorio
+
+
 def save_analysis(video_id: int, *, title: str, summary: str, category_id, tags, tools, links,
                   ocr, frame_captions: list[str]) -> None:
     with db.write() as c:
@@ -424,6 +491,8 @@ def save_analysis(video_id: int, *, title: str, summary: str, category_id, tags,
         for tabela, coluna, valores in (("video_tags", "tag", _uniq(tags, MAX_TAGS, 40)),
                                         ("video_tools", "tool", _uniq(tools, MAX_TOOLS, 60))):
             c.execute(f"DELETE FROM {tabela} WHERE video_id = ?", (video_id,))
+            # a IA escreve "open-source", "Open Source", "opensource"…: usa a grafia que já existe
+            valores = _canonicos(c, tabela, coluna, valores)
             for v in valores:
                 c.execute(f"INSERT INTO {tabela}(video_id, {coluna}) VALUES(?, ?)", (video_id, v))
         for tabela, coluna, valores in (("video_links", "url", _uniq(links, MAX_LINKS, 500)),

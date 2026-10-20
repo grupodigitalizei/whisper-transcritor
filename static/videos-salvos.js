@@ -30,6 +30,20 @@
                 ['status', 'Status'], ['author', 'Autor'], ['month', 'Mês em que salvou']];
   var COLS_OPTS = ['auto', 1, 2, 3, 4, 5, 6, 7, 8, 10];
   var CARD_MIN = 140, CARD_MAX = 420;
+  // Famílias das ferramentas no filtro (a primeira regra que bater vale; o resto é "Outras")
+  var FAMILIAS = [
+    ['SEO e busca', /seo|search console|semrush|ahrefs|dataforseo|pagespeed|lighthouse|\bcrux\b|indexnow|bing|yandex|trends|analytics|business profile|meu neg[óo]cio|apple business|google maps|apple maps|yelp|\bbbb\b|nextdoor|webmaster|ai mode|ai overview|llms?\.txt|schema|backlink|keyword|indexa|rankme|overrank|serp/i],
+    ['IA e agentes', /claude|chatgpt|\bgpt|openai|gemini|copilot|perplexity|llama|mistral|deepseek|grok|kimi|glm|qwen|anthropic|hugging ?face|openrouter|vllm|nvidia|cuda|antigravity|hermes|openclaw|fable|opus|sonnet|codex|cursor|cline|windsurf|lovable|bolt|\bv0\b|\bmcp\b|model context|agent|\bllm|ollama|notebooklm|flowise|n8n|composio|replit|\bia\b|\bai\b/i],
+    ['Vídeo, áudio e imagem', /v[íi]deo|video|remotion|hyperframes|capcut|opencut|openmontage|openshorts|opusclip|invideo|seedance|higgsfield|heygen|runway|sora|\bveo\b|midjourney|stable diffusion|comfyui|nano banana|fal\.ai|flux|elevenlabs|voice|tts|whisper|dublagem|[áa]udio|yt-dlp|ffmpeg|after effects|premiere|davinci|gsap|lottie|motion|imagem|image|photo|foto/i],
+    ['Redes sociais e conteúdo', /instagram|tiktok|youtube|facebook|\bmeta\b|messenger|linkedin|whatsapp|baileys|telegram|discord|reddit|twitter|^x$|threads|canva|manychat|pinterest|spotify|netflix|google tv|android tv|nvidia shield/i],
+    ['Marketing e vendas', /ads\b|advantage|audience network|an[úu]nc|pixel|shopify|hubspot|mailchimp|listmonk|gohighlevel|klaviyo|stripe|paypal|ko-fi|hotmart|kiwify|vturb|crm|chatwoot|intercom|braze|e-?mail|gmail|outlook|postmark|smtp|sendgrid|lemlist|apollo|zapier|make\.com|\bsms\b|sternify|ecommerce|checkout/i],
+    ['Produtividade e Google', /^google$|google drive|google sheets|google docs|notion|slack|microsoft|office|excel|figma|adobe|wordpress|app store|apple|calendar|trello|monday|asana|obsidian|pushover|ntfy/i],
+    ['Desenvolvimento e infraestrutura', /github|\bgit\b|docker|python|node|typescript|javascript|react|next\.?js|vue|svelte|npm|npx|pypi|\buvx?\b|\bbun\b|prisma|postgres|mysql|sqlite|mongo|supabase|firebase|vercel|netlify|heroku|digitalocean|cloudflare|aws|azure|gcp|kubernetes|nginx|linux|macos|android|\bios\b|chrom|playwright|puppeteer|selenium|firecrawl|scrap|crawl|rust|golang|\bgo\b|api|sdk|cli\b|curl|swagger|vs ?code|terminal|bash|redis|clerk|auth|webgpu|three\.js|tailwind|devtools|wasm|json|sql|deploy|server|self-hosted|open ?source/i]
+  ];
+  function familiaFerramenta(nome) {
+    for (var i = 0; i < FAMILIAS.length; i++) if (FAMILIAS[i][1].test(nome)) return FAMILIAS[i][0];
+    return 'Outras';
+  }
   var POLL_MS = 3000;
   var JOB_POLL_MS = 900;
   var PREF_KEY = 'vs-prefs';
@@ -97,7 +111,9 @@
   }
 
   function emptyFilters() {
-    return { platforms: [], category: null, tags: [], tools: [], author: '', date: 'any', status: [],
+    // categorias, autores, ferramentas e tags aceitam vários ao mesmo tempo (vale qualquer um
+    // dos marcados); 'none' em categories é "Sem categoria"
+    return { platforms: [], categories: [], tags: [], tools: [], authors: [], date: 'any', status: [],
              favorites: false, collection: null };
   }
 
@@ -106,12 +122,11 @@
     var col = f.collection != null ? (collections || []).find(function (c) { return c.id === f.collection; }) : null;
     return (videos || []).filter(function (v) {
       if (f.platforms.length && f.platforms.indexOf(v.platform) < 0) return false;
-      if (f.category != null && f.category !== 'none' && v.category_id !== f.category) return false;
-      if (f.category === 'none' && v.category_id != null) return false;
+      if (f.categories.length && f.categories.indexOf(v.category_id == null ? 'none' : v.category_id) < 0) return false;
       if (f.status.length && f.status.indexOf(v.status) < 0) return false;
-      if (f.tags.length && !f.tags.every(function (t) { return (v.tags || []).indexOf(t) >= 0; })) return false;
-      if (f.tools.length && !f.tools.every(function (t) { return (v.tools || []).indexOf(t) >= 0; })) return false;
-      if (f.author && v.author !== f.author) return false;
+      if (f.tags.length && !f.tags.some(function (t) { return (v.tags || []).indexOf(t) >= 0; })) return false;
+      if (f.tools.length && !f.tools.some(function (t) { return (v.tools || []).indexOf(t) >= 0; })) return false;
+      if (f.authors.length && f.authors.indexOf(v.author) < 0) return false;
       if (f.date !== 'any' && daysAgo(v.saved_at, now) > Number(f.date)) return false;
       if (f.favorites && !v.favorite) return false;
       if (col && col.video_ids.indexOf(v.id) < 0) return false;
@@ -533,9 +548,10 @@
     var f = S.f, vids = S.videos;
     var list = sortVideos(filterVideos(vids, f, S.hits, S.collections), S.sort, S.categories);
     var col = f.collection != null ? S.collections.find(function (c) { return c.id === f.collection; }) : null;
-    var activeCat = f.category != null && f.category !== 'none' ? cat(f.category) : null;
+    var umaCat = f.categories.length === 1 ? f.categories[0] : null;
+    var activeCat = umaCat != null && umaCat !== 'none' ? cat(umaCat) : null;
     var pageTitle = col ? col.name : (f.favorites && S.view !== 'favorites') ? 'Favoritos'
-      : activeCat ? activeCat.name : f.category === 'none' ? 'Sem categoria' : '';
+      : activeCat ? activeCat.name : umaCat === 'none' ? 'Sem categoria' : '';
     refs.pageTitle.hidden = !pageTitle;
     refs.pageTitle.textContent = pageTitle;
     refs.count.textContent = S.view === 'favorites'
@@ -589,9 +605,9 @@
     var f = S.f, out = [];
     f.platforms.forEach(function (p) { out.push([PLAT[p], function () { tog('platforms', p); }]); });
     f.status.forEach(function (k) { out.push([STATUS[k], function () { tog('status', k); }]); });
-    if (f.category != null) { var c = f.category === 'none' ? { name: 'Sem categoria' } : cat(f.category); if (c) out.push([c.name, function () { setF({ category: null }); }]); }
+    f.categories.forEach(function (id) { var c = id === 'none' ? { name: 'Sem categoria' } : cat(id); if (c) out.push([c.name, function () { tog('categories', id); }]); });
     if (f.date !== 'any') out.push(['Últimos ' + f.date + ' dias', function () { setF({ date: 'any' }); }]);
-    if (f.author) out.push([f.author, function () { setF({ author: '' }); }]);
+    f.authors.forEach(function (a) { out.push([a, function () { tog('authors', a); }]); });
     f.tools.forEach(function (t) { out.push([t, function () { tog('tools', t); }]); });
     f.tags.forEach(function (t) { out.push(['#' + t, function () { tog('tags', t); }]); });
     if (f.collection != null) { var col = S.collections.find(function (x) { return x.id === f.collection; }); if (col) out.push(['Coleção: ' + col.name, function () { setF({ collection: null }); }]); }
@@ -600,31 +616,57 @@
   }
 
   function filterBar() {
-    var f = S.f, vids = S.videos;
-    var cnt = function (fn) { return vids.filter(fn).length; };
-    var catCount = function (id) { return cnt(function (v) { return v.category_id === id; }); };
+    var f = S.f;
+    // cada filtro lista e conta só o que existe nos vídeos que passam nos OUTROS filtros
+    // (com a busca); o que já está marcado continua na lista mesmo se zerar
+    var base = function (sem) {
+      var g = Object.assign({}, f);
+      if (sem === 'date') g.date = 'any'; else g[sem] = Array.isArray(f[sem]) ? [] : f[sem];
+      return filterVideos(S.videos, g, S.hits, S.collections);
+    };
+    var facet = function (sem, opts, test) {
+      var vs = base(sem);
+      return opts.map(function (o) { o.n = vs.filter(function (v) { return test(v, o.v); }).length; return o; })
+        .filter(function (o) { return o.n > 0 || (Array.isArray(f[sem]) ? f[sem].indexOf(o.v) >= 0 : f[sem] === o.v); })
+        .sort(function (a, b) { return ['tools', 'tags', 'authors'].indexOf(sem) < 0 ? 0 : (b.n - a.n) || a.label.localeCompare(b.label, 'pt'); });
+    };
+    var vids = S.videos;
+    var catDaTag = {};
+    (function () {
+      var cont = {};
+      vids.forEach(function (v) {
+        var nome = (cat(v.category_id) || { name: 'Sem categoria' }).name;
+        (v.tags || []).forEach(function (t) { (cont[t] = cont[t] || {})[nome] = (cont[t][nome] || 0) + 1; });
+      });
+      Object.keys(cont).forEach(function (t) {
+        catDaTag[t] = Object.keys(cont[t]).sort(function (a, b) { return cont[t][b] - cont[t][a]; })[0];
+      });
+    })();
     var groups = [
-      dropdown('plat', 'Plataforma', Object.keys(PLAT).map(function (p) { return { v: p, label: PLAT[p], n: cnt(function (v) { return v.platform === p; }) }; }),
+      dropdown('plat', 'Plataforma', facet('platforms', Object.keys(PLAT).map(function (p) { return { v: p, label: PLAT[p] }; }),
+          function (v, p) { return v.platform === p; }),
         function (v) { return f.platforms.indexOf(v) >= 0; }, function (v) { tog('platforms', v); }, f.platforms.length, function () { setF({ platforms: [] }); }),
-      dropdown('cat', 'Categoria', S.categories.map(function (c) { return { v: c.id, label: c.name, n: catCount(c.id), dot: hueColor(c.hue) }; })
-          .concat([{ v: 'none', label: 'Sem categoria', n: cnt(function (v) { return v.category_id == null; }), dot: hueColor(null) }]),
-        function (v) { return f.category === v; }, function (v) { setF({ category: f.category === v ? null : v }); }, f.category != null ? 1 : 0,
-        function () { setF({ category: null }); }, false, true),
-      dropdown('status', 'Status', Object.keys(STATUS).map(function (k) { return { v: k, label: STATUS[k], n: cnt(function (v) { return v.status === k; }) }; }),
+      dropdown('cat', 'Categoria', facet('categories', S.categories.map(function (c) { return { v: c.id, label: c.name, dot: hueColor(c.hue) }; })
+          .concat([{ v: 'none', label: 'Sem categoria', dot: hueColor(null) }]),
+          function (v, id) { return (v.category_id == null ? 'none' : v.category_id) === id; }),
+        function (v) { return f.categories.indexOf(v) >= 0; }, function (v) { tog('categories', v); }, f.categories.length,
+        function () { setF({ categories: [] }); }, true),
+      dropdown('status', 'Status', facet('status', Object.keys(STATUS).map(function (k) { return { v: k, label: STATUS[k] }; }),
+          function (v, k) { return v.status === k; }),
         function (v) { return f.status.indexOf(v) >= 0; }, function (v) { tog('status', v); }, f.status.length, function () { setF({ status: [] }); }),
-      dropdown('date', 'Salvo', [['7', 'Últimos 7 dias'], ['30', 'Últimos 30 dias'], ['90', 'Últimos 90 dias']].map(function (x) {
-          return { v: x[0], label: x[1], n: cnt(function (v) { return daysAgo(v.saved_at) <= Number(x[0]); }) }; }),
+      dropdown('date', 'Salvo', facet('date', [['7', 'Últimos 7 dias'], ['30', 'Últimos 30 dias'], ['90', 'Últimos 90 dias']].map(function (x) { return { v: x[0], label: x[1] }; }),
+          function (v, d) { return daysAgo(v.saved_at) <= Number(d); }),
         function (v) { return f.date === v; }, function (v) { setF({ date: f.date === v ? 'any' : v }); }, f.date !== 'any' ? 1 : 0,
         function () { setF({ date: 'any' }); }, false, true),
-      dropdown('author', 'Autor', uniqSorted(vids.map(function (v) { return v.author ? [v.author] : []; })).map(function (a) {
-          return { v: a, label: a, n: cnt(function (v) { return v.author === a; }) }; }),
-        function (v) { return f.author === v; }, function (v) { setF({ author: f.author === v ? '' : v }); }, f.author ? 1 : 0,
-        function () { setF({ author: '' }); }, true, true),
-      dropdown('tools', 'Ferramentas', uniqSorted(vids.map(function (v) { return v.tools; })).map(function (x) {
-          return { v: x, label: x, n: cnt(function (v) { return (v.tools || []).indexOf(x) >= 0; }) }; }),
+      dropdown('author', 'Autor', facet('authors', uniqSorted(vids.map(function (v) { return v.author ? [v.author] : []; })).map(function (a) { return { v: a, label: a }; }),
+          function (v, a) { return v.author === a; }),
+        function (v) { return f.authors.indexOf(v) >= 0; }, function (v) { tog('authors', v); }, f.authors.length,
+        function () { setF({ authors: [] }); }, true),
+      dropdown('tools', 'Ferramentas', facet('tools', uniqSorted(vids.map(function (v) { return v.tools; })).map(function (x) { return { v: x, label: x, group: familiaFerramenta(x) }; }),
+          function (v, x) { return (v.tools || []).indexOf(x) >= 0; }),
         function (v) { return f.tools.indexOf(v) >= 0; }, function (v) { tog('tools', v); }, f.tools.length, function () { setF({ tools: [] }); }, true),
-      dropdown('tags', 'Tags da IA', uniqSorted(vids.map(function (v) { return v.tags; })).map(function (x) {
-          return { v: x, label: '#' + x, n: cnt(function (v) { return (v.tags || []).indexOf(x) >= 0; }) }; }),
+      dropdown('tags', 'Tags da IA', facet('tags', uniqSorted(vids.map(function (v) { return v.tags; })).map(function (x) { return { v: x, label: '#' + x, group: catDaTag[x] || 'Sem categoria' }; }),
+          function (v, x) { return (v.tags || []).indexOf(x) >= 0; }),
         function (v) { return f.tags.indexOf(v) >= 0; }, function (v) { tog('tags', v); }, f.tags.length, function () { setF({ tags: [] }); }, true)
     ];
     var chips = activeChips().map(function (c) {
@@ -668,7 +710,21 @@
       add(pop, inp);
       setTimeout(function () { if (document.activeElement === document.body || !document.activeElement) inp.focus(); }, 0);
     }
+    var porGrupo = items.some(function (o) { return o.group; });
+    if (porGrupo) {
+      // grupos com mais usos primeiro ("Outras"/"Sem categoria" por último); dentro, a ordem da faceta
+      var tot = {};
+      items.forEach(function (o) { tot[o.group] = (tot[o.group] || 0) + o.n; });
+      var fim = function (g) { return g === 'Outras' || g === 'Sem categoria'; };
+      var ordem = Object.keys(tot).sort(function (a, b) { return (fim(a) - fim(b)) || (tot[b] - tot[a]) || a.localeCompare(b, 'pt'); });
+      items = ordem.reduce(function (acc, g) { return acc.concat(items.filter(function (o) { return o.group === g; })); }, []);
+    }
+    var grupoAtual = null;
     items.forEach(function (o) {
+      if (porGrupo && o.group !== grupoAtual) {
+        grupoAtual = o.group;
+        add(pop, h('div', { class: 'vs-pop-group', role: 'presentation', text: o.group }));
+      }
       var on = isOn(o.v);
       add(pop, h('button', { type: 'button', class: 'vs-opt', role: single ? 'menuitemradio' : 'menuitemcheckbox', 'aria-checked': on ? 'true' : 'false',
         onclick: function () { onPick(o.v); if (single) { S.drop = null; render(); } } },
@@ -1048,7 +1104,7 @@
           h('div', { class: 'vs-small' }, plural(catCount(c.id), 'vídeo', 'vídeos'), c.created_by === 'ai' ? [' · ', h('span', { class: 'vs-ai-badge', text: 'criada pela IA' })] : null)),
         descEl,
         h('div', { style: { display: 'flex', gap: '8px', 'align-items': 'flex-start' } },
-          h('button', { type: 'button', class: 'vs-btn', onclick: function () { S.view = 'library'; S.f = emptyFilters(); S.f.category = c.id; render(); } }, 'Ver vídeos'),
+          h('button', { type: 'button', class: 'vs-btn', onclick: function () { S.view = 'library'; S.f = emptyFilters(); S.f.categories = [c.id]; render(); } }, 'Ver vídeos'),
           admin ? h('button', { type: 'button', class: 'vs-btn vs-btn-ghost vs-btn-danger', onclick: function () { deleteCategory(c); } }, 'Excluir') : null)));
     });
     add(wrap, lista);
