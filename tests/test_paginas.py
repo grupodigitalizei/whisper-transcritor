@@ -219,12 +219,11 @@ def test_publicas_e_transcricoes_compartilham_template_e_script():
 
 # ── "/" vira redirect de compatibilidade ─────────────────────────────────────
 def _home(app, qs, papel):
-    import asyncio
     import types
     from starlette.datastructures import QueryParams
     req = types.SimpleNamespace(query_params=QueryParams(qs),
                                 state=types.SimpleNamespace(role=papel))
-    resp = asyncio.run(app.serve_home(req))
+    resp = app.serve_home(req)   # rota `def` desde a rodada 19 (roda no threadpool)
     assert resp.status_code == 303
     return resp.headers["location"]
 
@@ -341,10 +340,13 @@ def test_aba_geral_tem_o_conteudo_do_antigo_modal():
     app = _app()
     html = app._render_page("configuracoes", app.auth.ROLE_ADMIN).body.decode("utf-8")
     for necessario in ('id="set-download-concurrent"', 'id="set-transcribe-concurrent"',
-                       'id="set-compress-concurrent"', 'id="car-settings-status"', 'id="pub-pw-admin"',
-                       'id="pub-pw-public"', 'id="settings-save-btn"'):
+                       'id="set-compress-concurrent"', 'id="car-settings-status"', 'id="pub-link"',
+                       'id="settings-save-btn"'):
         assert html.count(necessario) == 1, necessario
-    assert "closeSettings" not in html
+    corpo = html[html.index('id="card-config"'):]
+    assert 'href="/admin/usuarios"' in corpo           # acessos da equipe: em Conta > Usuários
+    # login por pessoa: a senha compartilhada da equipe e a do admin saíram da tela
+    assert "closeSettings" not in html and 'id="pub-pw-admin"' not in html and 'id="pub-pw-public"' not in html
 
 
 def test_aba_roteiros_monta_so_a_configuracao():

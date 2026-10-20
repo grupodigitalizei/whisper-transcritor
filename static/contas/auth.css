@@ -1,0 +1,90 @@
+/* ══════════════════════════════════════════════
+   TELAS SEM SESSÃO — login, esqueci a senha, criar senha
+   ══════════════════════════════════════════════
+   A base (cartão, marca, campo, olho, botão, rodapé) é a das classes
+   login-* de static/style.css — é a mesma tela de antes, ganhando campos.
+   Aqui fica SÓ o que ela não tinha: mais de um campo, links, painel de
+   resultado, botão secundário e o ajuste do celular. As cores vêm dos
+   tokens do style.css, então o tema escuro sai de graça. */
+
+/* `hidden` precisa vencer qualquer display:flex das classes login-*: é ele
+   que troca as etapas, e uma etapa "escondida" visível quebraria o fluxo. */
+.login-body [hidden] { display:none !important; }
+
+/* Vários campos no mesmo formulário: cada um é uma coluna (rótulo, campo,
+   ajuda) e o espaço entre eles é fixo. */
+.auth-campo { display:flex; flex-direction:column; }
+.auth-campo + .auth-campo { margin-top:16px; }
+
+/* O login-input reserva 44px à direita para o olho; campo sem olho não
+   precisa desse buraco (o texto cortava cedo em e-mail longo no celular). */
+.auth-input-simples { padding-right:14px; }
+.auth-input-simples::placeholder { letter-spacing:normal; }
+.auth-input-codigo { font-size:18px; font-weight:700; letter-spacing:1.5px; }
+.auth-input-codigo::placeholder { font-weight:500; font-size:15px; letter-spacing:normal; }
+
+/* Campo recusado: a moldura vermelha é o MESMO sinal que o aria-invalid dá
+   ao leitor de tela — um atributo, duas leituras. */
+.login-input[aria-invalid="true"] { border-color:var(--danger-fg); }
+.login-input[aria-invalid="true"]:focus { border-color:var(--danger-fg); }
+
+.auth-ajuda { font-size:12.5px; color:var(--slate-500); line-height:1.45; margin-top:7px; }
+
+/* ── Links de texto ── */
+.auth-link { color:var(--blue-dk); font-weight:600; text-decoration:none;
+  border-radius:var(--r-sm); }
+.auth-link:hover { text-decoration:underline; }
+.auth-link:focus-visible { outline:3px solid var(--blue); outline-offset:2px; }
+.auth-link-esqueci { align-self:flex-end; margin-top:9px; font-size:13px;
+  padding:4px 2px; }
+
+/* ── Mensagens além do erro (style.css só tem .is-error) ── */
+.login-msg.is-ok { color:var(--ok-fg); background:var(--ok-bg); border-radius:var(--r-sm);
+  padding:9px 11px; margin-top:12px; }
+.login-msg.is-aviso { color:var(--warn-fg); background:var(--warn-bg); border-radius:var(--r-sm);
+  padding:9px 11px; margin-top:12px; }
+
+/* ── Painel de resultado (pedido feito, senha criada, link ruim) ── */
+.auth-painel { margin-top:18px; padding:13px 14px; border-radius:var(--r-md);
+  font-size:14px; line-height:1.55; border:1px solid var(--slate-200); background:var(--slate-50);
+  color:var(--slate-800); }
+.auth-painel.is-ok { background:var(--ok-bg); border-color:var(--ok-border); color:var(--ok-fg); }
+.auth-painel.is-aviso { background:var(--warn-bg); border-color:var(--warn-border); color:var(--warn-fg); }
+.auth-painel p + p { margin-top:8px; }
+
+/* Link com cara de botão principal ("Ir para o login"): é navegação, então
+   é <a>, mas tem o peso visual do próximo passo. */
+.auth-botao-link { display:flex; align-items:center; justify-content:center;
+  text-decoration:none; text-align:center; }
+.auth-botao-link:hover { color:var(--on-accent); }
+
+/* ── Botão secundário (Voltar, Usar outro e-mail) ── */
+.auth-botao-sec { margin-top:10px; padding:11px 16px; font-family:inherit; font-size:14px;
+  font-weight:700; color:var(--slate-600); background:none; border:1.5px solid var(--slate-200);
+  border-radius:var(--r-md); cursor:pointer; width:100%;
+  transition:background var(--t) var(--ease), color var(--t) var(--ease); }
+.auth-botao-sec:hover:not(:disabled) { background:var(--slate-100); color:var(--slate-800); }
+.auth-botao-sec:disabled { opacity:.65; cursor:default; }
+.auth-botao-sec:focus-visible { outline:3px solid var(--blue); outline-offset:2px; }
+
+.auth-quem { margin-top:14px; font-size:13px; color:var(--slate-500); line-height:1.5;
+  overflow-wrap:anywhere; }
+.auth-quem strong { color:var(--slate-800); font-weight:700; }
+
+/* Título recebe foco por programa quando a etapa troca (leitor de tela
+   anuncia onde a pessoa está); não precisa do anel de foco do teclado. */
+.login-title:focus { outline:none; }
+
+/* ── Celular (375px): o cartão de desktop gasta 60px só de respiro lateral ── */
+@media (max-width:480px) {
+  .login-body { padding:16px; }
+  .login-card { padding:26px 20px 20px; border-radius:var(--r-lg); }
+  .login-brand { margin-bottom:20px; }
+  .login-title { font-size:22px; }
+}
+
+/* Alvos de toque em ponteiro grosso (mesma regra 91/96 do style.css). */
+@media (pointer:coarse) {
+  .auth-link-esqueci { min-height:44px; display:inline-flex; align-items:center; }
+  .auth-botao-sec { min-height:44px; }
+}

@@ -30,6 +30,7 @@ class _Req:
     """Request mínimo: só o que _role_of/_is_admin consultam."""
     def __init__(self, admin=True):
         self.admin = admin
+        self.headers = {}
 
 
 @pytest.fixture
@@ -54,7 +55,7 @@ def ambiente(tmp_path, monkeypatch):
 def _media_history(monkeypatch, media, history):
     monkeypatch.setattr(app, "_load_media", lambda: media)
     monkeypatch.setattr(app, "_load_history", lambda: history)
-    return asyncio.run(app.api_media_history(_Req()))
+    return app.api_media_history(_Req())
 
 
 # ── a Biblioteca passa a saber do estado da transcrição ─────────────────────
@@ -133,12 +134,14 @@ def test_zip_respeita_permissao(ambiente, monkeypatch):
     (ambiente["up"] / "a.mp4").write_bytes(b"v")
     monkeypatch.setattr(app, "_result_base", lambda f: "a")
 
-    def nega(f, r):
-        raise app.HTTPException(404, "Arquivo não encontrado")
-
-    monkeypatch.setattr(app, "_require_file_access", nega)
-    with pytest.raises(app.HTTPException):
+    # equipe sem acesso ao arquivo: a conferência (desde a rodada 19 numa thread, com o papel
+    # lido antes) tem que barrar com 404 antes de montar o ZIP
+    monkeypatch.setattr(app, "_is_admin", lambda r: False)
+    monkeypatch.setattr(app, "_arquivo_visivel_para_equipe", lambda f: False)
+    with pytest.raises(app.HTTPException) as e:
         asyncio.run(app.api_download_media_full("a.mp4", _Req()))
+    assert e.value.status_code == 404
+    assert not list(ambiente["raiz"].glob("midia_*.zip"))
 
 
 # ── o ZIP da aba de Transcrições também leva os extras ──────────────────────
@@ -174,7 +177,8 @@ def test_grupo_fechado_e_aberto_ao_chegar_nele():
     js = _app_js()
     # a ponte (em transcrições) só navega, com o arquivo na query
     ponte = js[js.index("function irParaBiblioteca"):]
-    assert "location.href = '/biblioteca?item=' + encodeURIComponent(file)" in ponte[:600]
+    # (por goToPage, que monta ?item= e não navega para quem não tem a Biblioteca)
+    assert "goToPage('biblioteca', { item: file })" in ponte[:600]
     # o init da biblioteca abre o grupo, rola e destaca
     from _front import _ler
     bib = _ler("static/js/pages/biblioteca.js")

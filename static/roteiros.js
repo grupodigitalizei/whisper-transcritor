@@ -333,7 +333,7 @@
         onclick: function () { openConv(c.id); } },
         h('span', { class: 'rt-item-title', text: c.title }),
         h('span', { class: 'rt-item-meta' }, fmtDate(c.updated_at), badge,
-          isAdmin() && c.owner !== 'admin' ? h('span', { class: 'rt-badge', text: 'Equipe' }) : null)));
+          isAdmin() && c.owner_label && c.owner_label !== 'Você' ? h('span', { class: 'rt-badge', text: c.owner_label }) : null)));
     });
     return h('aside', { class: 'rt-side', 'aria-label': 'Meus roteiros' },
       h('div', { class: 'rt-side-head' }, tabs,

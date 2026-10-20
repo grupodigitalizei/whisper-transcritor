@@ -2,6 +2,7 @@
 em pacotes de 50, em vez de mandar só os primeiros 50 e pedir para reenviar o resto."""
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -96,3 +97,109 @@ console.log(JSON.stringify({ col: g('collection'), status: g('status'), autor: g
     assert [m[0] for m in d["mes"]] == ["2026-10", "2026-09"] and d["mes"][0][2] == [1, 3, 4]
     assert d["plat"][0][2] == [1, 3, 4] and d["cat"][0][1] == "SEO"
     assert d["nada"] == [["all", "", [1, 2, 3, 4]]]
+
+
+def _trecho(ini, fim):
+    js = open(os.path.join(_RAIZ, "static", "videos-salvos.js"), encoding="utf-8").read()
+    return js[js.index(ini):js.index(fim)]
+
+
+def _bulk_max_do_js():
+    """A linha de verdade do JS (não um valor colado no teste): mudar o bloco quebra o teste."""
+    js = open(os.path.join(_RAIZ, "static", "videos-salvos.js"), encoding="utf-8").read()
+    m = re.search(r"^  var BULK_MAX = (\d+);", js, re.M)
+    assert m, "BULK_MAX sumiu de videos-salvos.js"
+    return f"var BULK_MAX = {m.group(1)};\n"
+
+
+def test_bloco_do_front_cabe_no_teto_do_servidor():
+    """Revisão volta 15: um BULK_MAX maior que VSBulk.ids fazia "Selecionar todos" dar 422."""
+    py = open(os.path.join(_RAIZ, "whisper-app.py"), encoding="utf-8").read()
+    teto = int(re.search(r"class VSBulk\(BaseModel\):.*?ids: list\[int\] = Field\(.*?max_length=(\d+)\)", py, re.S).group(1))
+    assert _bulk_max_do_js() == f"var BULK_MAX = {teto};\n"
+
+
+def test_selecionar_mais_de_1000_vai_em_blocos_e_soma_o_resultado():
+    codigo = _bulk_max_do_js() + _trecho("  async function runBulk(", "\n  async function patchVideo(")
+    script = f"const CODIGO = {json.dumps(codigo)};\n" + r"""
+const vm = require('vm');
+const pedidos = []; const avisos = [];
+const ctx = { console, JSON, Promise, Object,
+  S: { bulkBusy: false, sel: {}, videos: [], categories: [], collections: [] },
+  api: async (m, path, body) => {
+    if (path !== '/bulk') return { videos: [], categories: [], collections: [] };
+    pedidos.push(body.ids.length);
+    return { done: body.ids.slice(1), failed: [{ id: body.ids[0], detail: 'Vídeo não encontrado.' }] };
+  },
+  plural: (n, a, b) => n + ' ' + (n === 1 ? a : b), toast: (m, t) => avisos.push([m, t]),
+  renderBulk() {}, render() {}, schedulePoll() {} };
+vm.createContext(ctx);
+vm.runInContext(CODIGO + '\nthis.runBulk = runBulk;', ctx);
+(async () => {
+  await ctx.runBulk(Array.from({ length: 2500 }, (_, i) => i + 1), 'patch', { patch: { status: 'watched' } }, 'Status alterado');
+  console.log(JSON.stringify({ pedidos, avisos }));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    r = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-2000:]
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert d["pedidos"] == [1000, 1000, 500]
+    assert d["avisos"] == [["Status alterado: 2497 vídeos. 3 não deram: Vídeo não encontrado.", "error"]]
+
+
+def test_equipe_nao_ve_criar_categoria_na_barra_de_lote():
+    codigo = _trecho("  function renderBulk()", "\n  async function runBulk(")
+    script = f"const CODIGO = {json.dumps(codigo)};\n" + r"""
+const vm = require('vm');
+const rodar = (role) => {
+  const opcoes = [];
+  const ctx = { console, Object, String, Number, Array,
+    S: { role, view: 'library', bulkBusy: false, categories: [{ id: 1, name: 'SEO' }], collections: [] },
+    refs: { bulk: { hidden: true }, main: null }, selIds: () => [1], videoById: () => ({ id: 1, state: 'ready' }),
+    isAdmin: () => role === 'admin', clear() {}, add() {}, clearSel() {}, plural: (n) => String(n), STATUS: { pending: 'Pendente' },
+    h: (tag, attrs) => { if (tag === 'option') opcoes.push(attrs.value); return {}; } };
+  vm.createContext(ctx);
+  vm.runInContext(CODIGO + '\nrenderBulk();', ctx);
+  return opcoes;
+};
+console.log(JSON.stringify({ admin: rodar('admin'), equipe: rodar('public') }));
+"""
+    r = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-2000:]
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert "__new" in d["admin"] and "1" in d["admin"]
+    assert "__new" not in d["equipe"] and "1" in d["equipe"] and "none" in d["equipe"]
+
+
+def test_bloco_do_meio_falha_e_o_aviso_conta_o_que_ja_foi_feito():
+    """Revisão volta 14: com o 2º bloco recusado, os 1000 já apagados sumiam do aviso e
+    continuavam na tela e na seleção."""
+    codigo = _bulk_max_do_js() + _trecho("  async function runBulk(", "\n  async function patchVideo(")
+    script = f"const CODIGO = {json.dumps(codigo)};\n" + r"""
+const vm = require('vm');
+const avisos = []; let gets = 0; let posts = 0;
+const ids = Array.from({ length: 2500 }, (_, i) => i + 1);
+const sel = {}; ids.forEach(id => { sel[id] = true; });
+const ctx = { console, JSON, Promise, Object,
+  S: { bulkBusy: false, sel, videos: ['velho'], categories: [], collections: [] },
+  api: async (m, path, body) => {
+    if (path !== '/bulk') { gets++; return { videos: ['novo'], categories: [], collections: [] }; }
+    posts++;
+    if (posts === 2) throw new Error('Muitos pedidos');
+    return { done: body.ids, failed: [] };
+  },
+  plural: (n, a, b) => n + ' ' + (n === 1 ? a : b), toast: (m, t) => avisos.push([m, t]),
+  renderBulk() {}, render() {}, schedulePoll() {} };
+vm.createContext(ctx);
+vm.runInContext(CODIGO + '\nthis.runBulk = runBulk;', ctx);
+(async () => {
+  await ctx.runBulk(ids, 'delete', {}, 'Excluídos');
+  console.log(JSON.stringify({ posts, gets, avisos, videos: ctx.S.videos, sel: Object.keys(ctx.S.sel).length, busy: ctx.S.bulkBusy }));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    r = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-2000:]
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert d["posts"] == 2 and d["gets"] == 1 and d["videos"] == ["novo"] and d["busy"] is False
+    assert d["sel"] == 1500
+    assert d["avisos"] == [["Excluídos: 1000 vídeos antes do erro. Muitos pedidos", "error"]]

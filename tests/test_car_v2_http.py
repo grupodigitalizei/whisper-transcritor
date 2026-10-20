@@ -15,6 +15,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 from _asgi import chamar, json_de, multipart  # noqa: E402
+from _contas import sessao  # noqa: E402
 
 _ROOT = os.path.join(os.path.dirname(__file__), "..")
 if _ROOT not in sys.path:
@@ -24,7 +25,6 @@ _spec = importlib.util.spec_from_file_location("wa_car_v2_http", os.path.join(_R
 wa = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wa)
 
-import auth  # noqa: E402
 from carousel import aiconfig, jobs, secretbox  # noqa: E402
 
 TEXTO = ("Dormir bem muda tudo. Horário fixo para deitar e acordar ajuda o corpo. "
@@ -41,11 +41,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CARROSSEL_LLM", "fake")
     for k in ("CARROSSEL_IMAGEM_PROVIDER", "ANTHROPIC_API_KEY", "GAMMA_API_KEY", "SMTP_HOST"):
         monkeypatch.delenv(k, raising=False)
-    monkeypatch.setattr(auth, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(auth, "AUTH_FILE", str(tmp_path / "auth.json"))
-    monkeypatch.setattr(auth, "SESSIONS_FILE", str(tmp_path / "sessions.json"))
-    monkeypatch.setattr(auth, "_sessions", {})
-    monkeypatch.setattr(auth, "_sessions_loaded", False)
+    _cookies.clear()
     wa.carousel_store.set_base_dir(tmp_path / "carousels")
     aiconfig.set_base_dir(tmp_path / "carousels")
     secretbox.set_base_dir(tmp_path)
@@ -59,8 +55,15 @@ def env(tmp_path, monkeypatch):
     secretbox.set_base_dir(None)
 
 
+_cookies = {}
+
+
 def cookie(role):
-    return {auth.COOKIE_NAME: auth.create_session(role)}
+    """Uma sessão por papel por teste (o dono dos carrosséis é o papel, não a pessoa).
+    Reaproveitar evita criar uma conta a cada consulta do laço que espera o job."""
+    if role not in _cookies:
+        _cookies[role] = sessao(role)
+    return _cookies[role]
 
 
 def req(role, method, path, js=None, body=b"", ctype=None):

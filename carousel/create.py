@@ -155,7 +155,7 @@ def _run(job, req, tmp, set_cid) -> str:
 
     biblioteca = ""
     if req.transcript_from:
-        biblioteca = load_library_transcript(req.transcript_from)
+        biblioteca = load_library_transcript(req.transcript_from, getattr(req, "user", None))
     job.check_cancel()
 
     # ── 2. preparar ───────────────────────────────────────────────────────

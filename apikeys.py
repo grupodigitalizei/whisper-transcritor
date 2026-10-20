@@ -76,6 +76,9 @@ def _merge_from_disk_locked() -> None:
     """Traz do disco chaves criadas/revogadas por outro processo (ex.: script)
     sem perder contadores de uso que só existem em memória."""
     global _file_mtime
+    # mtime ANTES de ler: se outro processo (a CLI revogando) gravar entre o stat e a leitura,
+    # o mtime guardado é o velho e a próxima consulta junta de novo (revisão, volta 2)
+    antes = _mtime()
     disco = auth._read_json(KEYS_FILE, {})
     if not isinstance(disco, dict):
         disco = {}
@@ -87,7 +90,7 @@ def _merge_from_disk_locked() -> None:
             _keys[kid] = rec
         elif rec.get("revoked_at") and not atual.get("revoked_at"):
             atual["revoked_at"] = rec["revoked_at"]
-    _file_mtime = _mtime()
+    _file_mtime = antes
 
 
 def _ensure_loaded_locked() -> None:
@@ -99,10 +102,20 @@ def _ensure_loaded_locked() -> None:
 
 
 def _persist_locked() -> None:
+    """Junta o que está no disco e grava, com trava de ARQUIVO além da do processo: a CLI
+    (desativar um admin revoga as chaves dele) e o servidor gravam o mesmo arquivo, e sem a
+    trava um flush do servidor entre a leitura e a gravação da CLI apagava a revogação."""
     global _dirty, _last_flush, _file_mtime
-    _merge_from_disk_locked()
-    auth._atomic_write_json(KEYS_FILE, _keys)
-    _file_mtime = _mtime()
+    import fcntl
+    os.makedirs(os.path.dirname(KEYS_FILE) or ".", exist_ok=True)
+    with open(KEYS_FILE + ".lock", "a") as trava:
+        fcntl.flock(trava, fcntl.LOCK_EX)
+        try:
+            _merge_from_disk_locked()
+            auth._atomic_write_json(KEYS_FILE, _keys)
+            _file_mtime = _mtime()        # DENTRO da trava: é o mtime do que ESTE processo gravou
+        finally:
+            fcntl.flock(trava, fcntl.LOCK_UN)
     _dirty = False
     _last_flush = time.time()
 
@@ -116,9 +129,11 @@ def _publico(rec: dict) -> dict:
 
 
 # ── CRUD ───────────────────────────────────────────────────────
-def create_key(name: str, description: str = "") -> tuple:
+def create_key(name: str, description: str = "", created_by: int | None = None,
+               created_by_label: str = "") -> tuple:
     """Cria uma chave. Devolve (registro_publico, chave_em_texto).
-    A chave em texto só existe neste retorno."""
+    A chave em texto só existe neste retorno. `created_by` é o id da conta (admin) que criou:
+    quando ela deixa de ser admin (ou é desativada), as chaves dela são revogadas."""
     name = (name or "").strip()
     description = (description or "").strip()
     if not (1 <= len(name) <= NAME_MAX):
@@ -140,6 +155,8 @@ def create_key(name: str, description: str = "") -> tuple:
             "prefix": f"{KEY_PREFIX}{kid}", "hash": _hash(chave),
             "created_at": time.time(), "last_used_at": None,
             "last_used_path": None, "use_count": 0, "revoked_at": None,
+            "created_by": int(created_by) if created_by is not None else None,
+            "created_by_label": (created_by_label or "")[:120],
         }
         _keys[kid] = rec
         _persist_locked()
@@ -168,6 +185,32 @@ def revoke(kid: str) -> bool:
             rec["revoked_at"] = time.time()
             _persist_locked()
         return True
+
+
+def active_count_by_creator(user_id: int) -> int:
+    """Chaves ATIVAS criadas pela conta `user_id` (chaves antigas, sem criador, não contam)."""
+    with _lock:
+        _ensure_loaded_locked()
+        _merge_from_disk_locked()
+        return sum(1 for r in _keys.values()
+                   if not r.get("revoked_at") and r.get("created_by") == int(user_id))
+
+
+def revoke_by_creator(user_id: int) -> list:
+    """Revoga todas as chaves ativas criadas pela conta. Devolve os prefixos revogados."""
+    feitos = []
+    with _lock:
+        _ensure_loaded_locked()
+        _merge_from_disk_locked()
+        agora = time.time()
+        for r in _keys.values():
+            if not r.get("revoked_at") and r.get("created_by") == int(user_id):
+                r["revoked_at"] = agora
+                r["revoked_reason"] = "a conta que criou deixou de ser administradora"
+                feitos.append(r.get("prefix") or r.get("id"))
+        if feitos:
+            _persist_locked()
+    return feitos
 
 
 def verify(token: str):

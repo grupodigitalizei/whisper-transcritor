@@ -4,7 +4,6 @@ Biblioteca e Transcrições são o mesmo item. Faltava simetria nos dois sentido
 a Biblioteca não entregava a transcrição, e a aba de Transcrições não entregava
 capa, legendas e metadados — cada um só sabia oferecer a própria metade.
 """
-import asyncio
 import importlib.util
 import os
 import sys
@@ -67,7 +66,7 @@ def test_historico_devolve_os_extras(ambiente, monkeypatch):
     (ambiente / "a.legendas.srt").write_bytes(b"1")
     monkeypatch.setattr(app, "_load_history", lambda: [{"file": "a.mp4", "status": "done"}])
     monkeypatch.setattr(app, "_load_media", lambda: [])
-    r = asyncio.run(app.api_history(_Req()))
+    r = app.api_history(_Req())
     assert {x["kind"] for x in r[0]["extras"]} == {".capa.jpg", ".legendas.srt"}
 
 
@@ -79,8 +78,8 @@ def test_as_duas_apis_veem_a_mesma_lista(ambiente, monkeypatch):
     hist = [{"file": "a.mp4", "status": "done"}]
     monkeypatch.setattr(app, "_load_history", lambda: hist)
     monkeypatch.setattr(app, "_load_media", lambda: [{"file": "a.mp4"}])
-    da_transcricao = asyncio.run(app.api_history(_Req()))[0]["extras"]
-    da_biblioteca = asyncio.run(app.api_media_history(_Req()))[0]["extras"]
+    da_transcricao = app.api_history(_Req())[0]["extras"]
+    da_biblioteca = app.api_media_history(_Req())[0]["extras"]
     assert da_transcricao == da_biblioteca
 
 
@@ -88,7 +87,7 @@ def test_original_apagado_nao_lista_extras(ambiente, monkeypatch):
     """Sem o arquivo, os sidecars já foram embora com ele."""
     monkeypatch.setattr(app, "_load_history", lambda: [{"file": "sumiu.mp4"}])
     monkeypatch.setattr(app, "_load_media", lambda: [])
-    assert asyncio.run(app.api_history(_Req()))[0]["extras"] == []
+    assert app.api_history(_Req())[0]["extras"] == []
 
 
 # ── Biblioteca → transcrição ────────────────────────────────────────────────

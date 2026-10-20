@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 from _asgi import chamar, json_de  # noqa: E402
+from _contas import sessao  # noqa: E402
 
 _ROOT = os.path.join(os.path.dirname(__file__), "..")
 if _ROOT not in sys.path:
@@ -56,11 +57,7 @@ def env(tmp_path, monkeypatch, request):
     monkeypatch.setattr(socket, "getaddrinfo", boom)
     monkeypatch.setenv("CARROSSEL_LLM", "fake")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.setattr(auth, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(auth, "AUTH_FILE", str(tmp_path / "auth.json"))
-    monkeypatch.setattr(auth, "SESSIONS_FILE", str(tmp_path / "sessions.json"))
-    monkeypatch.setattr(auth, "_sessions", {})
-    monkeypatch.setattr(auth, "_sessions_loaded", False)
+    _cookies.clear()
     aiconfig.set_base_dir(tmp_path / "carousels")
     secretbox.set_base_dir(tmp_path)
     db.set_base_dir(tmp_path / "videos")
@@ -96,8 +93,15 @@ def ligar_pipeline(mp4_path, caption="Legenda do post com docker.com", author="d
     carousel.configure(transcribe=transcrever)
 
 
+_cookies = {}
+
+
 def cookie(role):
-    return {auth.COOKIE_NAME: auth.create_session(role)}
+    """Uma sessão por papel por teste (o dono dos vídeos e coleções é o papel, não a
+    pessoa); reaproveitar evita criar uma conta a cada requisição."""
+    if role not in _cookies:
+        _cookies[role] = sessao(role)
+    return _cookies[role]
 
 
 def req(role, method, path, js=None, headers=None):

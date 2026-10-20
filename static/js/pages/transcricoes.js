@@ -22,8 +22,8 @@ async function setFileVisibility(id, makePublic) {
   if (makePublic) {
     const ok = await showConfirm({
       title: 'Publicar para os funcionários',
-      message: `"${f?.name || id}" passa a aparecer na Área Pública — qualquer pessoa `
-             + 'com a senha de acesso vai poder ler a transcrição e baixar o vídeo/áudio.',
+      message: `"${f?.name || id}" passa a aparecer na Área Pública — todas as contas da equipe `
+             + 'vão poder ler a transcrição e baixar o vídeo/áudio, mesmo as que não têm a aba Transcrições.',
       confirmText: 'Publicar',
     });
     if (!ok) return;
@@ -45,7 +45,7 @@ async function publishSelected(makePublic) {
     title: makePublic ? 'Publicar para os funcionários' : 'Tornar privado',
     message: makePublic
       ? `${ids.length} ${ids.length === 1 ? 'item vai' : 'itens vão'} aparecer na Área Pública — `
-        + 'quem tem a senha de acesso poderá ler as transcrições e baixar as mídias.'
+        + 'todas as contas da equipe poderão ler as transcrições e baixar as mídias, mesmo as que não têm a aba Transcrições.'
       : `${ids.length} ${ids.length === 1 ? 'item sai' : 'itens saem'} da Área Pública e volta`
         + `${ids.length === 1 ? '' : 'm'} a ser visível só para você.`,
     confirmText: makePublic ? 'Publicar' : 'Tornar privado',
@@ -1405,7 +1405,7 @@ function dlViewerFile(fmt) {
     // grupo, rola e destaca a linha ao ler ?item= (PAGE_INIT de biblioteca.js).
     function irParaBiblioteca(file) {
       closeAllDDs();
-      location.href = '/biblioteca?item=' + encodeURIComponent(file);
+      goToPage('biblioteca', { item: file });
     }
 
 

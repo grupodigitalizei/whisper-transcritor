@@ -22,6 +22,11 @@ def load_env_file(path) -> None:
         k, v = k.strip(), v.strip()
         if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
             v = v[1:-1]
+        elif v == "#" or v.startswith(("# ", "#\t")):
+            # Valor vazio seguido de comentário (`CHAVE=    # explicação`):
+            # depois do strip, o "#" fica na posição 0 e o corte abaixo, que
+            # procura " #", não o via — a variável recebia o texto do comentário.
+            v = ""
         elif " #" in v:   # comentário no fim da linha (só em valor sem aspas)
             v = v.split(" #", 1)[0].rstrip()
         if k and k not in os.environ:

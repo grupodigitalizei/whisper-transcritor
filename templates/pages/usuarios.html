@@ -1,0 +1,238 @@
+{% extends "layout.html" %}
+{% block head %}
+  <link rel="stylesheet" href="{{ asset('contas/conta.css') }}" />
+{% endblock %}
+{% block content %}
+    <!-- Conta > Usuários: contas, módulos (abas) de cada pessoa, convites,
+         sessões e a auditoria. Só administrador (menu .admin-only, redirect da
+         equipe e 403 nas APIs); admin sem 2FA recebe 409 precisa_2fa das APIs
+         e a tela mostra o caminho para Minha conta. Dados de
+         GET /api/contas/admin/usuarios — nada de pessoa nasce no HTML. -->
+    <div class="card" id="card-usuarios" role="region" aria-labelledby="page-title">
+      <div class="subs-body">
+
+        <div class="usr-topo" id="usr-topo">
+          <div class="seg-tabs usr-tabs" role="tablist" aria-label="Seções de usuários">
+            <button type="button" class="seg-tab" role="tab" id="usr-tab-lista" aria-selected="true"
+                    aria-controls="usr-painel-lista" tabindex="0"
+                    onclick="abrirAbaUsuarios('lista')" onkeydown="teclaAbaUsuarios(event)">Usuários</button>
+            <button type="button" class="seg-tab" role="tab" id="usr-tab-auditoria" aria-selected="false"
+                    aria-controls="usr-painel-auditoria" tabindex="-1"
+                    onclick="abrirAbaUsuarios('auditoria')" onkeydown="teclaAbaUsuarios(event)">Auditoria</button>
+          </div>
+          <button type="button" class="btn btn-primary" id="usr-novo-btn" onclick="abrirNovoUsuario()" disabled>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            Novo usuário
+          </button>
+        </div>
+        <div class="pub-msg" id="usr-msg" role="status" aria-live="polite"></div>
+
+        <!-- Estado vazio: 409 precisa_2fa, 403 ou falha de carga -->
+        <section class="subs-panel" id="usr-bloqueio" hidden aria-labelledby="usr-bloqueio-titulo">
+          <div class="subs-empty">
+            <h2 class="subs-empty-title" id="usr-bloqueio-titulo"></h2>
+            <p class="subs-empty-text" id="usr-bloqueio-texto"></p>
+            <p style="margin-top:14px">
+              <a class="btn btn-primary" id="usr-bloqueio-acao" href="/conta#2fa" hidden>Ir para Minha conta</a>
+            </p>
+          </div>
+        </section>
+
+        <!-- ── Aba: Usuários ── -->
+        <section class="subs-panel" id="usr-painel-lista" role="tabpanel" aria-labelledby="usr-tab-lista">
+          <h2 class="subs-panel-title" id="usr-titulo-contas" tabindex="-1">Contas <span class="subs-count" id="usr-contagem"></span></h2>
+          <p class="subs-panel-hint">
+            Não existe cadastro público: só entra quem você criar ou convidar aqui. Administradores veem tudo;
+            a equipe vê só os módulos liberados e, no acervo, só o que estiver marcado como Público.
+          </p>
+          <div class="integ-note integ-note-warn" id="usr-sem-email" hidden>
+            O e-mail não está configurado neste servidor (<code>RESEND_API_KEY</code>, <code>EMAIL_FROM</code>
+            e <code>PUBLIC_URL</code>). Crie a conta aqui e gere o link de convite no terminal:
+            <code>./venv/bin/python -m contas.cli convite &lt;e-mail&gt;</code>
+          </div>
+          <div class="usr-tabela-wrap">
+            <table class="usr-tabela" id="usr-tabela">
+              <caption class="sr-only">Contas do Transcritor</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Pessoa</th>
+                  <th scope="col">Papel</th>
+                  <th scope="col">Situação</th>
+                  <th scope="col">2FA</th>
+                  <th scope="col">Convite</th>
+                  <th scope="col">Último login</th>
+                  <th scope="col">Sessões</th>
+                  <th scope="col"><span class="sr-only">Ações</span></th>
+                </tr>
+              </thead>
+              <tbody id="usr-corpo">
+                <tr><td colspan="8" class="ct-carregando">Carregando…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ── Aba: Auditoria ── -->
+        <section class="subs-panel" id="usr-painel-auditoria" role="tabpanel" aria-labelledby="usr-tab-auditoria" hidden>
+          <h2 class="subs-panel-title">Auditoria</h2>
+          <p class="subs-panel-hint">
+            Entradas, saídas, trocas de senha e mudanças de acesso, das mais novas para as mais antigas.
+            O registro é só de inclusão: nada aqui pode ser editado, e o que tem menos de 90 dias não pode ser apagado.
+          </p>
+          <div class="usr-aud" id="usr-aud-lista"></div>
+          <button type="button" class="btn btn-ghost usr-mais" id="usr-aud-mais" onclick="carregarMaisAuditoria()" hidden>Carregar mais</button>
+        </section>
+
+      </div>
+    </div><!-- /#card-usuarios -->
+{% endblock %}
+
+{% block modals %}
+<!-- Novo usuário -->
+    <div class="overlay" id="usr-novo-overlay" role="dialog" aria-modal="true" aria-labelledby="usr-novo-titulo"
+         onclick="if (event.target === this) fecharModalUsuarios('usr-novo-overlay')" onkeydown="teclaModalUsuarios(event, 'usr-novo-overlay')">
+      <form method="post" class="modal usr-modal" id="usr-novo-form" onsubmit="criarUsuario(event)" novalidate>
+        <div class="modal-head">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>
+          <h2 class="modal-title" id="usr-novo-titulo">Novo usuário</h2>
+          <button type="button" class="modal-close" onclick="fecharModalUsuarios('usr-novo-overlay')" aria-label="Fechar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label class="field-label" for="usr-novo-email">E-mail</label>
+            <input type="email" id="usr-novo-email" class="input" maxlength="254" autocomplete="off"
+                   autocapitalize="off" spellcheck="false" inputmode="email" required aria-describedby="usr-novo-msg" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="usr-novo-nome">Nome <span class="field-optional">(opcional)</span></label>
+            <input type="text" id="usr-novo-nome" class="input" maxlength="240" autocomplete="off" />
+          </div>
+          <label class="integ-check">
+            <input type="checkbox" id="usr-novo-admin" onchange="alternarAdminNovoUsuario()" />
+            <span><strong>Administrador</strong> — vê e administra tudo, inclusive esta tela.</span>
+          </label>
+          <!-- criar um administrador pede a SUA senha (decisão: um cookie de admin roubado não
+               pode, sozinho, criar um admin para o invasor) -->
+          <div class="field" id="usr-novo-senha-wrap" hidden>
+            <input type="email" class="usr-usuario-oculto" autocomplete="username" tabindex="-1" aria-hidden="true" style="display:none" />
+            <label class="field-label" for="usr-novo-senha">A sua senha (de administrador)</label>
+            <input type="password" id="usr-novo-senha" class="input" autocomplete="current-password"
+                   autocapitalize="off" spellcheck="false" maxlength="1024" aria-describedby="usr-novo-msg" />
+          </div>
+          <fieldset class="usr-modulos" id="usr-novo-modulos">
+            <legend class="field-label">Módulos que a pessoa vê</legend>
+            <div class="usr-modulos-lista" id="usr-novo-modulos-lista"></div>
+            <small class="field-hint" id="usr-novo-modulos-hint">
+              Os módulos "só administrador" ficam fora do alcance da equipe de propósito.
+            </small>
+          </fieldset>
+          <div class="field">
+            <label class="integ-check" id="usr-novo-convite-rotulo">
+              <input type="checkbox" id="usr-novo-convite" aria-describedby="usr-novo-convite-hint" />
+              <span>Enviar convite por e-mail</span>
+            </label>
+            <small class="field-hint" id="usr-novo-convite-hint"></small>
+          </div>
+          <div class="pub-msg" id="usr-novo-msg" role="status" aria-live="polite"></div>
+        </div>
+        <div class="modal-foot">
+          <button type="submit" class="btn btn-primary-lg" id="usr-novo-salvar">Criar conta</button>
+          <button type="button" class="btn btn-secondary-lg" onclick="fecharModalUsuarios('usr-novo-overlay')">Cancelar</button>
+        </div>
+      </form>
+    </div>
+
+<!-- Editar módulos -->
+    <div class="overlay" id="usr-modulos-overlay" role="dialog" aria-modal="true" aria-labelledby="usr-modulos-titulo"
+         onclick="if (event.target === this) fecharModalUsuarios('usr-modulos-overlay')" onkeydown="teclaModalUsuarios(event, 'usr-modulos-overlay')">
+      <form method="post" class="modal usr-modal" onsubmit="salvarModulosUsuario(event)" novalidate>
+        <div class="modal-head">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+          <h2 class="modal-title" id="usr-modulos-titulo">Módulos</h2>
+          <button type="button" class="modal-close" onclick="fecharModalUsuarios('usr-modulos-overlay')" aria-label="Fechar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="dialog-message" id="usr-modulos-texto" style="display:block"></p>
+          <fieldset class="usr-modulos">
+            <legend class="sr-only">Módulos liberados</legend>
+            <div class="usr-modulos-lista" id="usr-modulos-lista"></div>
+          </fieldset>
+          <div class="pub-msg" id="usr-modulos-msg" role="status" aria-live="polite"></div>
+        </div>
+        <div class="modal-foot">
+          <button type="submit" class="btn btn-primary-lg" id="usr-modulos-salvar">Salvar módulos</button>
+          <button type="button" class="btn btn-secondary-lg" onclick="fecharModalUsuarios('usr-modulos-overlay')">Cancelar</button>
+        </div>
+      </form>
+    </div>
+
+<!-- Desligar o 2FA de outra pessoa: pede a senha DO ADMIN -->
+    <div class="overlay" id="usr-senha-overlay" role="alertdialog" aria-modal="true" aria-labelledby="usr-senha-titulo"
+         aria-describedby="usr-senha-texto"
+         onclick="if (event.target === this) fecharModalUsuarios('usr-senha-overlay')" onkeydown="teclaModalUsuarios(event, 'usr-senha-overlay')">
+      <form method="post" class="modal usr-modal" onsubmit="confirmarSenhaUsuarios(event)" novalidate>
+        <div class="modal-head">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--red)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+          <h2 class="modal-title" id="usr-senha-titulo">Desligar a verificação em duas etapas</h2>
+          <button type="button" class="modal-close" onclick="fecharModalUsuarios('usr-senha-overlay')" aria-label="Fechar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="dialog-message" id="usr-senha-texto" style="display:block"></p>
+          <input type="email" class="usr-usuario-oculto" autocomplete="username" tabindex="-1" aria-hidden="true" style="display:none" />
+          <div class="field">
+            <label class="field-label" for="usr-senha-campo">A sua senha (de administrador)</label>
+            <div class="ct-senha-wrap">
+              <input type="password" id="usr-senha-campo" class="input ct-input-senha" autocomplete="current-password"
+                     autocapitalize="off" spellcheck="false" maxlength="1024" aria-describedby="usr-senha-msg" />
+              <button type="button" class="login-eye" onclick="alternarSenhaUsuarios(this)" aria-controls="usr-senha-campo" aria-label="Mostrar senha" title="Mostrar senha">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="pub-msg" id="usr-senha-msg" role="status" aria-live="polite"></div>
+        </div>
+        <div class="modal-foot">
+          <button type="submit" class="btn btn-danger-lg" id="usr-senha-salvar">Desligar</button>
+          <button type="button" class="btn btn-secondary-lg" onclick="fecharModalUsuarios('usr-senha-overlay')">Cancelar</button>
+        </div>
+      </form>
+    </div>
+
+<!-- Remover conta: confirma digitando o e-mail -->
+    <div class="overlay" id="usr-remover-overlay" role="alertdialog" aria-modal="true" aria-labelledby="usr-remover-titulo"
+         aria-describedby="usr-remover-texto"
+         onclick="if (event.target === this) fecharModalUsuarios('usr-remover-overlay')" onkeydown="teclaModalUsuarios(event, 'usr-remover-overlay')">
+      <form method="post" class="modal usr-modal" onsubmit="confirmarRemoverUsuario(event)" novalidate>
+        <div class="modal-head">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--red)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+          <h2 class="modal-title" id="usr-remover-titulo">Remover conta</h2>
+          <button type="button" class="modal-close" onclick="fecharModalUsuarios('usr-remover-overlay')" aria-label="Fechar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="dialog-message" id="usr-remover-texto" style="display:block"></p>
+          <div class="field">
+            <label class="field-label" for="usr-remover-campo">Digite o e-mail da conta para confirmar</label>
+            <input type="text" id="usr-remover-campo" class="input" autocomplete="off" autocapitalize="off"
+                   spellcheck="false" oninput="conferirRemoverUsuario()" aria-describedby="usr-remover-msg" />
+          </div>
+          <div class="pub-msg" id="usr-remover-msg" role="status" aria-live="polite"></div>
+        </div>
+        <div class="modal-foot">
+          <button type="submit" class="btn btn-danger-lg" id="usr-remover-salvar" aria-disabled="true">Remover de vez</button>
+          <button type="button" class="btn btn-secondary-lg" onclick="fecharModalUsuarios('usr-remover-overlay')">Cancelar</button>
+        </div>
+      </form>
+    </div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('js/pages/usuarios.js') }}" defer></script>
+{% endblock %}

@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="referrer" content="same-origin" />
+  <title>Entrar — Transcritor</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <!-- Tema claro por padrão; respeita a escolha salva (mesma da tela principal).
+       Roda antes do CSS para não piscar o tema errado. Não carrega dado nenhum. -->
+  <script>
+    (function () {
+      try {
+        if (localStorage.getItem('whisper-theme') === 'dark')
+          document.documentElement.setAttribute('data-theme', 'dark');
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/contas/auth.css" />
+  <script src="/static/contas/auth.js" defer></script>
+</head>
+<!-- NÃO HÁ CADASTRO, de propósito: quem libera o acesso é o administrador
+     (cria a conta ou manda o convite). A tela só sabe entrar. -->
+<body class="login-body" data-tela="login">
+
+  <main class="login-shell">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="login-brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="6" x2="16" y2="18"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+        </div>
+        <span class="login-brand-name">Transcritor</span>
+      </div>
+
+      <!-- ═══ Etapa 1: e-mail e senha ═══ -->
+      <section id="etapa-senha" aria-labelledby="titulo-senha">
+        <h1 class="login-title" id="titulo-senha" tabindex="-1">Entrar</h1>
+        <p class="login-sub">Entre com o e-mail e a senha da sua conta.</p>
+
+        <!-- method="post": quem trata o envio é o auth.js (defer). Se a pessoa (ou o
+             gerenciador de senhas) envia antes de ele carregar, ou se ele falha, o
+             navegador mandaria o formulário por GET — e-mail e SENHA na URL, no
+             histórico e no autocompletar da barra. Por POST, cai num 405 e nada vaza. -->
+        <form method="post" class="login-form" id="form-senha" autocomplete="on" novalidate>
+          <div class="auth-campo">
+            <label class="login-label" for="login-email">E-mail</label>
+            <input type="email" id="login-email" name="username" class="login-input auth-input-simples"
+                   placeholder="voce@exemplo.com" autocomplete="username" inputmode="email"
+                   autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" required
+                   aria-describedby="msg-senha" />
+          </div>
+
+          <div class="auth-campo">
+            <label class="login-label" for="login-senha">Senha</label>
+            <div class="login-input-wrap">
+              <input type="password" id="login-senha" name="password" class="login-input"
+                     placeholder="••••••••••" autocomplete="current-password"
+                     autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="1024" required
+                     aria-describedby="msg-senha" />
+              <button type="button" class="login-eye" data-mostrar="login-senha"
+                      aria-label="Mostrar senha" title="Mostrar senha" aria-pressed="false">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+            <a class="auth-link auth-link-esqueci" href="/recuperar-senha">Esqueci minha senha</a>
+          </div>
+
+          <div class="login-msg" id="msg-senha" role="status" aria-live="polite"></div>
+
+          <button type="submit" class="login-submit" id="enviar-senha">Entrar</button>
+        </form>
+      </section>
+
+      <!-- ═══ Etapa 2: código da verificação em duas etapas ═══
+           Só aparece para quem ativou o 2FA. O texto não muda conforme a
+           conta: qualquer diferença aqui viraria um oráculo de quem usa 2FA. -->
+      <section id="etapa-codigo" aria-labelledby="titulo-codigo" hidden>
+        <h1 class="login-title" id="titulo-codigo" tabindex="-1">Confirme que é você</h1>
+        <p class="login-sub">Abra o aplicativo autenticador e digite o código de seis dígitos —
+          ou use um dos códigos de recuperação que você guardou.</p>
+
+        <form method="post" class="login-form" id="form-codigo" autocomplete="on" novalidate>
+          <!-- Usuário escondido: o gerenciador de senha só oferece o código
+               de uso único se o formulário disser DE QUAL conta ele é (o
+               e-mail ficou na etapa 1, que sumiu da tela). -->
+          <input type="text" id="codigo-usuario" name="username" autocomplete="username"
+                 readonly hidden tabindex="-1" />
+
+          <div class="auth-campo">
+            <!-- Nada de "login" no id do código: o 1Password lê "login" no id
+                 como "aqui vai o usuário" e digita o e-mail no campo (visto
+                 no GC Digital Care, 2026-10-11). -->
+            <label class="login-label" for="codigo-2fa">Código do aplicativo ou código de recuperação</label>
+            <input type="text" id="codigo-2fa" name="totp" class="login-input auth-input-simples auth-input-codigo"
+                   placeholder="123456 ou ABCD-1234" inputmode="text" autocomplete="one-time-code"
+                   autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="20" required
+                   aria-describedby="codigo-ajuda msg-codigo" />
+            <p class="auth-ajuda" id="codigo-ajuda">O código do aplicativo muda a cada 30 segundos.
+              O de recuperação (ex.: ABCD-1234) vale uma vez só, com ou sem o hífen.</p>
+          </div>
+
+          <div class="login-msg" id="msg-codigo" role="status" aria-live="polite"></div>
+
+          <button type="submit" class="login-submit" id="enviar-codigo">Confirmar e entrar</button>
+          <button type="button" class="auth-botao-sec" id="voltar-senha">← Voltar</button>
+        </form>
+
+        <p class="auth-quem">Entrando como <strong id="codigo-email"></strong>.</p>
+      </section>
+
+      <p class="login-foot">Não tem acesso? Peça ao administrador.</p>
+    </div>
+  </main>
+
+</body>
+</html>

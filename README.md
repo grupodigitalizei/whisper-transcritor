@@ -58,6 +58,7 @@ níveis (leve/médio/forte); o diálogo mostra a estimativa real antes de confir
 
 - macOS (testado) ou Linux
 - Python 3.10+ (o `yt-dlp-ejs`, usado para baixar do YouTube, exige 3.10+) — `./install.sh` detecta e instala isso automaticamente
+- SQLite **3.35+** ligado a esse Python (as contas usam `UPDATE … RETURNING`). O dos Pythons de python.org/Homebrew e o do Ubuntu 22.04/Debian 12 em diante servem; o do Ubuntu 20.04 (3.31) não. `./install.sh` confere e o app se recusa a abrir o banco de contas com um mais velho
 - ffmpeg — `./install.sh` também cuida disso
 - **[ego lite](https://lite.ego.app)** — opcional, necessário **apenas** para a aba **Redes Sociais** (Instagram). Instale e faça login no instagram.com uma vez.
 
@@ -164,22 +165,242 @@ acima).
 
 ---
 
-## 🔐 Acesso e Área Pública
+## 🔐 Acesso: contas, módulos e Área Pública
 
-O app pede senha. Existem **dois acessos**, cada um com sua senha:
+Cada pessoa entra com **o próprio e-mail e senha** (não existe mais senha
+compartilhada). Não há cadastro público: o administrador cria ou convida as
+contas. O modelo é o do GC Digital Care, portado para FastAPI + SQLite
+(pacote `contas/`, banco `.whisper_data/contas/contas.db`).
 
-| Acesso | Quem usa | O que vê |
-|--------|----------|----------|
-| **Admin** | você | **Tudo** — todo o acervo, privado e público, mais Configurações e Redes Sociais |
-| **Equipe** | funcionários | **Só o que você marcou como Público** — sem Redes Sociais |
+| Conta | Quem usa | O que vê |
+|-------|----------|----------|
+| **Administrador** | você | **Tudo** — todo o acervo, privado e público, mais Configurações, Redes Sociais e *Conta → Usuários* |
+| **Equipe** (não-admin) | funcionários | **Só o que você marcou como Público**, e só nas abas (módulos) liberadas na conta dela |
 
-A primeira execução gera as duas senhas e as imprime no terminal — **anote, elas
-não podem ser recuperadas depois**, só trocadas em *Configurações → Área Pública*.
-Para redefinir uma senha esquecida sem mexer em JSON:
+Todas as contas da equipe compartilham o **mesmo acervo público** — como era com
+a senha única. O que muda é que cada pessoa tem login próprio, pode ser
+desativada sozinha, e você escolhe quais abas ela vê.
 
-```bash
-WHISPER_ADMIN_PASSWORD='sua-nova-senha' ./venv/bin/python whisper-app.py
-```
+**Segurança do login** (resumo; o porquê de cada item está nos comentários de `contas/`):
+
+- senha com no mínimo 10 caracteres, guardada como hash **scrypt** (formato do
+  werkzeug: `scrypt:32768:8:1$salt$hash`), nunca em texto;
+- sessão no servidor: o cookie `wt_sessao` (HttpOnly) leva o token e o banco
+  guarda só o sha256 dele; vale **30 dias** (`WHISPER_SESSAO_DIAS`);
+- proteção CSRF: toda ação que muda algo precisa do cabeçalho `X-WT-CSRF`
+  com o token da sessão (o `common.js` põe sozinho), além da checagem de Origin;
+- **trava por e-mail**: 8 senhas erradas em 15 min trancam aquele e-mail por
+  15 min — inclusive com a senha certa; o link de recuperação e os comandos de
+  resgate `definir-senha` e `desligar-2fa` (e o "Desligar verificação em duas
+  etapas" de Conta > Usuários) soltam a trava na hora;
+- **verificação em duas etapas (TOTP)** em *Minha conta*: QR para o aplicativo
+  autenticador (Google Authenticator, 1Password…), 8 códigos de recuperação de
+  uso único; o administrador **precisa** dela para abrir *Conta → Usuários*
+  (`WHISPER_2FA_ADMIN=0` desliga essa exigência). Com o 2FA ligado, **trocar de
+  aparelho e desligar** pedem a senha **e** um código (do aplicativo ou de
+  recuperação), e **gerar códigos novos** pede a senha e um código do aplicativo;
+- **código errado depois da senha certa** manda um alerta por e-mail para a dona da
+  conta (no máximo 1 por hora; só com o e-mail configurado) — sinal de senha vazada;
+- **ações de administrador que mudam quem administra** — criar um admin, tornar ou
+  tirar alguém de admin, desativar ou reativar um admin — pedem a **senha de quem
+  faz**. O 2FA de outra pessoa sai pela tela só se ela não for admin (nem tiver
+  deixado de ser há menos de 30 dias); o de um admin, só pelo terminal;
+- **IP de origem** (auditoria e sessões): o `X-Forwarded-For` só é lido com
+  `WHISPER_TRUST_PROXY=1` (desligado, todo acesso pelo túnel aparece como 127.0.0.1,
+  mas ninguém forja o IP); ligue só atrás de um proxy que grava o cabeçalho;
+- auditoria (entradas, falhas, trocas de senha, 2FA, ações de admin) em
+  *Conta → Usuários → Auditoria* — somente inserção, nunca guarda senha, token
+  nem link.
+
+### Primeiro acesso (migração da senha compartilhada)
+
+No dia da troca, ninguém consegue entrar até você criar a sua conta:
+
+1. Atualize o código, reinstale as dependências (entrou o `segno`, do QR code
+   do 2FA) e reinicie o app:
+   ```bash
+   ./venv/bin/python -m pip install -r requirements.txt
+   ```
+   O terminal mostra
+   `Nenhuma conta de administrador. Crie a sua: cd <pasta do app> && <python do venv> -m contas.cli criar-admin seu@email`
+   (com os caminhos reais desta máquina: o `python3` do sistema no macOS não tem
+   `hashlib.scrypt` e não serve).
+   A senha antiga e as sessões antigas deixam de valer (o cookie mudou de nome).
+2. Da raiz do repositório, crie a sua conta (a senha é pedida no terminal, duas vezes):
+   ```bash
+   ./venv/bin/python -m contas.cli criar-admin seu@email --nome "Seu Nome"
+   ```
+3. Entre em `/login`, abra **Minha conta** e ative a **verificação em duas
+   etapas** (guarde os códigos de recuperação).
+4. Em **Conta → Usuários**, crie a conta de cada pessoa da equipe e marque os
+   módulos dela. Com e-mail configurado (abaixo), ela recebe um convite para
+   criar a senha; sem e-mail, gere o link no terminal e mande pelo canal de
+   sempre:
+   ```bash
+   ./venv/bin/python -m contas.cli convite pessoa@email --nome "Nome"
+   ```
+5. `.whisper_data/auth.json` e `.whisper_data/sessions.json` (do login antigo)
+   ficam parados no disco e são ignorados. Nada é apagado automaticamente —
+   apague-os à mão quando quiser. Se existir `.whisper_data/senhas-iniciais.txt`
+   (senhas geradas pela versão antiga), apague também. E apague **onde mais você
+   tiver anotado as duas senhas compartilhadas antigas** (admin e equipe) — um
+   `.env.senhas` ou outro arquivo `.env.*` na pasta do app (fica fora do git, então
+   não aparece no `git status`), uma nota, o gerenciador de senhas. Elas não abrem
+   mais o app, mas continuam valendo onde tiverem sido reaproveitadas.
+   `WHISPER_ADMIN_PASSWORD` e `WHISPER_PUBLIC_PASSWORD` agora são **ignoradas**:
+   tire as duas do `.env` e de qualquer script de inicialização (ficariam lá com a
+   senha antiga em texto puro). Prefira apagar `sessions.json` **no dia da troca**:
+   se um dia voltar para a versão antiga, ela aceitaria os cookies de até 30 dias.
+6. **Chaves de API antigas.** As chaves criadas antes das contas não guardam quem as
+   criou, então não são revogadas sozinhas quando alguém deixa de ser admin (as novas
+   são). Revise a lista em *Configurações e Integrações → API e webhooks* e revogue as
+   que não reconhece; recrie as que ainda usa.
+7. **Roteiros da época da senha compartilhada:** os que a equipe fez continuam visíveis
+   (e editáveis) para toda conta com o módulo Roteiros, marcados "Equipe (antes das
+   contas)"; os do admin antigo só o administrador vê. Os roteiros novos são por pessoa.
+8. **Não recrie o banco de contas do zero mantendo o resto:** o dono de cada roteiro é o número
+   da conta (`u:<id>`); um `contas.db` novo reaproveitaria os números e entregaria roteiros
+   antigos a contas novas. Para recomeçar as contas, apague também `.whisper_data/roteiros`.
+
+> **Voltar para a versão antiga (rollback).** A versão antiga não conhece a pasta
+> `.whisper_data/contas` e a mostra em *Armazenamento → Sobras* como apagável — **não
+> apague**: ali estão todas as contas, o 2FA e a auditoria. A volta também reativa a
+> senha compartilhada antiga (`auth.json`).
+
+### E-mail (convite e "esqueci minha senha")
+
+Os e-mails saem pela API do [Resend](https://resend.com). Preencha no `.env`
+(ver `.env.example`) — só liga com os **três** primeiros preenchidos:
+
+| Variável | O que é |
+|----------|---------|
+| `RESEND_API_KEY` | chave da API do Resend |
+| `EMAIL_FROM` | remetente, `Transcritor <nao-responda@seudominio.com>` (domínio verificado no Resend) |
+| `PUBLIC_URL` | endereço que a equipe abre, sem barra final (ex. `https://mac.tailnet.ts.net`) — vai nos links |
+| `EMAIL_REPLY_TO` | opcional: para onde vão as respostas |
+
+**Depois de mudar o `.env`, reinicie o app.** O servidor só lê o `.env` no
+boot; a CLI lê a cada comando. Então o `contas.cli email-teste` pode passar
+enquanto *Conta → Usuários* ainda diz "E-mail não configurado", até o restart.
+
+O `PUBLIC_URL` precisa ser um endereço **https** que chegue ao app: o servidor
+só escuta em `127.0.0.1:7860` e, fora de 127.0.0.1, o cookie de sessão sai
+`Secure` (só grava em HTTPS). Então **não** serve o IP da rede local
+(`http://192.168.0.10:7860`): nada atende nele, e mesmo atrás de um proxy em
+http o login não fica de pé. Use o endereço do Tailscale (`*.ts.net`) ou um
+proxy reverso com HTTPS que encaminhe para `127.0.0.1:7860`. Se o host não for
+`*.ts.net` (domínio próprio atrás de outro proxy), ponha o mesmo host em
+`WHISPER_ALLOWED_HOSTS` (lista separada por vírgula); sem isso o servidor recusa
+o host com 421 "Host não permitido." e o link do e-mail não abre. O boot, o
+`email-teste`, o `convite` e o `link-recuperacao` avisam nos dois casos.
+
+Sem e-mail configurado o app funciona igual: o convite e o link de
+recuperação saem **só pelo terminal** (o servidor nunca devolve link de senha
+numa resposta HTTP). O link de recuperação vale 30 min (`WHISPER_RESET_MIN`) e o
+de convite 72 h (`WHISPER_CONVITE_HORAS`). Gerar um link no terminal mata os
+anteriores. O mandado por e-mail pelo admin (tela ou `--enviar`) só mata os
+anteriores **se o e-mail sair**: com o Resend recusando, o link que a pessoa já
+tinha continua valendo. O "esqueci minha senha" segue a mesma regra (como no GC):
+quando o e-mail novo sai, os links anteriores morrem — pedir um novo é o jeito de
+matar um link que vazou, e o mais novo, que está na caixa da pessoa, sempre vale.
+Usar qualquer link, ou trocar a senha por qualquer caminho, mata todos os pendentes.
+
+Ao abrir o link, o endereço com o token **não fica no navegador**: o servidor guarda
+o token num cookie (HttpOnly, 30 min, só da rota que troca a senha) e mostra a página
+sem ele. O cookie vale só para a página que abriu o link (o segredo dela fica só na
+memória): reabrir o endereço pelo histórico, reabrir uma aba fechada ou recarregar pede
+para abrir o link do e-mail de novo — ele continua valendo até a senha ser salva.
+
+Quem foi convidado e ainda tem o convite na validade recebe pelo "esqueci" o
+**próprio convite de novo** (e não um link de recuperação), até 3 vezes por
+hora; cada convite que sai mata os anteriores. Esse reenvio tem teto próprio e
+não gasta os 3 envios por hora do "Reenviar convite" do menu Ações.
+
+Outras variáveis (todas opcionais, com o padrão): `WHISPER_SESSAO_DIAS=30`,
+`WHISPER_2FA_ADMIN=1`, `WHISPER_LOGIN_MAX_TENTATIVAS=8`,
+`WHISPER_LOGIN_TRAVA_MIN=15`, `WHISPER_2FA_DESAFIO_MIN=5`,
+`WHISPER_2FA_DESAFIO_TENTATIVAS=5`, `WHISPER_TOTP_EMISSOR=Transcritor`,
+`WHISPER_TRUST_PROXY=0` (IP de origem pelo `X-Forwarded-For`: ligue só atrás de um proxy),
+`RESEND_TIMEOUT_S=10`.
+
+O QR code do 2FA usa o pacote opcional `segno` (está no `requirements.txt`).
+Sem ele, a tela mostra o segredo para digitar no aplicativo autenticador.
+
+> **Backup: a chave mestra entra junto com o banco.** O segredo do 2FA e os
+> códigos de recuperação dependem do arquivo `.whisper_data/.carousel_secret`
+> (oculto, 0600). Sem ele, o app cria outra chave e **todas as contas com 2FA
+> deixam de conseguir entrar** — nem pelo aplicativo, nem pelos códigos de papel.
+> O boot avisa no terminal quando isso acontece, com a lista das contas; a saída
+> é restaurar o arquivo do backup ou rodar `desligar-2fa` para cada uma.
+
+### Linha de comando (`python -m contas.cli`)
+
+Rode da raiz do repositório, com o Python do venv (`./venv/bin/python -m contas.cli …`).
+A CLI lê o mesmo `.env` do app. É o caminho de resgate: quem tem o terminal do
+servidor já tem acesso a tudo, por isso só ela imprime link de senha.
+
+| Comando | O que faz |
+|---------|-----------|
+| `criar-admin <email> [--nome N] [--senha-stdin]` | Cria uma conta de administrador com senha |
+| `promover <email>` | Torna administradora uma conta que já existe |
+| `definir-senha <email> [--senha-stdin]` | Troca a senha da pessoa, derruba as sessões dela e solta a trava de login |
+| `link-recuperacao <email> [--enviar]` | Imprime o link de redefinir senha (ou manda por e-mail com `--enviar`). Para quem ainda não criou a senha, recusa e manda usar `convite` |
+| `convite <email> [--nome N] [--admin] [--enviar]` | Cria a conta (sem senha) se não existir e imprime o link de convite (ou manda por e-mail) |
+| `listar` | Lista as contas: admin, ativa, senha (ou convite pendente), 2FA, último login, módulos |
+| `desligar-2fa <email>` | Desliga a verificação em duas etapas de quem perdeu o telefone e os códigos (e solta a trava de login) |
+| `desativar <email>` / `ativar <email>` | Bloqueia ou libera a conta (o último administrador ativo não pode ser desativado) |
+| `email-teste <destino>` | Manda um e-mail de teste para conferir a configuração do Resend |
+| `podar` | Aplica as retenções: auditoria com mais de 90 dias, links de senha usados/vencidos, sessões e desafios encerrados, tentativas antigas (o login já faz isso sozinho; o comando é para rodar à mão ou num cron) |
+
+`--senha-stdin` lê a senha de uma linha da entrada padrão (para scripts); sem
+ele, a senha é pedida duas vezes sem aparecer na tela.
+
+### Módulos (abas por pessoa)
+
+Em *Conta → Usuários* você escolhe, para cada conta da equipe, quais destes
+módulos ela vê: **Transcrições**, **Biblioteca de conhecimento**, **Repositório de
+Mídia**, **Download Avançado**, **Carrosséis** e **Roteiros** (conta nova já vem
+com os seis — é o acesso que a equipe tinha). Em Roteiros cada pessoa vê só os
+próprios roteiros; o administrador vê todos, com o nome de quem criou. As abas de
+administração (Enviar, Transcrições Públicas, Assinaturas, Redes Sociais,
+Armazenamento, Comprimir, Configurações e Integrações — Geral, IA, Roteiros, API e
+webhooks —, Usuários) continuam só do administrador.
+*Minha conta* (`/conta`) é de todo mundo.
+
+Sem o módulo, a aba some do menu, a página leva para a primeira tela liberada
+e a API do módulo responde `403`.
+
+> **Limitação conhecida — módulo Transcrições.** Ele esconde a **página e o
+> menu** de Transcrições, mas **não** barra as APIs de LEITURA e de transcrever
+> (`/api/history`, `/api/transcribe`…): elas são usadas também pelo botão
+> "Transcrever" do topo e por outras abas (Biblioteca, Download). Quem não tem o
+> módulo ainda consegue, pela API, listar e transcrever itens públicos.
+> As ações que **mudam o acervo** por essas rotas divididas são barradas
+> (`403`): apagar (`DELETE /api/delete/…`, inclusive o original) e renomear
+> exigem **Transcrições**; criar pasta, mover para pasta,
+> cancelar/pausar/retomar transcrição e tentar de novo exigem **Transcrições ou
+> Biblioteca** (as duas telas fazem isso). Renomear e apagar pasta são **só do
+> administrador**, com ou sem módulo.
+>
+> **Repositório de Mídia e Download** barram as APIs que só a aba deles usa
+> (Repositório: listar, apagar um item por vez, baixar com extras e baixar em ZIP —
+> apagar em lote e "Excluir o post inteiro" são só do administrador; Download: o
+> download avançado e a leitura de playlist).
+>
+> **Rotas divididas entre abas — basta ter UM dos módulos que as usam** (quem não
+> tem nenhum recebe `403`): baixar o arquivo original (`/api/download-media/`), abrir
+> os extras (`/api/media-extra/`) e o ZIP com o original
+> (`/api/download-with-original/`) exigem **Transcrições ou Repositório de Mídia**;
+> os downloads do botão do topo — o simples (`/api/yt-download-only`) e o **"Apenas
+> baixar" em lote** (`POST /api/transcribe-batch` com `transcribe=false`, até 150
+> links) — exigem **Repositório de Mídia, Transcrições ou Download Avançado**. Criar
+> uma pasta nova pelo campo "pasta" das rotas de transcrever também exige
+> Transcrições ou Repositório (pasta que já existe vale para todos). Biblioteca de
+> conhecimento, Carrosséis e Roteiros têm API própria e são barrados por inteiro.
+>
+> **Chaves de API (D1):** cada chave guarda quem a criou. Quando essa conta deixa de
+> ser administradora ou é desativada (pela tela ou pela CLI), as chaves dela são
+> revogadas na hora — a tela avisa quantas antes de confirmar.
 
 ### Como um item vai para a Área Pública
 
@@ -211,18 +432,27 @@ item privado recebe `404`, não o arquivo. Concretamente, para o acesso da equip
   um endpoint social novo já nasce fechado. Ela usa a sua sessão logada do
   Instagram (via ego lite) — é ferramenta de administração, não de acervo.
 
-As abas que a equipe **tem**: Transcrições, Biblioteca de Mídia e Download
-Avançado, com todas as funções (enviar, transcrever, baixar em todos os
+As abas que a equipe **pode ter** (conforme os módulos da conta):
+Transcrições, Biblioteca de conhecimento, Repositório de Mídia, Download Avançado,
+Carrosséis e Roteiros, com todas as funções (enviar, transcrever, baixar em todos os
 formatos, renomear, mover, excluir, tentar novamente).
 
 ### Revogar acesso
 
-Trocar a senha da equipe **derruba todas as sessões abertas** daquele acesso — é
-assim que se remove quem saiu da empresa. Há também *Desconectar todos os
-funcionários agora*, que encerra as sessões mantendo a mesma senha.
+Para tirar alguém: *Conta → Usuários* → **Desativar** (derruba as sessões na
+hora e bloqueia novos logins) ou **Remover**. Também dá para **encerrar as
+sessões** de uma pessoa sem desativar a conta. Cada um vê e encerra as
+próprias sessões em *Minha conta*. Trocar a senha (ou ativar o 2FA) derruba as
+outras sessões da própria pessoa e troca o token da sessão atual (uma cópia do
+cookie dela deixa de valer); a pessoa continua conectada no aparelho em que fez
+a troca.
 
-O login tem freio de força-bruta: 10 tentativas erradas em 10 min bloqueiam
-novas tentativas por 5 min.
+> **Chaves de API e quem as criou.** Uma chave criada em *Configurações e
+> Integrações → API e webhooks* vale como administrador e guarda quem a criou. Quando
+> essa conta é rebaixada ou desativada (pela tela ou pela CLI), as chaves dela são
+> revogadas na hora; a tela avisa quantas antes de confirmar. Chaves criadas antes das
+> contas não têm criador e continuam até você revogar à mão. Quem criou e quem revogou
+> cada chave fica em *Usuários → Auditoria*.
 
 ---
 
@@ -253,8 +483,9 @@ Se o Funnel ainda não estiver liberado na conta, o script avisa e mostra o link
 do admin console para habilitar. Rode de novo depois de cada um desses passos.
 
 O script confere que o app está no ar, sobe o túnel e imprime o endereço
-`https://<nome>.<tailnet>.ts.net`. Mande esse link + a senha da equipe para os
-funcionários.
+`https://<nome>.<tailnet>.ts.net`. Ponha esse endereço em `PUBLIC_URL` no `.env`
+(é o que vai nos links de convite e de senha), **reinicie o app** (ele só lê o
+`.env` no boot) e convide a equipe em *Conta → Usuários*.
 
 Comandos auxiliares:
 
@@ -406,9 +637,9 @@ Na página **Roteiros** (grupo Criar) você responde às perguntas do método Me
 ```
 whisper-transcritor/
 ├── whisper-app.py   # Backend FastAPI (API + servidor)
-├── auth.py          # Senhas (PBKDF2) + sessões dos dois acessos
-├── templates/       # Frontend: layout.html + pages/<tela>.html (Jinja2)
-├── login.html       # Tela de login
+├── auth.py          # Só os papéis admin/public e utilitários de JSON (o login mora em contas/)
+├── contas/          # Login com contas: senhas, sessões, 2FA, convites, módulos, CLI
+├── templates/       # Frontend: layout.html + pages/<tela>.html (Jinja2); contas/ = telas de login
 ├── publicar.sh      # Sobe/derruba o túnel público (Tailscale Funnel)
 ├── static/          # style.css, fontes, favicon; js/common.js + js/pages/<tela>.js
 ├── social/          # Aba Redes Sociais: coletor ego-lite + normalização + download + export
@@ -420,8 +651,9 @@ whisper-transcritor/
 ├── requirements.txt
 ├── .gitignore
 └── .whisper_data/   # Criado automaticamente — NÃO vai pro GitHub
-    ├── auth.json         # Hashes das senhas (0600) — NUNCA versionar
-    ├── sessions.json     # Sessões ativas (0600) — NUNCA versionar
+    ├── contas/           # contas.db: usuários, sessões, 2FA, auditoria (0600) — NUNCA versionar
+    ├── auth.json         # (login antigo, ignorado) pode ser apagado à mão
+    ├── sessions.json     # (login antigo, ignorado) pode ser apagado à mão
     ├── history.json      # Histórico de transcrições (campo `visibility` por item)
     ├── results/          # Arquivos de resultado por transcrição
     ├── uploads/          # Uploads temporários (limpos após transcrição)
@@ -445,8 +677,12 @@ Cada tela é uma página própria (HTML renderizado por `templates/`, JS em `sta
 | `/armazenamento` | Armazenamento | admin |
 | `/comprimir` | Comprimir Vídeo | admin |
 | `/integracoes` | API e Integrações | admin |
+| `/conta` | Minha conta (perfil, senha, 2FA, sessões) | todos |
+| `/admin/usuarios` | Usuários (contas, módulos, convites, auditoria) | admin |
+| `/login`, `/recuperar-senha`, `/redefinir-senha` | Entrar, esqueci a senha, criar senha pelo link | sem sessão |
 
-A equipe que abrir uma página de admin cai em `/transcricoes`. `/` redireciona (303)
+A equipe que abrir uma página de admin (ou de um módulo que não tem) cai na
+primeira tela liberada para ela. `/` redireciona (303)
 para `/transcricoes` mantendo os filtros da URL; links antigos `/?aba=<tab>` e
 `/?vis=public` levam à rota correspondente.
 
@@ -454,18 +690,23 @@ para `/transcricoes` mantendo os filtros da URL; links antigos `/?aba=<tab>` e
 
 ## 🔌 API REST
 
-> Todas as rotas exigem sessão. O que cada uma devolve depende do acesso
-> (admin vê tudo; equipe vê só o público) — ver *Acesso e Área Pública*.
+> Todas as rotas exigem sessão (menos as de entrar, esqueci e redefinir a senha).
+> O que cada uma devolve depende do acesso (admin vê tudo; equipe vê só o
+> público, nos módulos dela) — ver *Acesso: contas, módulos e Área Pública*.
 
 ### Autenticação e Área Pública
 
 | Método | Endpoint | Descrição |
 |--------|----------|-----------|
-| `POST` | `/api/auth/login` | Entra com a senha; descobre o papel pela senha |
+| `POST` | `/api/auth/login` | Entra com `{email, senha}`; com 2FA devolve um desafio |
+| `POST` | `/api/auth/2fa` | Segundo passo: `{desafio, codigo}` (código do aplicativo ou de recuperação) |
+| `POST` | `/api/auth/esqueci` | Pede o link de redefinir senha (resposta sempre igual) |
+| `POST` | `/api/auth/redefinir` | Cria a senha nova com o token do link |
 | `POST` | `/api/auth/logout` | Encerra a sessão |
-| `GET` | `/api/me` | Papel atual + nº de sessões ativas (admin) |
-| `POST` | `/api/auth/password` | Troca a senha de `admin` ou `public` (admin) |
-| `POST` | `/api/auth/revoke-public` | Desconecta todos os funcionários (admin) |
+| `GET` | `/api/auth/csrf` | Renova o token CSRF da sessão |
+| `GET` | `/api/me` | Papel, conta, módulos, página inicial, se precisa de 2FA |
+| `GET`/`POST` | `/api/conta`, `/api/conta/*` | Minha conta: nome, senha, sessões, 2FA |
+| `*` | `/api/contas/admin/*` | Conta → Usuários: contas, módulos, convites, auditoria (admin com 2FA) |
 | `POST` | `/api/visibility` | Publica/despublica itens (admin) |
 
 ### Histórico e estatísticas
@@ -520,7 +761,7 @@ para `/transcricoes` mantendo os filtros da URL; links antigos `/?aba=<tab>` e
 | `POST` | `/api/social/export` | Gera Excel/CSV da coleta (+ aba de Tendências) |
 | `GET` | `/api/social/export-file/{name}` | Baixa a planilha gerada |
 
-> **Segurança:** todos os endpoints com `{filename}` validam o nome contra path traversal (`..`, `/`, `\`, etc.). Os proxies `/api/social/thumb` e `/api/social/media` só falam com o CDN do Instagram/Facebook (trava SSRF, sem seguir redirecionamentos). Como o servidor escuta em `127.0.0.1`, não há autenticação — não exponha em rede sem proxy reverso.
+> **Segurança:** todos os endpoints com `{filename}` validam o nome contra path traversal (`..`, `/`, `\`, etc.). Os proxies `/api/social/thumb` e `/api/social/media` só falam com o CDN do Instagram/Facebook (trava SSRF, sem seguir redirecionamentos). Todas as rotas exigem sessão (e o módulo Redes Sociais, que é só do administrador); o servidor escuta só em `127.0.0.1` e é publicado pelo túnel HTTPS do `publicar.sh` — não o exponha direto na rede.
 
 ---
 
@@ -533,8 +774,9 @@ interativa: `/api/v1/docs` (Swagger) e `/api/v1/openapi.json`.
 
 - **Autenticação:** `Authorization: Bearer wt_live_…`. A chave dá acesso total de admin,
   aparece **uma única vez** ao ser criada e pode ser revogada na hora. Chave na URL
-  (`?api_key=`) é recusada. A chave não gerencia chaves nem senhas (`/api/auth/*` e
-  `/api/integracoes/*` exigem a sessão do navegador). Só o hash da chave fica em disco
+  (`?api_key=`) é recusada. A chave não gerencia chaves, contas nem senhas
+  (`/api/auth/*`, `/api/conta*`, `/api/contas/*` e `/api/integracoes/*` exigem a
+  sessão do navegador). Só o hash da chave fica em disco
   (`.whisper_data/api_keys.json`, 0600).
 - **Rotas** (`/api/v1`): `me`, `models`, `transcriptions` (criar por arquivo ou
   `from-url`, listar, consultar, `result`, `files/{fmt}`, `cancel`, apagar), `folders`

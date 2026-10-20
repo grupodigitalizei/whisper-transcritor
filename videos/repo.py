@@ -370,6 +370,15 @@ def claim(video_id: int) -> bool:
         return cur.rowcount == 1
 
 
+def requeue_error(video_id: int) -> bool:
+    """error → queued de forma atômica: dois "Tentar de novo" ao mesmo tempo não põem o
+    mesmo vídeo duas vezes na fila (nem regravam "queued" por cima de "processing")."""
+    with db.write() as c:
+        cur = c.execute("UPDATE videos SET state = 'queued', error = NULL, updated_at = ? "
+                        "WHERE id = ? AND state = 'error'", (_now(), video_id))
+        return cur.rowcount == 1
+
+
 def owner_of(video_id: int) -> str | None:
     with db.read() as c:
         r = c.execute("SELECT owner FROM videos WHERE id = ?", (video_id,)).fetchone()

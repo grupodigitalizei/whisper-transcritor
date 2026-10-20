@@ -1,6 +1,9 @@
 """Ações em lote na Biblioteca de conhecimento (POST /api/videos-salvos/bulk): recategorizar,
 status, favorito, coleção, tentar de novo e excluir vários vídeos de uma vez, com a mesma
 regra de dono das rotas de um vídeo só."""
+import asyncio
+import threading
+
 from test_videos_salvos import env, repo, req, wa  # noqa: F401  (env é autouse)
 
 
@@ -106,3 +109,153 @@ def test_normaliza_tags_e_ferramentas_e_reaproveita_a_grafia_existente():
     assert st == 200 and d["applied"] is True and sorted(d["videos"]) == sorted([a, c])
     assert repo.get_video(c)["tags"] == ["open source"] and sorted(repo.get_video(a)["tags"]) == ["open source", "segurança"]
     assert req("public", "POST", "/api/videos-salvos/labels/normalize")[0] in (401, 403)
+
+
+def test_vaga_conferida_e_fila_gravada_sob_a_mesma_trava(monkeypatch):
+    """Revisão volta 13/14: o lote roda numa thread; conferir a vaga e pôr na fila em duas
+    vezes (ou sem trava) deixava dois pedidos simultâneos passarem do teto. Cada rota tem de
+    conferir e gravar dentro de UMA mesma posse da trava."""
+    ruim = repo.create_processing("admin", "https://www.instagram.com/reel/LoteTrava/")
+    repo.set_state(ruim, "error", error="falhou")
+    monkeypatch.setattr(wa, "_vs_dispatch", lambda dono=None: None)
+    eventos = []
+    no_laco = []
+
+    class Trava:
+        def __init__(self):
+            self._t = threading.Lock()
+
+        def __enter__(self):
+            try:                      # volta 16: nunca no laço de eventos (o SQLite pode esperar 10 s)
+                asyncio.get_running_loop()
+                no_laco.append(True)
+            except RuntimeError:
+                no_laco.append(False)
+            self._t.acquire()
+            eventos.append("pega")
+            return self
+
+        def __exit__(self, *a):
+            eventos.append("solta")
+            self._t.release()
+
+        def locked(self):
+            return self._t.locked()
+    monkeypatch.setattr(wa, "_vs_fila_lock", Trava())
+    original_room, original_set, original_criar = wa._vs_room, repo.set_state, repo.create_processing
+
+    def room(dono):
+        eventos.append("confere")
+        return original_room(dono)
+
+    def set_state(vid, state, *a, **k):
+        if state == "queued":
+            eventos.append("grava")
+        return original_set(vid, state, *a, **k)
+
+    def criar(*a, **k):
+        eventos.append("grava")
+        return original_criar(*a, **k)
+
+    original_requeue = repo.requeue_error
+
+    def requeue(vid):
+        eventos.append("grava")
+        return original_requeue(vid)
+    monkeypatch.setattr(repo, "requeue_error", requeue)
+    monkeypatch.setattr(wa, "_vs_room", room)
+    monkeypatch.setattr(repo, "set_state", set_state)
+    monkeypatch.setattr(repo, "create_processing", criar)
+    st, d = req("admin", "POST", "/api/videos-salvos/bulk", {"ids": [ruim], "action": "retry"})
+    assert st == 200 and d["done"] == [ruim], d
+    original_set(ruim, "error", error="falhou")
+    assert req("admin", "POST", f"/api/videos-salvos/{ruim}/retry")[0] == 200
+    assert req("admin", "POST", "/api/videos-salvos", {"url": "https://www.tiktok.com/@a/video/771"})[0] == 200
+    assert req("admin", "POST", "/api/videos-salvos/batch",
+               {"urls": ["https://www.tiktok.com/@a/video/772"]})[0] == 200
+    assert eventos == ["pega", "confere", "grava", "solta"] * 4, eventos
+    assert no_laco == [False] * 4, no_laco
+
+
+def _no_laco(registro):
+    try:
+        asyncio.get_running_loop()
+        registro.append(True)
+    except RuntimeError:
+        registro.append(False)
+
+
+def test_despachante_e_dns_do_link_fora_do_laco(monkeypatch):
+    """Revisão volta 17: as rotas async chamavam _vs_dispatch (trava disputada pelas threads
+    dos jobs + SQLite) e o adicionar de um link resolvia DNS no laço de eventos."""
+    import socket
+    despacho, dns = [], []
+
+    class Trava:
+        def __init__(self):
+            self._t = threading.Lock()
+
+        def __enter__(self):
+            _no_laco(despacho)
+            self._t.acquire()
+            return self
+
+        def __exit__(self, *a):
+            self._t.release()
+    monkeypatch.setattr(wa, "_vs_dispatch_lock", Trava())
+    monkeypatch.setattr(wa, "_vs_start_pipeline", lambda vid, url, owner: "job")
+
+    def resolver(host, *a, **k):
+        _no_laco(dns)
+        return [(socket.AF_INET, 1, 6, "", ("93.184.216.34", 0))]
+    monkeypatch.setattr(socket, "getaddrinfo", resolver)
+
+    def validar(url):
+        try:
+            return wa._validate_media_url(url)
+        except wa.HTTPException as e:
+            raise ValueError(str(e.detail)) from None
+    monkeypatch.setattr(wa, "_carousel_validate_url", validar)
+    assert req("admin", "POST", "/api/videos-salvos", {"url": "https://www.tiktok.com/@a/video/991"})[0] == 200
+    assert req("admin", "POST", "/api/videos-salvos/batch", {"urls": ["https://www.tiktok.com/@a/video/992"]})[0] == 200
+    ruim = repo.create_processing("admin", "https://www.instagram.com/reel/LoteDespacho/")
+    repo.set_state(ruim, "error", error="falhou")
+    assert req("admin", "POST", f"/api/videos-salvos/{ruim}/retry")[0] == 200
+    repo.set_state(ruim, "error", error="falhou")
+    assert req("admin", "POST", "/api/videos-salvos/bulk", {"ids": [ruim], "action": "retry"})[0] == 200
+    assert len(despacho) >= 4 and not any(despacho), despacho
+    assert dns and not any(dns), dns
+
+
+def test_dois_tentar_de_novo_ao_mesmo_tempo_processam_uma_vez(monkeypatch):
+    """Revisão volta 18: os dois pedidos liam "error" antes de qualquer um gravar e os dois
+    punham o vídeo na fila — dois processamentos (IA paga em dobro) do mesmo vídeo."""
+    iniciados = []
+    monkeypatch.setattr(wa, "_vs_start_pipeline", lambda vid, url, owner: iniciados.append(vid) or "job")
+    vid = repo.create_processing("admin", "https://www.instagram.com/reel/RetryDuplo/")
+    repo.set_state(vid, "error", error="falhou")
+    barreira = threading.Barrier(2, timeout=10)
+    original_room = wa._vs_room
+
+    def room(dono):                         # os dois já passaram da leitura de "error"
+        try:
+            barreira.wait()
+        except threading.BrokenBarrierError:
+            pass
+        return original_room(dono)
+    monkeypatch.setattr(wa, "_vs_room", room)
+    respostas = []
+    ts = [threading.Thread(target=lambda: respostas.append(req("admin", "POST", f"/api/videos-salvos/{vid}/retry")[0]))
+          for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(20)
+    assert sorted(respostas) == [200, 409] and iniciados == [vid], (respostas, iniciados)
+    # em lote: o mesmo vídeo duas vezes no pedido (ou já na fila) não volta duas vezes
+    monkeypatch.setattr(wa, "_vs_room", original_room)
+    repo.set_state(vid, "error", error="falhou")
+    monkeypatch.setattr(repo, "get_video", lambda i, _g=repo.get_video: dict(_g(i), state="error"))
+    st, d = req("admin", "POST", "/api/videos-salvos/bulk", {"ids": [vid], "action": "retry"})
+    st2, d2 = req("admin", "POST", "/api/videos-salvos/bulk", {"ids": [vid], "action": "retry"})
+    assert d["done"] == [vid] and d2["done"] == [] and "Só vídeo com erro" in d2["failed"][0]["detail"], (d, d2)

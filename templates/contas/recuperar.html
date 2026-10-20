@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="referrer" content="same-origin" />
+  <title>Esqueci minha senha — Transcritor</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <!-- Tema claro por padrão; respeita a escolha salva (mesma da tela principal). -->
+  <script>
+    (function () {
+      try {
+        if (localStorage.getItem('whisper-theme') === 'dark')
+          document.documentElement.setAttribute('data-theme', 'dark');
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/contas/auth.css" />
+  <script src="/static/contas/auth.js" defer></script>
+</head>
+<!-- O servidor responde IGUAL para e-mail com e sem conta. A tela também:
+     o painel de "pedido feito" é um só, sem pista de existência da conta —
+     senão esta página vira uma lista de quem usa o Transcritor. -->
+<body class="login-body" data-tela="recuperar">
+
+  <main class="login-shell">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="login-brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="6" x2="16" y2="18"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+        </div>
+        <span class="login-brand-name">Transcritor</span>
+      </div>
+
+      <!-- ═══ Pedido do link ═══ -->
+      <section id="etapa-pedido" aria-labelledby="titulo-pedido">
+        <h1 class="login-title" id="titulo-pedido" tabindex="-1">Esqueci minha senha</h1>
+        <p class="login-sub">Digite o e-mail da sua conta. Mandamos um link para você criar uma senha nova.</p>
+
+        <form method="post" class="login-form" id="form-recuperar" autocomplete="on" novalidate>
+          <div class="auth-campo">
+            <label class="login-label" for="recuperar-email">E-mail</label>
+            <input type="email" id="recuperar-email" name="username" class="login-input auth-input-simples"
+                   placeholder="voce@exemplo.com" autocomplete="username" inputmode="email"
+                   autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" required
+                   aria-describedby="msg-recuperar" />
+          </div>
+
+          <div class="login-msg" id="msg-recuperar" role="status" aria-live="polite"></div>
+
+          <button type="submit" class="login-submit" id="enviar-recuperar">Enviar link</button>
+        </form>
+      </section>
+
+      <!-- ═══ Pedido feito (mesma mensagem para todo e-mail) ═══ -->
+      <section id="etapa-enviado" aria-labelledby="titulo-enviado" hidden>
+        <h1 class="login-title" id="titulo-enviado" tabindex="-1">Confira seu e-mail</h1>
+        <div class="auth-painel is-ok" role="status" aria-live="polite">
+          <p id="texto-enviado"></p>
+        </div>
+        <a class="login-submit auth-botao-link" href="/login">Voltar para o login</a>
+        <button type="button" class="auth-botao-sec" id="outro-email">Usar outro e-mail</button>
+      </section>
+
+      <p class="login-foot" id="rodape-voltar"><a class="auth-link" href="/login">← Voltar para o login</a></p>
+    </div>
+  </main>
+
+</body>
+</html>

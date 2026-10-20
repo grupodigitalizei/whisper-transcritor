@@ -5,6 +5,146 @@
 //  Não declare aqui um nome que também exista em static/js/pages/*.js: duas declarações de topo com o mesmo nome derrubam a
 //  página inteira (tests/test_paginas.py confere).
 // ═══════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════
+//  CSRF — embrulho de window.fetch (contrato: docs/PLANO-login-contas.md §8)
+// ═══════════════════════════════════════════════════════════════
+// O servidor exige o cabeçalho X-WT-CSRF em todo POST/PUT/PATCH/DELETE feito
+// com o cookie de sessão. Em vez de lembrar disso em cada um dos ~150 fetch do
+// app (carrosséis, vídeos salvos, telas antigas), o embrulho fica AQUI, no topo
+// do primeiro script de toda página logada: como os scripts têm `defer`, ele já
+// está instalado quando qualquer outro arquivo roda.
+//
+// O token vem do cookie wt_csrf (legível pelo JS de propósito; o banco guarda
+// só o hash). Só vai para a MESMA origem — mandar o token para outro host seria
+// entregar de graça o que ele protege.
+//
+// Se a resposta for 403 de CSRF (token velho: outra aba renovou, ou a sessão
+// foi reaberta), pede um token novo em /api/auth/csrf e repete UMA vez — e só
+// quando o corpo pode ser reenviado (um stream já foi consumido na primeira ida).
+//
+// E o 401: qualquer resposta 401 de uma rota /api/ da MESMA origem (menos as de
+// /api/auth/, onde 401 é "código errado" do login) quer dizer que a sessão
+// caiu — encerrada em outro aparelho, conta desativada pelo admin, senha
+// trocada. A tela vai para o login em vez de congelar com dados velhos e um
+// toast genérico a cada clique. Vale também para GET (o auto-sync é GET).
+// Tudo dentro de uma IIFE: nenhum nome de topo novo (tests/test_paginas.py
+// barra nome repetido entre common.js e pages/*.js).
+(function () {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+  if (window.fetch.__wtCsrf) return;            // já instalado (script carregado duas vezes)
+  const fetchOriginal = window.fetch.bind(window);
+  const SEGUROS = new Set(['GET', 'HEAD', 'OPTIONS']);
+  const COOKIE = 'wt_csrf';
+  const CABECALHO = 'X-WT-CSRF';
+
+  function lerCookie() {
+    const partes = (document.cookie || '').split(';');
+    for (const p of partes) {
+      const i = p.indexOf('=');
+      if (i < 0) continue;
+      if (p.slice(0, i).trim() === COOKIE) {
+        try { return decodeURIComponent(p.slice(i + 1).trim()); } catch { return p.slice(i + 1).trim(); }
+      }
+    }
+    return '';
+  }
+
+  function mesmaOrigem(url) {
+    try { return new URL(url, window.location.href).origin === window.location.origin; }
+    catch { return false; }
+  }
+
+  // Corpos que dá para mandar de novo sem ter guardado nada: o navegador
+  // serializa outra vez a partir do mesmo objeto. ReadableStream não entra.
+  function reenviavel(corpo) {
+    return corpo === undefined || corpo === null || typeof corpo === 'string'
+      || (typeof FormData !== 'undefined' && corpo instanceof FormData)
+      || (typeof URLSearchParams !== 'undefined' && corpo instanceof URLSearchParams)
+      || (typeof Blob !== 'undefined' && corpo instanceof Blob);
+  }
+
+  // Monta (input, init) com o cabeçalho. Para Request, o cabeçalho entra via
+  // init (o Request original é imutável).
+  function comToken(input, init) {
+    const token = lerCookie();
+    if (!token) return [input, init];
+    const ehRequest = typeof Request !== 'undefined' && input instanceof Request;
+    const base = (init && init.headers) || (ehRequest ? input.headers : undefined);
+    const headers = new Headers(base || {});
+    // O cookie é a fonte da verdade: um cabeçalho antigo que o chamador tenha
+    // guardado perderia para a renovação.
+    headers.set(CABECALHO, token);
+    return [input, Object.assign({}, init || {}, { headers })];
+  }
+
+  // Um pedido de renovação por vez: várias requisições recusadas juntas
+  // (ex.: lote de uploads) esperam a mesma renovação em vez de disparar N.
+  let renovando = null;
+  function renovar() {
+    if (!renovando) {
+      renovando = fetchOriginal('/api/auth/csrf', { credentials: 'same-origin', cache: 'no-store' })
+        .then(r => r.ok)
+        .catch(() => false)
+        .finally(() => { setTimeout(() => { renovando = null; }, 0); });
+    }
+    return renovando;
+  }
+
+  async function ehRecusaCsrf(resp) {
+    if (!resp || resp.status !== 403) return false;
+    try {
+      const d = await resp.clone().json();
+      return String((d && d.detail) || '').includes('CSRF');
+    } catch { return false; }
+  }
+
+  // Sessão caiu? Só para /api/ da mesma origem, fora de /api/auth/.
+  let saindo = false;
+  function sessaoCaiu(resp, url) {
+    if (!resp || resp.status !== 401 || saindo) return false;
+    let caminho = '';
+    try { caminho = new URL(url, window.location.href).pathname; } catch { return false; }
+    return caminho.startsWith('/api/') && !caminho.startsWith('/api/auth/');
+  }
+  function irParaLogin(resp, url) {
+    if (sessaoCaiu(resp, url)) {
+      saindo = true;
+      try { window.location.replace('/login'); } catch { /* sem location: só devolve */ }
+    }
+    return resp;
+  }
+
+  const embrulho = async function (input, init) {
+    const ehRequest = typeof Request !== 'undefined' && input instanceof Request;
+    const metodo = String((init && init.method) || (ehRequest ? input.method : 'GET')).toUpperCase();
+    const url = ehRequest ? input.url : (input instanceof URL ? input.href : String(input));
+    if (!mesmaOrigem(url)) return fetchOriginal(input, init);
+    if (SEGUROS.has(metodo)) return irParaLogin(await fetchOriginal(input, init), url);
+
+    // Request com corpo: guarda uma cópia ANTES de mandar, senão a repetição
+    // encontraria o corpo já consumido.
+    const corpoInit = init && 'body' in init ? init.body : undefined;
+    const podeRepetir = ehRequest ? !input.bodyUsed : reenviavel(corpoInit);
+    const reserva = ehRequest && podeRepetir ? input.clone() : null;
+
+    const enviado = lerCookie();
+    const [i1, o1] = comToken(input, init);
+    const resp = await fetchOriginal(i1, o1);
+    if (!podeRepetir || !(await ehRecusaCsrf(resp))) return irParaLogin(resp, url);
+    // Outra requisição já renovou enquanto esta estava no ar: o cookie mudou e
+    // basta repetir. Renovar de novo trocaria o token que ELA acabou de usar.
+    const atual = lerCookie();
+    if (!atual || atual === enviado) {
+      if (!(await renovar())) return resp;        // sem sessão: devolve o 403 original
+    }
+    const [i2, o2] = comToken(reserva || input, init);
+    return irParaLogin(await fetchOriginal(i2, o2), url);
+  };
+  embrulho.__wtCsrf = true;
+  window.fetch = embrulho;
+})();
+
 let files    = [];     // [{id, file, name, date, dur, status, mode}]
 
 let pendingFiles = []; // File objects queued from input
@@ -15,30 +155,38 @@ let _syncFingerprint  = '';
 
 // Quem está logado. Preenchido por loadSession() antes de qualquer render, para
 // a tela nunca piscar controles de admin para um funcionário.
-let _me = { role: null, is_admin: false };
+// Formato de /api/me: {role, is_admin, usuario: {id, email, nome, iniciais, …} | null,
+// modulos, pagina_inicial, precisa_2fa, email_configurado}. `usuario` é null
+// só para chave de API (Bearer), que não abre esta tela no navegador.
+let _me = { role: null, is_admin: false, usuario: null };
 
 // ═══════════════════════════════════════════════════════════════
-//  SESSÃO (admin x funcionário)
+//  SESSÃO (conta de administrador x conta da equipe)
 // ═══════════════════════════════════════════════════════════════
-// O backend já filtra tudo por papel — isto aqui só ajusta a interface. Uma
-// falha aqui nunca expõe dado privado, no máximo esconde botões.
+// O backend já filtra tudo por papel e por módulo — isto aqui só ajusta a
+// interface. Uma falha aqui nunca expõe dado privado, no máximo esconde botões.
 async function loadSession() {
   try {
     const r = await fetch('/api/me');
     if (r.status === 401) { window.location.replace('/login'); return; }
     _me = await r.json();
   } catch {
-    _me = { role: 'public', is_admin: false };  // fail-closed na UI
+    _me = { role: 'public', is_admin: false, usuario: null };  // fail-closed na UI
   }
   // O CSS usa este atributo para esconder tudo que é .admin-only.
   document.body.dataset.role = _me.is_admin ? 'admin' : 'public';
 
+  const u      = _me.usuario || null;
   const avatar = document.getElementById('session-avatar');
   const role   = document.getElementById('session-role');
   const hint   = document.getElementById('session-hint');
-  if (avatar) avatar.textContent = _me.is_admin ? 'AD' : 'EQ';
-  if (role)   role.textContent   = _me.is_admin ? 'Administrador' : 'Acesso da equipe';
-  if (hint)   hint.textContent   = _me.is_admin ? 'vê tudo' : 'área pública';
+  // textContent (nunca innerHTML): o nome é digitado pela própria pessoa.
+  if (avatar) avatar.textContent = (u && u.iniciais) || (_me.is_admin ? 'AD' : 'EQ');
+  if (role) {
+    role.textContent = u ? (u.nome || u.email) : (_me.is_admin ? 'Administrador' : 'Equipe');
+    if (u && u.email) role.title = u.email;
+  }
+  if (hint) hint.textContent = _me.is_admin ? 'Administrador' : 'Equipe';
 
   // Funcionário: a tela dele JÁ é a área pública, então a faixa de contexto
   // fica fixa no topo e a aba "Públicas" não existe.
@@ -51,10 +199,11 @@ async function loadSession() {
 async function doLogout() {
   const ok = await showConfirm({
     title: 'Sair da conta',
-    message: 'Você vai precisar digitar a senha de novo para voltar.',
+    message: 'Você vai precisar entrar com e-mail e senha de novo.',
     confirmText: 'Sair',
   });
   if (!ok) return;
+  _esquecerLinkDeSenha();
   try { await fetch('/api/auth/logout', { method: 'POST' }); } catch { /* segue pro login */ }
   window.location.replace('/login');
 }
@@ -78,6 +227,8 @@ const PAGE_URLS = {
   'integracoes':   '/integracoes',
   'carrosseis':    '/carrosseis',
   'videos-salvos': '/videos-salvos',
+  'conta':         '/conta',
+  'usuarios':      '/admin/usuarios',
   'roteiros': '/roteiros',
   'configuracoes': '/configuracoes',
   'config-roteiros': '/configuracoes/roteiros',
@@ -88,9 +239,49 @@ const PAGE_URLS = {
 window.PAGE_INIT = null;
 
 // Navega para outra página. params vira query string (valores vazios saem).
+// Página -> módulo que a abre (contas.modulos). As outras são do admin ou de todos.
+const _PAGINA_MODULO = {
+  'transcricoes': 'transcricoes', 'biblioteca': 'biblioteca', 'download': 'download',
+  'carrosseis': 'carrosseis', 'videos-salvos': 'videos-salvos', 'roteiros': 'roteiros',
+};
+// Os mesmos nomes do menu e da tela Usuários (contas.modulos.CATALOGO; um teste confere).
+const _ROTULO_MODULO = {
+  'transcricoes': 'Transcrições', 'biblioteca': 'Repositório de Mídia', 'download': 'Download Avançado',
+  'carrosseis': 'Carrosséis', 'videos-salvos': 'Biblioteca de conhecimento', 'roteiros': 'Roteiros',
+};
+
+// A conta tem o módulo? O servidor é quem decide (e recusa); isto só evita a
+// interface mandar a pessoa para uma tela que devolve 303 para a inicial. Admin
+// tem todos; sem a lista (falha no /api/me), não esconde nada.
+function temModulo(chave) {
+  if (_me.is_admin || !chave) return true;
+  if (!Array.isArray(_me.modulos)) return true;
+  return _me.modulos.includes(chave);
+}
+function podeAbrirPagina(id) { return temModulo(_PAGINA_MODULO[id]); }
+
+// Navega para a página com o toast que sobrevive à navegação; se a conta não
+// tem o módulo dela, fica aqui e mostra o toast já com o aviso de onde a coisa foi parar.
+function irParaPaginaComAviso(id, msg, tipo = '', params) {
+  if (podeAbrirPagina(id)) {
+    if (msg) flashToast(msg, tipo);
+    goToPage(id, params);
+    return true;
+  }
+  const rot = _ROTULO_MODULO[_PAGINA_MODULO[id]] || id;
+  showToast(`${msg ? msg + ' ' : ''}O resultado fica em ${rot}, que não está liberada para a sua conta — peça acesso ao administrador.`,
+            tipo === 'success' ? '' : tipo);
+  return false;
+}
+
 function goToPage(id, params) {
   const base = PAGE_URLS[id];
   if (!base) return;
+  if (!podeAbrirPagina(id)) {
+    const rot = _ROTULO_MODULO[_PAGINA_MODULO[id]] || id;
+    showToast(`${rot} não está liberada para a sua conta.`, 'error');
+    return;
+  }
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params || {})) {
     if (v !== undefined && v !== null && v !== '') qs.set(k, v);
@@ -125,7 +316,15 @@ window.addEventListener('beforeunload', (e) => {
   }
 });
 
+// O passe de convite/recuperação que a tela de senha nova guarda na aba
+// (auth.js, chave 'wt:redefinir'). Entrou no app ou saiu da conta: ele não tem
+// mais o que fazer aqui, e deixá-lo reabria o formulário num Voltar.
+function _esquecerLinkDeSenha() {
+  try { sessionStorage.removeItem('wt:redefinir'); } catch { /* sem storage */ }
+}
+
 async function bootCommon() {
+  _esquecerLinkDeSenha();
   await loadSession();   // define o papel ANTES do primeiro render
   // Lê busca/filtros/ordenação da URL antes de qualquer render, senão a tela
   // pisca o estado padrão e só depois aplica o que o link pedia.
@@ -1221,7 +1420,7 @@ function _syncPublicBanner(mode) {
   if (mode === 'none') { box.style.display = 'none'; return; }
   box.style.display = 'flex';
   txt.innerHTML = mode === 'public-only'
-    ? 'Você está no <strong>acervo compartilhado da equipe</strong>. Tudo que você enviar aqui fica visível para os outros que têm a senha de acesso.'
+    ? 'Você está no <strong>acervo compartilhado da equipe</strong>. Tudo que você enviar aqui fica visível para as outras contas da equipe que têm acesso a esta aba.'
     : 'Estes são os itens <strong>visíveis para os funcionários</strong>. O resto do seu acervo continua privado. Para publicar, selecione itens na aba <strong>Transcrições</strong> e clique em <strong>Publicar</strong>.';
 }
 
@@ -1245,13 +1444,14 @@ function _pubMsg(text, kind) {
 }
 
 function _refreshPublicPanel() {
+  // Antes mostrava também "N funcionários conectados" (sessões da senha
+  // compartilhada). Com contas individuais, quem está conectado é assunto da
+  // tela Conta > Usuários — aqui fica só o que foi publicado.
   const publicCount = files.filter(f => f.visibility === 'public').length;
-  const sessions    = _me.sessions?.public ?? 0;
   const txt = document.getElementById('pub-stat-text');
   if (txt) {
     txt.textContent =
-      `${publicCount} ${publicCount === 1 ? 'transcrição publicada' : 'transcrições publicadas'} · `
-      + `${sessions} ${sessions === 1 ? 'funcionário conectado' : 'funcionários conectados'}`;
+      `${publicCount} ${publicCount === 1 ? 'transcrição publicada' : 'transcrições publicadas'}`;
   }
   const link = document.getElementById('pub-link');
   if (link) link.value = window.location.origin;
@@ -1270,72 +1470,9 @@ async function copyPublicLink() {
   }
 }
 
-async function changePassword(target) {
-  const input   = document.getElementById(target === 'admin' ? 'pub-pw-admin' : 'pub-pw-public');
-  const confirm = document.getElementById(target === 'admin' ? 'pub-pw-admin-confirm' : 'pub-pw-public-confirm');
-  const pw   = (input?.value || '').trim();
-  const pw2  = (confirm?.value || '').trim();
-  if (pw.length < 8) {
-    _pubMsg('A senha precisa ter pelo menos 8 caracteres.', 'error');
-    input?.focus();
-    return;
-  }
-  // Confirmação evita que um typo tranque a equipe fora (o admin reemite a
-  // própria sessão, mas os funcionários ficariam com a senha errada).
-  if (pw !== pw2) {
-    _pubMsg('As duas senhas não são iguais. Repita a mesma senha nos dois campos.', 'error');
-    confirm?.focus();
-    return;
-  }
-  const label = target === 'admin' ? 'sua senha de admin' : 'a senha dos funcionários';
-  const ok = await showConfirm({
-    title: 'Trocar senha',
-    message: `Isso muda ${label} e desconecta quem estiver usando esse acesso agora. `
-           + 'Guarde a senha nova antes de confirmar — ela não pode ser recuperada depois.',
-    confirmText: 'Trocar senha',
-    danger: true,
-  });
-  if (!ok) return;
-  try {
-    const fd = new FormData();
-    fd.append('target', target);
-    fd.append('password', pw);
-    const r = await fetch('/api/auth/password', { method: 'POST', body: fd });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) { _pubMsg(d.detail || 'Não foi possível trocar a senha.', 'error'); return; }
-    if (input)   input.value   = '';
-    if (confirm) confirm.value = '';
-    _pubMsg(target === 'admin'
-      ? 'Senha de admin trocada. Você continua logado neste navegador.'
-      : 'Senha dos funcionários trocada. Envie a nova para a equipe — as sessões antigas caíram.', 'ok');
-    // A contagem de sessões mudou.
-    try { _me = await (await fetch('/api/me')).json(); } catch { /* mantém o valor anterior */ }
-    _refreshPublicPanel();
-  } catch {
-    _pubMsg('Erro de rede ao trocar a senha.', 'error');
-  }
-}
-
-async function revokePublicSessions() {
-  const ok = await showConfirm({
-    title: 'Desconectar funcionários',
-    message: 'Todos os funcionários conectados vão precisar digitar a senha de novo. '
-           + 'A senha continua a mesma.',
-    confirmText: 'Desconectar todos',
-    danger: true,
-  });
-  if (!ok) return;
-  try {
-    const r = await fetch('/api/auth/revoke-public', { method: 'POST' });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) { _pubMsg(d.detail || 'Não foi possível desconectar.', 'error'); return; }
-    _pubMsg(`${d.revoked} ${d.revoked === 1 ? 'sessão encerrada' : 'sessões encerradas'}.`, 'ok');
-    try { _me = await (await fetch('/api/me')).json(); } catch { /* mantém o valor anterior */ }
-    _refreshPublicPanel();
-  } catch {
-    _pubMsg('Erro de rede.', 'error');
-  }
-}
+// A troca das senhas compartilhadas e o "Desconectar todos os funcionários"
+// saíram com o login por conta: cada pessoa troca a própria senha em Minha
+// conta, e o admin derruba as sessões de alguém em Conta > Usuários.
 
 function _renderFolderPickerList() {
   const list = document.getElementById('folder-picker-list');
@@ -2475,8 +2612,7 @@ async function dispatchBatch(urls, model, language, taskType, filterFillers, fol
       if (PAGE_ID === 'biblioteca') {
         if (typeof loadMedia === 'function') loadMedia();
       } else {
-        flashToast(`${data.submitted}/${data.total} ${verb} enfileirad${verb.endsWith('s') ? 'as' : 'os'}!`, 'success');
-        irBibliotecaDepois = true;
+        irBibliotecaDepois = `${data.submitted}/${data.total} ${verb} enfileirad${verb.endsWith('s') ? 'as' : 'os'}!`;
       }
     } else {
       await loadHistory();
@@ -2491,7 +2627,7 @@ async function dispatchBatch(urls, model, language, taskType, filterFillers, fol
     showToast('Erro de rede ao enfileirar lote.', 'error');
   } finally {
     _uploadEnd();
-    if (irBibliotecaDepois) goToPage('biblioteca');
+    if (irBibliotecaDepois) irParaPaginaComAviso('biblioteca', irBibliotecaDepois, 'success');
   }
 }
 
@@ -2566,9 +2702,18 @@ async function startTranscription() {
 
   closeModal();
 
-  // Queue all pending files
-  for (const file of pendingFiles) {
-    await sendFile(file, model, language, taskType, filterFillers, folder);
+  // Queue all pending files. 429 (teto de tarefas cheio): para no primeiro, e os que
+  // faltaram continuam selecionados — antes cada um subia inteiro só para ouvir o mesmo não.
+  const fila = pendingFiles.slice();
+  for (let i = 0; i < fila.length; i++) {
+    await sendFile(fila[i], model, language, taskType, filterFillers, folder);
+    if (_ultimoEnvioStatus === 429) {
+      pendingFiles = fila.slice(i);
+      renderPendingFiles();
+      showToast(`Envio interrompido: o servidor está cheio agora. ${pendingFiles.length} arquivo${pendingFiles.length > 1 ? 's continuam' : ' continua'} selecionado${pendingFiles.length > 1 ? 's' : ''} para enviar depois.`, 'error');
+      if (folder) loadFolders();
+      return;
+    }
   }
   clearPendingFiles();
   // The backend creates the destination folder (and ancestors) synchronously
@@ -2577,7 +2722,12 @@ async function startTranscription() {
   if (folder) loadFolders();
 }
 
+// Status HTTP da última recusa do sendFile (0 = enviou ou falhou sem resposta): quem envia
+// em laço para no 429 em vez de subir o resto só para ouvir o mesmo não.
+let _ultimoEnvioStatus = 0;
+
 async function sendFile(file, model, language, taskType, filterFillers, folder = '') {
+  _ultimoEnvioStatus = 0;
   const fd = new FormData();
   fd.append('file',           file);
   fd.append('model',          model);
@@ -2592,6 +2742,7 @@ async function sendFile(file, model, language, taskType, filterFillers, folder =
   try {
     const res = await fetch('/api/transcribe', { method: 'POST', body: fd });
     if (!res.ok) {
+      _ultimoEnvioStatus = res.status;
       let msg = '';
       try { const errData = await res.json(); msg = errData.detail || ''; } catch {}
       hideProgress();
@@ -3321,8 +3472,7 @@ document.addEventListener('scroll', e => {
             if (PAGE_ID !== 'biblioteca') {
                 // Fora da Biblioteca: o toast sobrevive à navegação e a lista de
                 // lá acompanha o progresso (_ensureMediaProgressPolling).
-                flashToast('Mídia adicionada na fila de downloads!', 'success');
-                goToPage('biblioteca');
+                irParaPaginaComAviso('biblioteca', 'Mídia adicionada na fila de downloads!', 'success');
                 return;
             }
             // NOTE: this is a download-only task — its row lives in the Media tbody,

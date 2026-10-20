@@ -57,6 +57,13 @@ command -v "$PYTHON_BIN" >/dev/null 2>&1 || die "PYTHON_BIN='$PYTHON_BIN' não e
 version_ge_310 "$PYTHON_BIN" || die "$PYTHON_BIN é mais antigo que 3.10 (necessário para o yt-dlp-ejs)."
 
 PY_FULL_VER="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+# As contas (login por e-mail) usam UPDATE … RETURNING, que só existe a partir do
+# SQLite 3.35. O sqlite vem ligado ao Python: um Python antigo do sistema (ex.:
+# Ubuntu 20.04, sqlite 3.31) cria o banco, mas 2FA, convite e recuperação quebram.
+SQLITE_VER="$("$PYTHON_BIN" -c 'import sqlite3; print(sqlite3.sqlite_version)' 2>/dev/null || echo "?")"
+"$PYTHON_BIN" -c 'import sqlite3, sys; sys.exit(0 if sqlite3.sqlite_version_info >= (3, 35, 0) else 1)' \
+  || die "O SQLite do $PYTHON_BIN é $SQLITE_VER; o login por contas precisa de 3.35 ou mais novo.
+Use outro Python (python.org, Homebrew, ou o do Ubuntu 22.04/Debian 12 em diante) com PYTHON_BIN=..."
 PY_MAJOR_MINOR_NUM="$("$PYTHON_BIN" -c 'import sys; print(sys.version_info.major*100+sys.version_info.minor)')"
 if [ "$PY_MAJOR_MINOR_NUM" -ge 313 ]; then
   warn "Usando Python $PY_FULL_VER — mais novo que a faixa testada (3.10–3.12)."
@@ -106,6 +113,11 @@ if [ ! -d venv ]; then
   log "Criando o ambiente virtual (venv/)..."
   "$PYTHON_BIN" -m venv venv || die "Falha ao criar o venv."
 fi
+# O venv reaproveitado pode ter sido criado com OUTRO Python: a conferência de cima olhou
+# o $PYTHON_BIN. O que roda o app é o do venv — confere nele o SQLite 3.35+ e o scrypt.
+./venv/bin/python -c 'import sqlite3, hashlib, sys; sys.exit(0 if sqlite3.sqlite_version_info >= (3, 35, 0) and hasattr(hashlib, "scrypt") else 1)' \
+  || die "O Python do venv/ não serve para o login por contas (precisa de SQLite 3.35+ e hashlib.scrypt).
+Apague a pasta venv/ e rode o instalador de novo (ou use PYTHON_BIN=... com um Python mais novo)."
 
 log "Instalando dependências Python (pode demorar alguns minutos)..."
 ./venv/bin/python -m pip install --quiet --upgrade pip \
@@ -119,7 +131,9 @@ log "Instalação concluída."
 echo "Para rodar:"
 echo "    ./venv/bin/python whisper-app.py"
 echo
-echo "Na primeira execução, o app gera duas senhas (admin e equipe) e imprime"
-echo "no terminal — anote na hora, elas não podem ser recuperadas depois."
-echo "Para definir senhas suas em vez de aleatórias:"
-echo "    WHISPER_ADMIN_PASSWORD=... WHISPER_PUBLIC_PASSWORD=... ./venv/bin/python whisper-app.py"
+echo "Antes de entrar, crie a sua conta de administrador (a senha é pedida"
+echo "no terminal, duas vezes):"
+echo "    ./venv/bin/python -m contas.cli criar-admin seu@email --nome \"Seu Nome\""
+echo "Depois entre em /login, abra Minha conta e ative a verificação em duas"
+echo "etapas. As contas da equipe nascem em Conta → Usuários (ver o README,"
+echo "seção \"Primeiro acesso\")."

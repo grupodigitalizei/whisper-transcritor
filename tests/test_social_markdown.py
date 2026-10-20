@@ -123,7 +123,7 @@ def coleta(monkeypatch):
 
 
 def _coletar(max_posts, since_days="365"):
-    return asyncio.run(app.api_social_collect(username="perfil", max_posts=max_posts,
+    return asyncio.run(app.api_social_collect(None, username="perfil", max_posts=max_posts,
                                               since_days=since_days, platform="instagram"))
 
 

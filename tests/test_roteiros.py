@@ -51,11 +51,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CARROSSEL_LLM", "fake")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("ROTEIROS_METODO_DIR", str(tmp_path / "metodo-repo"))
-    monkeypatch.setattr(auth, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(auth, "AUTH_FILE", str(tmp_path / "auth.json"))
-    monkeypatch.setattr(auth, "SESSIONS_FILE", str(tmp_path / "sessions.json"))
-    monkeypatch.setattr(auth, "_sessions", {})
-    monkeypatch.setattr(auth, "_sessions_loaded", False)
+    _SESSOES.clear()             # uma conta por papel em cada teste (o banco de contas é temporário)
     aiconfig.set_base_dir(tmp_path / "carousels")
     secretbox.set_base_dir(tmp_path)
     db.set_base_dir(tmp_path / "roteiros")
@@ -75,8 +71,16 @@ def carregar_metodo():
     metodo.save("metodo", V7, "teste", "admin")
 
 
+_SESSOES: dict = {}
+
+
 def cookie(role):
-    return {auth.COOKIE_NAME: auth.create_session(role)}
+    """Cookies de UMA conta por papel no teste ("admin", "public"); outros nomes ("public2")
+    são outras pessoas da equipe. Login por pessoa: o dono de um roteiro é a conta."""
+    if role not in _SESSOES:
+        from _contas import sessao
+        _SESSOES[role] = sessao("admin" if role == "admin" else "public")
+    return dict(_SESSOES[role])
 
 
 def req(role, method, path, js=None, headers=None):
@@ -399,19 +403,26 @@ def test_sem_metodo_ou_sem_chave_responde_503(monkeypatch):
 
 def test_sem_sessao_ou_com_chave_de_api_nao_entra():
     assert req(None, "GET", "/api/roteiros")[0] == 401
-    st, _, _ = req(None, "GET", "/api/roteiros", headers={"authorization": "Bearer wt_live_x"})
-    assert st in (401, 403)
+    # chave de API VÁLIDA (vale como admin): barrada pelo prefixo, não por ser inválida
+    import apikeys
+    _rec, chave = apikeys.create_key("teste")
+    b = {"authorization": f"Bearer {chave}"}
+    for metodo, path in (("GET", "/api/roteiros"), ("POST", "/api/roteiros"),
+                         ("GET", "/api/roteiros/admin/config")):
+        st, _, _ = req(None, metodo, path, js={} if metodo == "POST" else None, headers=b)
+        assert st == 403, (metodo, path, st)
 
 
 def test_limite_de_geracoes_por_papel(monkeypatch):
     carregar_metodo()
     monkeypatch.setattr(wa, "_RT_MAX_RUNNING", 1)
-    for _ in range(1):
-        cid = repo.create_conversa("public", "ocupado", {}, "claude-opus-5-5", "high", False)
-        repo.claim(cid)
+    _, ocupado, _ = req("public", "POST", "/api/roteiros", {**FORM})   # a 1ª geração desta pessoa
+    esperar()
+    repo.claim(ocupado["id"])                                          # finge que ainda está gerando
     st, r, _ = req("public", "POST", "/api/roteiros", {**FORM})
     assert st == 429
-    assert req("admin", "POST", "/api/roteiros", {**FORM})[0] == 200    # cada papel tem o seu limite
+    assert req("public2", "POST", "/api/roteiros", {**FORM})[0] == 200  # cada PESSOA tem o seu limite
+    assert req("admin", "POST", "/api/roteiros", {**FORM})[0] == 200
     esperar()
 
 
@@ -764,3 +775,52 @@ def test_rota_da_origem_da_chave_so_admin():
     assert req("admin", "PUT", "/api/roteiros/admin/chave/fonte", {**corpo, "extra": 1})[0] == 422
     _, cfg, _ = req("admin", "GET", "/api/roteiros/admin/config")
     assert cfg["chave"]["providers"]["anthropic"]["origem"] == "configuracoes_ia"
+
+
+# ── login por pessoa: cada conta vê só os próprios roteiros ─────────────────
+def test_cada_pessoa_ve_so_os_seus_e_o_admin_ve_de_quem_e():
+    carregar_metodo()
+    _, a, _ = req("public", "POST", "/api/roteiros", {**FORM})
+    esperar()
+    _, b, _ = req("public2", "POST", "/api/roteiros", {**FORM})
+    esperar()
+    _, lista, _ = req("public", "GET", "/api/roteiros")
+    assert [c["id"] for c in lista["conversas"]] == [a["id"]]
+    assert lista["conversas"][0]["owner_label"] == "Você"
+    assert req("public2", "GET", f"/api/roteiros/{a['id']}")[0] == 404      # colega não vê
+    assert req("public2", "DELETE", f"/api/roteiros/{a['id']}")[0] == 404
+    _, tudo, _ = req("admin", "GET", "/api/roteiros")
+    rotulos = {c["id"]: c["owner_label"] for c in tudo["conversas"]}
+    assert set(rotulos) == {a["id"], b["id"]}
+    assert all(r.endswith("@teste.local") for r in rotulos.values())         # nome ou e-mail da conta
+    assert repo.get_conversa(a["id"])["owner"].startswith("u:")
+
+
+def test_roteiro_antigo_da_equipe_continua_visivel_para_a_equipe():
+    """Decisão: os roteiros da época da senha compartilhada ("public") seguem da equipe;
+    os do admin antigo ("admin") só o admin vê."""
+    cid = repo.create_conversa("public", "Antigo", {}, "claude-opus-5-5", "high", False)
+    cid_admin = repo.create_conversa("admin", "Do admin antigo", {}, "claude-opus-5-5", "high", False)
+    for papel in ("public", "public2"):
+        assert req(papel, "GET", f"/api/roteiros/{cid}")[0] == 200
+        assert req(papel, "GET", f"/api/roteiros/{cid_admin}")[0] == 404
+        _, lista, _ = req(papel, "GET", "/api/roteiros")
+        rot = {c["id"]: c["owner_label"] for c in lista["conversas"]}
+        assert rot.get(cid) == "Equipe (antes das contas)" and cid_admin not in rot
+    _, tudo, _ = req("admin", "GET", "/api/roteiros")
+    assert {c["id"]: c["owner_label"] for c in tudo["conversas"]}[cid] == "Equipe (antes das contas)"
+
+
+def test_roteiros_e_modulo_que_o_admin_da_e_tira():
+    from _contas import criar_usuario, sessao_de
+    from contas import modulos
+    assert "roteiros" in modulos.CONCEDIVEIS and "roteiros" in modulos.PADRAO_NOVO_USUARIO
+    sem = criar_usuario("public", modulos=["carrosseis"])
+    ck = sessao_de(sem)
+    st, _h, _c = chamar(wa.app, "GET", "/api/roteiros", headers={"origin": "http://testserver"}, cookies=ck)
+    assert st == 403
+    st, h, _c = chamar(wa.app, "GET", "/roteiros", cookies=ck)
+    assert st == 303 and "/roteiros" not in h.get("location", "")
+    # a área de configuração (chaves, modelo, método) nunca é da equipe, com ou sem o módulo
+    assert req("public", "GET", "/api/roteiros/admin/config")[0] == 403
+    assert req("public", "PUT", "/api/roteiros/admin/chave/fonte", {"provider": "anthropic", "fonte": "ia_texto"})[0] == 403

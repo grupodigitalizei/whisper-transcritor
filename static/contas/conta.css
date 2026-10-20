@@ -1,0 +1,178 @@
+/* ═══════════════════════════════════════════════════════════════
+   contas/conta.css — telas logadas de conta: Minha conta (/conta) e
+   Conta > Usuários (/admin/usuarios).
+   Reaproveita o que já existe em style.css (card, subs-panel, field, input,
+   btn, pub-msg, integ-note, integ-pill, overlay/modal). Aqui só entra o que
+   essas duas telas têm de próprio: as etapas do cadastro do 2FA, a lista de
+   códigos de recuperação e a tabela de usuários que vira cartão no celular.
+   Cores só por token (as mesmas variáveis do tema claro/escuro do app).
+   ═══════════════════════════════════════════════════════════════ */
+
+/* ── Base das duas telas ─────────────────────────────────────── */
+/* `hidden` perde para qualquer `display:flex` de classe (.btn, .ct-acoes,
+   .integ-note…). As etapas do 2FA dependem de esconder de verdade: um QR ou
+   um código de recuperação "escondido" mas visível seria o pior defeito daqui. */
+#card-conta [hidden], #card-usuarios [hidden], .usr-modal [hidden] { display: none !important; }
+/* Sem max-width no corpo: o app limita o CARD, não o conteúdo (ver style.css,
+   "Largura dos cards de formulário"). */
+.ct-body .subs-panel-title { font-size: 15px; }
+.ct-texto { margin: 10px 0 0; font-size: 13.5px; line-height: 1.55; color: var(--slate-700); }
+.ct-texto strong { color: var(--slate-900); }
+.ct-dado { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ct-acoes { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+.ct-acoes .btn { min-height: 40px; }
+.ct-msg { margin: 12px 0 0; }
+.ct-msg:empty { display: none; }
+.ct-carregando { padding: 28px 20px; text-align: center; font-size: 13px; color: var(--slate-500); }
+/* Mensagens .pub-msg dentro destas telas: um pouco maiores que no modal de
+   Configurações (lá o espaço é apertado; aqui é a mensagem principal). */
+#card-conta .pub-msg, #card-usuarios .pub-msg,
+.usr-modal .pub-msg { font-size: 13px; margin-bottom: 0; }
+#card-conta .pub-msg:empty, #card-usuarios .pub-msg:empty,
+.usr-modal .pub-msg:empty { display: none; }
+
+/* Botão de ação destrutiva sem fundo vermelho cheio: o vermelho cheio fica
+   para a confirmação final (showConfirm com danger), não para o primeiro clique. */
+.ct-btn-perigo { color: var(--danger-fg); border-color: var(--danger-bg); background: transparent; }
+.ct-btn-perigo:hover { background: var(--danger-bg); border-color: var(--danger-fg); color: var(--danger-fg); }
+
+#card-conta .btn:disabled, #card-usuarios .btn:disabled,
+.usr-modal .btn:disabled { opacity: .55; cursor: not-allowed; transform: none; box-shadow: none; }
+
+/* ── Campo de senha com "mostrar senha" (mesmo olho do login) ── */
+.ct-input-senha { padding-right: 46px; }
+.ct-senha-wrap { position: relative; display: flex; align-items: center; }
+.ct-senha-wrap .login-eye { right: 4px; }
+
+/* Campo do código: dígitos espaçados e grandes, para conferir de relance. */
+.ct-input-codigo {
+  max-width: 220px; font-size: 20px; letter-spacing: 6px; text-align: center;
+  font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* ── Etapas do 2FA (senha → QR → código → códigos) ──────────── */
+.ct-etapa {
+  margin-top: 16px; padding: 16px; border-radius: 12px;
+  border: 1.5px solid var(--blue-200); background: var(--surface-sunk);
+}
+.ct-etapa:focus { outline: none; }
+.ct-etapa-titulo { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--slate-900); }
+.ct-etapa-desc { margin: 6px 0 0; font-size: 13px; line-height: 1.55; color: var(--slate-600); max-width: 68ch; }
+.ct-etapa .subs-form { margin-top: 14px; max-width: 420px; }
+.ct-etapa-codigos { border-color: var(--warn-border); }
+
+.ct-qr-linha { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; margin-top: 14px; }
+/* QR sempre em fundo branco, nos dois temas: leitor de QR precisa de contraste
+   escuro-sobre-claro e não entende QR invertido. */
+.ct-qr {
+  flex: none; width: 188px; height: 188px; padding: 10px; border-radius: 14px;
+  background: #ffffff; border: 1px solid var(--slate-200);
+  display: flex; align-items: center; justify-content: center;
+}
+.ct-qr img { display: block; width: 166px; height: 166px; }
+.ct-segredo-box { flex: 1 1 240px; min-width: 0; }
+.ct-segredo {
+  font-size: 15px; font-weight: 700; letter-spacing: 1.5px; margin-top: 6px;
+  /* Quebra entre os blocos de 4 (os espaços), nunca no meio de um bloco. */
+  word-break: normal; overflow-wrap: anywhere;
+}
+#card-conta a.btn, #card-usuarios a.btn { text-decoration: none; }
+
+.ct-lista-codigos {
+  list-style: none; margin: 14px 0 0; padding: 0;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-width: 420px;
+}
+.ct-lista-codigos li {
+  padding: 8px 10px; border-radius: 8px; text-align: center; user-select: all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 15px; font-weight: 700;
+  letter-spacing: 1.5px; color: var(--slate-900);
+  background: var(--surface); border: 1px solid var(--slate-200);
+}
+
+.ct-ajuda { margin-top: 18px; }
+.ct-ajuda ul { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; }
+.ct-ajuda li { font-size: 13px; line-height: 1.55; color: var(--slate-600); max-width: 70ch; }
+
+/* ── Sessões ─────────────────────────────────────────────────── */
+.ct-sessao.is-atual { border-color: var(--blue-200); background: var(--blue-50); }
+
+/* ── Conta > Usuários ─────────────────────────────────────────── */
+.usr-topo { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.usr-tabs { max-width: 320px; flex: 1 1 220px; }
+.usr-tabs .seg-tab { font-size: 13px; padding: 8px 10px; min-height: 36px; }
+
+.usr-tabela-wrap { margin-top: 14px; overflow-x: auto; }
+.usr-tabela { width: 100%; border-collapse: collapse; font-size: 13px; }
+.usr-tabela th, .usr-tabela td {
+  text-align: left; vertical-align: middle; padding: 10px 10px 10px 0;
+  border-bottom: 1px solid var(--slate-200); color: var(--slate-700);
+}
+.usr-tabela th { font-size: 11.5px; font-weight: 700; color: var(--slate-500);
+  text-transform: uppercase; letter-spacing: .4px; white-space: nowrap; }
+.usr-tabela tr.is-inativo td { opacity: .62; }
+.usr-tabela td:last-child, .usr-tabela th:last-child { text-align: right; padding-right: 0; }
+.usr-nome { font-weight: 700; color: var(--slate-900); overflow-wrap: anywhere; }
+.usr-email { font-size: 12px; color: var(--slate-500); overflow-wrap: anywhere; }
+.usr-eu { font-size: 11px; font-weight: 700; color: var(--blue); margin-left: 4px; }
+.usr-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+.usr-tabela .integ-pill { white-space: nowrap; }
+
+/* Celular: a tabela vira uma pilha de cartões. Cada célula mostra o próprio
+   rótulo (data-rotulo), porque o cabeçalho deixa de existir na tela. */
+@media (max-width: 720px) {
+  .usr-tabela thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+  .usr-tabela, .usr-tabela tbody, .usr-tabela tr, .usr-tabela td { display: block; width: 100%; }
+  .usr-tabela tr {
+    border: 1px solid var(--slate-200); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px;
+    background: var(--surface);
+  }
+  .usr-tabela td { border: 0; padding: 5px 0; display: flex; gap: 10px; justify-content: space-between; align-items: center; text-align: right; }
+  .usr-tabela td::before {
+    content: attr(data-rotulo); flex: none; text-align: left;
+    font-size: 11.5px; font-weight: 700; color: var(--slate-500); text-transform: uppercase; letter-spacing: .4px;
+  }
+  .usr-tabela td.usr-col-pessoa { display: block; text-align: left; padding-bottom: 8px; }
+  .usr-tabela td.usr-col-pessoa::before { content: none; }
+  .usr-tabela td:last-child { padding-top: 10px; }
+  .usr-tabela td:last-child::before { content: none; }
+  .usr-tabela td:last-child .btn { width: 100%; }
+}
+
+/* Lista de módulos (modal de novo usuário e de editar módulos) */
+.usr-modulos { border: 0; padding: 0; margin: 0; min-width: 0; }
+.usr-modulos legend { padding: 0; margin-bottom: 8px; }
+.usr-modulos-lista { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 4px 14px; }
+.usr-modulos-lista .integ-check { min-height: 36px; align-items: center; }
+.usr-modal .integ-check.is-bloqueado { color: var(--slate-500); cursor: not-allowed; }
+.usr-so-admin { font-size: 11px; font-weight: 700; color: var(--slate-500); }
+.usr-modulos[disabled] .usr-modulos-lista { opacity: .55; }
+
+.usr-modal { max-width: 560px; }
+.usr-modal .modal-body { gap: 14px; }
+.usr-modal .field { display: flex; flex-direction: column; gap: 6px; }
+
+/* Auditoria */
+.usr-aud { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+.usr-aud-linha {
+  display: grid; grid-template-columns: 150px 80px minmax(0, 1fr); gap: 4px 12px; align-items: baseline;
+  padding: 10px 12px; border: 1px solid var(--slate-200); border-radius: 10px; background: var(--surface);
+  font-size: 13px;
+}
+.usr-aud-quando { font-size: 12px; color: var(--slate-500); font-variant-numeric: tabular-nums; }
+.usr-aud-texto { color: var(--slate-800); overflow-wrap: anywhere; }
+.usr-aud-quem { grid-column: 3; font-size: 12px; color: var(--slate-500); overflow-wrap: anywhere; }
+.usr-mais { margin-top: 12px; }
+@media (max-width: 560px) {
+  .usr-aud-linha { grid-template-columns: 1fr auto; }
+  .usr-aud-texto, .usr-aud-quem { grid-column: 1 / -1; }
+}
+
+/* ── Celular ─────────────────────────────────────────────────── */
+@media (max-width: 560px) {
+  #card-conta .subs-body, #card-usuarios .subs-body { padding: 14px; gap: 16px; }
+  #card-conta .subs-panel, #card-usuarios .subs-panel { padding: 16px 14px; }
+  .ct-acoes .btn, .ct-etapa .subs-submit { width: 100%; }
+  .ct-qr-linha { justify-content: center; }
+  .ct-etapa { padding: 14px 12px; }
+  .ct-lista-codigos { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

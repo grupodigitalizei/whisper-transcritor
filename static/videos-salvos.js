@@ -1038,7 +1038,9 @@
         h('option', { value: '', text: rotulo }), opts.map(function (o) { return h('option', { value: String(o[0]), text: o[1] }); }));
       return sel;
     };
-    var cats = S.categories.map(function (c) { return [c.id, c.name]; }).concat([['none', 'Sem categoria'], ['__new', '+ Nova categoria…']]);
+    // criar categoria é só do admin (o servidor recusa o resto): a equipe só escolhe entre as que existem
+    var cats = S.categories.map(function (c) { return [c.id, c.name]; }).concat([['none', 'Sem categoria']])
+      .concat(isAdmin() ? [['__new', '+ Nova categoria…']] : []);
     var cols = S.collections.map(function (c) { return [c.id, c.name]; });
     add(bar, h('div', { class: 'vs-bulk-inner' },
       h('strong', { class: 'vs-bulk-n', 'aria-live': 'polite', text: plural(ids.length, 'selecionado', 'selecionados') }),
@@ -1083,16 +1085,34 @@
   async function runBulk(ids, action, extra, feito) {
     if (!ids.length || S.bulkBusy) return;
     S.bulkBusy = true; renderBulk();
+    // o servidor aceita até BULK_MAX ids por pedido: "Selecionar todos" num acervo maior vai em blocos.
+    // Se um bloco do meio falha, os anteriores já valeram: o aviso diz quantos e a lista é relida.
+    var r = { done: [], failed: [] };
+    var erro = null;
     try {
-      var r = await api('POST', '/bulk', Object.assign({ ids: ids, action: action }, extra));
-      var falhas = r.failed || [];
-      if (action === 'delete') (r.done || []).forEach(function (id) { delete S.sel[id]; });
-      var d = await api('GET', '');
-      S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
-      var msg = feito + ': ' + plural((r.done || []).length, 'vídeo', 'vídeos') + '.';
-      if (falhas.length) msg += ' ' + plural(falhas.length, 'não deu', 'não deram') + ': ' + falhas[0].detail;
-      toast(msg, falhas.length ? 'error' : 'success');
-      schedulePoll();
+      for (var i = 0; i < ids.length; i += BULK_MAX) {
+        var parte = await api('POST', '/bulk', Object.assign({ ids: ids.slice(i, i + BULK_MAX), action: action }, extra));
+        r.done = r.done.concat(parte.done || []); r.failed = r.failed.concat(parte.failed || []);
+      }
+    } catch (e) {
+      erro = e;
+    }
+    try {
+      if (action === 'delete') r.done.forEach(function (id) { delete S.sel[id]; });
+      var falhas = r.failed;
+      var msg;
+      if (erro) {
+        msg = r.done.length ? feito + ': ' + plural(r.done.length, 'vídeo', 'vídeos') + ' antes do erro. ' + erro.message : erro.message;
+      } else {
+        msg = feito + ': ' + plural(r.done.length, 'vídeo', 'vídeos') + '.';
+        if (falhas.length) msg += ' ' + plural(falhas.length, 'não deu', 'não deram') + ': ' + falhas[0].detail;
+      }
+      toast(msg, erro || falhas.length ? 'error' : 'success');
+      if (!erro || r.done.length) {
+        var d = await api('GET', '');
+        S.videos = d.videos || []; S.categories = d.categories || []; S.collections = d.collections || [];
+        schedulePoll();
+      }
     } catch (e) {
       toast(e.message, 'error');
     } finally {
@@ -1547,6 +1567,7 @@
   // ─────────────────────────────────────────────────────────────
   var addEl = null;
   var BATCH_MAX = 50;      // links por pedido (o servidor aceita até 50 por POST)
+  var BULK_MAX = 1000;     // ids por POST /bulk (VSBulk.ids no servidor)
   var ENVIO_MAX = 200;     // links por colagem: o tamanho da fila do servidor (_VS_MAX_QUEUE)
   var SINGLE_POLL_MS = 1500;
   var BATCH_POLL_MS = 2500;

@@ -82,14 +82,13 @@ def test_configuracoes_mostra_status_e_vem_do_common():
 
 
 def test_link_antigo_de_compartilhamento_vai_para_a_pagina():
-    import asyncio
     import types
     from starlette.datastructures import QueryParams
     app = _app()
     for papel in (app.auth.ROLE_ADMIN, app.auth.ROLE_PUBLIC):
         req = types.SimpleNamespace(query_params=QueryParams("carrossel=tok_abc-123"),
                                     state=types.SimpleNamespace(role=papel))
-        resp = asyncio.run(app.serve_home(req))
+        resp = app.serve_home(req)   # rota `def` desde a rodada 19
         assert resp.headers["location"] == "/c/tok_abc-123"
 
 

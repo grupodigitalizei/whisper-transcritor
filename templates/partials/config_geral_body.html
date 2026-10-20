@@ -59,19 +59,21 @@
         <div id="car-settings-status" class="car-settings-status" role="status" aria-live="polite">Verificando…</div>
       </div>
 
-      <!-- ── ÁREA PÚBLICA ── só o admin enxerga este bloco ── -->
+      <!-- ── ÁREA PÚBLICA ── só o admin enxerga este bloco ──
+           As senhas compartilhadas saíram: cada pessoa tem conta própria, e
+           acessos, convites e sessões se gerenciam em Conta > Usuários. -->
       <div class="pub-section admin-only">
         <div class="pub-section-title">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
           Área Pública (funcionários)
         </div>
         <p class="pub-section-sub">
-          Quem entra com a senha de funcionário só vê o que você marcou como
+          Quem entra com uma conta da equipe só vê o que você marcou como
           <strong>Público</strong>. Todo o resto do seu acervo continua invisível para eles.
         </p>
 
         <div class="pub-stat" id="pub-stat">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
           <span id="pub-stat-text">—</span>
         </div>
 
@@ -89,36 +91,14 @@
           depois que o túnel estiver no ar.
         </p>
 
-        <div class="pub-msg" id="pub-msg"></div>
+        <div class="pub-msg" id="pub-msg" role="status" aria-live="polite"></div>
 
-        <div class="pub-row">
-          <div class="field">
-            <label for="pub-pw-public">Senha dos funcionários</label>
-            <input type="text" id="pub-pw-public" class="pub-input" placeholder="nova senha (mín. 8 caracteres)"
-                   autocomplete="off" spellcheck="false" />
-            <input type="text" id="pub-pw-public-confirm" class="pub-input" placeholder="repita a nova senha"
-                   autocomplete="off" spellcheck="false" style="margin-top:6px" aria-label="Repita a senha dos funcionários" />
-          </div>
-          <button type="button" class="btn btn-secondary" onclick="changePassword('public')">Trocar</button>
-        </div>
-
-        <div class="pub-row">
-          <div class="field">
-            <label for="pub-pw-admin">Sua senha de admin</label>
-            <input type="text" id="pub-pw-admin" class="pub-input" placeholder="nova senha (mín. 8 caracteres)"
-                   autocomplete="off" spellcheck="false" />
-            <input type="text" id="pub-pw-admin-confirm" class="pub-input" placeholder="repita a nova senha"
-                   autocomplete="off" spellcheck="false" style="margin-top:6px" aria-label="Repita sua senha de admin" />
-          </div>
-          <button type="button" class="btn btn-secondary" onclick="changePassword('admin')">Trocar</button>
-        </div>
-
-        <button type="button" class="btn btn-secondary" style="width:100%" onclick="revokePublicSessions()">
-          Desconectar todos os funcionários agora
-        </button>
+        <a class="btn btn-secondary" href="/admin/usuarios" style="width:100%;text-decoration:none">
+          Gerenciar usuários e acessos
+        </a>
         <p style="font-size:11.5px;color:var(--slate-500);margin-top:8px;line-height:1.5">
-          Trocar a senha também derruba todas as sessões abertas daquele acesso —
-          é assim que você revoga o acesso de quem saiu da empresa.
+          Crie ou convide as contas da equipe, escolha quais módulos cada pessoa vê e
+          encerre as sessões de quem saiu da empresa.
         </p>
       </div>
     </div>
