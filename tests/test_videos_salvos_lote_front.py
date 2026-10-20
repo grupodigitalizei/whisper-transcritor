@@ -2,6 +2,7 @@
 em pacotes de 50, em vez de mandar só os primeiros 50 e pedir para reenviar o resto."""
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -103,8 +104,23 @@ def _trecho(ini, fim):
     return js[js.index(ini):js.index(fim)]
 
 
+def _bulk_max_do_js():
+    """A linha de verdade do JS (não um valor colado no teste): mudar o bloco quebra o teste."""
+    js = open(os.path.join(_RAIZ, "static", "videos-salvos.js"), encoding="utf-8").read()
+    m = re.search(r"^  var BULK_MAX = (\d+);", js, re.M)
+    assert m, "BULK_MAX sumiu de videos-salvos.js"
+    return f"var BULK_MAX = {m.group(1)};\n"
+
+
+def test_bloco_do_front_cabe_no_teto_do_servidor():
+    """Revisão volta 15: um BULK_MAX maior que VSBulk.ids fazia "Selecionar todos" dar 422."""
+    py = open(os.path.join(_RAIZ, "whisper-app.py"), encoding="utf-8").read()
+    teto = int(re.search(r"class VSBulk\(BaseModel\):.*?ids: list\[int\] = Field\(.*?max_length=(\d+)\)", py, re.S).group(1))
+    assert _bulk_max_do_js() == f"var BULK_MAX = {teto};\n"
+
+
 def test_selecionar_mais_de_1000_vai_em_blocos_e_soma_o_resultado():
-    codigo = "var BULK_MAX = 1000;\n" + _trecho("  async function runBulk(", "\n  async function patchVideo(")
+    codigo = _bulk_max_do_js() + _trecho("  async function runBulk(", "\n  async function patchVideo(")
     script = f"const CODIGO = {json.dumps(codigo)};\n" + r"""
 const vm = require('vm');
 const pedidos = []; const avisos = [];
@@ -158,7 +174,7 @@ console.log(JSON.stringify({ admin: rodar('admin'), equipe: rodar('public') }));
 def test_bloco_do_meio_falha_e_o_aviso_conta_o_que_ja_foi_feito():
     """Revisão volta 14: com o 2º bloco recusado, os 1000 já apagados sumiam do aviso e
     continuavam na tela e na seleção."""
-    codigo = "var BULK_MAX = 1000;\n" + _trecho("  async function runBulk(", "\n  async function patchVideo(")
+    codigo = _bulk_max_do_js() + _trecho("  async function runBulk(", "\n  async function patchVideo(")
     script = f"const CODIGO = {json.dumps(codigo)};\n" + r"""
 const vm = require('vm');
 const avisos = []; let gets = 0; let posts = 0;
