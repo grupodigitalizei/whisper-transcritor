@@ -1032,6 +1032,7 @@
     var vs = ids.map(videoById);
     var comErro = vs.filter(function (v) { return v.state === 'error'; }).length;
     var favs = vs.filter(function (v) { return v.favorite; }).length;
+    var prontos = vs.filter(function (v) { return v.state === 'ready'; }).length;
     var escolha = function (rotulo, opts, fazer) {
       var sel = h('select', { class: 'vs-select vs-bulk-sel', 'aria-label': rotulo, disabled: S.bulkBusy,
         onchange: function (e) { var v = e.target.value; e.target.value = ''; if (v !== '') fazer(v); } },
@@ -1062,6 +1063,15 @@
       cols.length ? escolha('Tirar da coleção', cols, function (v) {
         runBulk(ids, 'remove_from_collection', { collection_id: Number(v) }, 'Tirados da coleção');
       }) : null,
+      h('button', { type: 'button', class: 'vs-btn vs-btn-primary', disabled: S.bulkBusy || !prontos,
+        title: 'Um arquivo .md com transcrição, resumo e metadados dos selecionados',
+        onclick: function () { exportarMd(ids, 'download'); } }, 'Baixar documentação (.md)'),
+      h('button', { type: 'button', class: 'vs-btn', disabled: S.bulkBusy || !prontos,
+        title: 'Um .zip com um arquivo .md por vídeo, em pastas por categoria',
+        onclick: function () { exportarMd(ids, 'zip'); } }, 'Baixar .zip (um por vídeo)'),
+      h('button', { type: 'button', class: 'vs-btn', disabled: S.bulkBusy || !prontos,
+        title: 'Copia o mesmo texto para colar no Claude',
+        onclick: function () { exportarMd(ids, 'copy'); } }, 'Copiar para o Claude'),
       h('button', { type: 'button', class: 'vs-btn', disabled: S.bulkBusy, onclick: function () {
         var ligar = favs < ids.length;
         runBulk(ids, 'patch', { patch: { favorite: ligar } }, ligar ? 'Favoritados' : 'Tirados dos favoritos');
@@ -1098,6 +1108,57 @@
     } finally {
       S.bulkBusy = false;
       render();
+    }
+  }
+
+  // .md dos vídeos para entregar ao Claude: um arquivo só, um .zip com um .md por vídeo, ou o
+  // texto do arquivo único na área de transferência (colar no chat). Só entram os prontos; o servidor diz quantos ficaram de fora.
+  function pedirMd(ids, formato) {
+    return fetch(API + '/export', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: ids, format: formato || 'md' }) }).then(async function (r) {
+      if (!r.ok) {
+        var data = null; try { data = await r.json(); } catch (e) { data = null; }
+        throw new Error((data && typeof data.detail === 'string') ? data.detail : 'Erro ' + r.status + '. Tente de novo.');
+      }
+      return { blob: await r.blob(), nome: (/filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '') || [])[1] || 'biblioteca.md',
+               ok: Number(r.headers.get('X-Exported') || 0), fora: Number(r.headers.get('X-Skipped') || 0) };
+    });
+  }
+
+  function avisoExport(r, feito) {
+    var msg = feito + ': ' + plural(r.ok, 'vídeo', 'vídeos') + '.';
+    if (r.fora) msg += ' ' + plural(r.fora, 'ficou de fora', 'ficaram de fora') + ' (ainda sem transcrição).';
+    toast(msg, 'success');
+  }
+
+  async function exportarMd(ids, modo) {
+    if (!ids.length || S.bulkBusy) return;
+    var pos = {}; (S.order || []).forEach(function (id, i) { pos[id] = i; });   // mesma ordem da tela
+    ids = ids.slice().sort(function (a, b) { return (a in pos ? pos[a] : 1e9) - (b in pos ? pos[b] : 1e9); });
+    S.bulkBusy = true; renderBulk();
+    try {
+      if (modo === 'copy') {
+        var pedido = pedirMd(ids);
+        // ClipboardItem com promessa mantém o gesto do clique vivo enquanto o servidor responde (Safari exige)
+        if (window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
+          await navigator.clipboard.write([new ClipboardItem({ 'text/plain': pedido.then(function (r) { return r.blob; }) })]);
+        } else {
+          await navigator.clipboard.writeText(await (await pedido).blob.text());
+        }
+        avisoExport(await pedido, 'Copiado — cole no Claude');
+      } else {
+        var r = await pedirMd(ids, modo === 'zip' ? 'zip' : 'md');
+        var url = URL.createObjectURL(r.blob);
+        var a = h('a', { href: url, download: r.nome, hidden: true });
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+        avisoExport(r, 'Baixado ' + r.nome);
+      }
+    } catch (e) {
+      toast(e.message || 'Não deu para copiar.', 'error');
+    } finally {
+      S.bulkBusy = false;
+      renderBulk();
     }
   }
 
@@ -1375,7 +1436,10 @@
     var body = h('div', { class: 'vs-drawer-body' });
     var drawer = h('div', { class: 'vs-drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': d.title || 'Vídeo' },
       h('div', { class: 'vs-drawer-bar' }, h('div', { class: 'vs-small', text: meta }),
-        h('button', { type: 'button', class: 'vs-btn', onclick: closeDetail }, 'Fechar')), body);
+        h('div', { class: 'vs-drawer-acts' },
+          d.state === 'ready' && !d.loading ? [copiarMdBtn(d, 'Copiar para o Claude'),
+            h('a', { class: 'vs-btn vs-btn-primary', href: API + '/' + d.id + '/markdown', title: 'Arquivo .md com transcrição, resumo e metadados' }, 'Baixar .md')] : null,
+          h('button', { type: 'button', class: 'vs-btn', onclick: closeDetail }, 'Fechar'))), body);
     overlay = h('div', { class: 'vs-overlay cv' }, h('div', { class: 'vs-overlay-scrim', onclick: closeDetail }), drawer);
     document.body.appendChild(overlay);
     document.body.style.overflow = 'hidden';
@@ -1472,9 +1536,7 @@
             return h('a', { href: href, target: '_blank', rel: 'noopener noreferrer', style: { 'font-size': '16px', padding: '10px 0', 'border-bottom': '1px solid var(--cv-hover)', color: 'var(--cv-blue)' }, text: u });
           }) : h('span', { class: 'vs-empty-p', text: 'Nenhum link citado.' }))));
     } else if (S.tab === 'md') {
-      var copyBtn = h('button', { type: 'button', class: 'vs-btn', onclick: function () {
-        if (navigator.clipboard) navigator.clipboard.writeText(d.markdown || '').then(function () { copyBtn.textContent = 'Copiado'; setTimeout(function () { copyBtn.textContent = 'Copiar'; }, 1500); });
-      } }, 'Copiar');
+      var copyBtn = copiarMdBtn(d, 'Copiar');
       add(pane, h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } },
         h('div', { style: { display: 'flex', 'flex-wrap': 'wrap', 'align-items': 'center', gap: '10px' } },
           h('span', { class: 'vs-md-path', text: d.md_path || d.md_rel || '' }), h('div', { class: 'vs-spacer' }), copyBtn,
@@ -1489,8 +1551,18 @@
     focusDrawer(drawer);
   }
 
+  function copiarMdBtn(d, rotulo) {
+    var b = h('button', { type: 'button', class: 'vs-btn', title: 'Copia o .md deste vídeo para colar no Claude', onclick: function () {
+      if (!navigator.clipboard) { toast('Este navegador não deixa copiar. Use Baixar .md.', 'error'); return; }
+      navigator.clipboard.writeText(d.markdown || '').then(function () {
+        b.textContent = 'Copiado ✓'; setTimeout(function () { b.textContent = rotulo; }, 1500);
+      }, function () { toast('Não deu para copiar. Use Baixar .md.', 'error'); });
+    } }, rotulo);
+    return b;
+  }
+
   function focusDrawer(drawer) {
-    if (!drawer.contains(document.activeElement)) { var b = drawer.querySelector('.vs-drawer-bar button'); if (b) b.focus({ preventScroll: true }); }
+    if (!drawer.contains(document.activeElement)) { var b = drawer.querySelector('.vs-drawer-bar button:last-child'); if (b) b.focus({ preventScroll: true }); }
   }
 
   async function toggleCollection(c, vid, on) {

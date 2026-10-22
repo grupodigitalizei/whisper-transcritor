@@ -199,6 +199,50 @@ def library_md(owner: str | None) -> str:
     return "\n".join(partes)
 
 
+def bundle_md(video_ids: list[int]) -> str:
+    """Vários vídeos num .md só, na ordem pedida, com um índice no topo: é o arquivo que se
+    entrega a uma IA (o Claude) para trabalhar sobre a seleção feita na tela."""
+    settings = repo.get_settings()
+    textos, titulos = [], []
+    for vid in video_ids:
+        out = render(vid, settings)
+        if not out:
+            continue
+        v = repo.get_video(vid) or {}
+        titulos.append(v.get("title") or f"video-{vid}")
+        textos.append(out[0])
+    partes = [f"# Biblioteca de conhecimento — {len(textos)} "
+              f"{'vídeo' if len(textos) == 1 else 'vídeos'}", "",
+              f"Exportado em {time.strftime('%Y-%m-%d %H:%M')}. Cada vídeo abaixo traz metadados "
+              "(entre ---), resumo, transcrição com tempo, frames-chave, texto na tela e links.", "",
+              "## Índice", "",
+              *[f"{i}. {t}" for i, t in enumerate(titulos, 1)], ""]
+    for t in textos:
+        partes += [t, ""]
+    return "\n".join(partes)
+
+
+def bundle_zip(video_ids: list[int]) -> bytes:
+    """Os mesmos .md num .zip, um arquivo por vídeo nas pastas do padrão configurado
+    ({category}/{date}-{slug}.md): para soltar a pasta inteira para o Claude Code ler."""
+    import io
+    import zipfile
+    settings = repo.get_settings()
+    buf, usados = io.BytesIO(), set()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for vid in video_ids:
+            out = render(vid, settings)
+            if not out:
+                continue
+            texto, _abs, rel = out
+            if rel in usados:                       # mesmo título e data: não sobrescreve
+                base, ext = os.path.splitext(rel)
+                rel = f"{base}-{vid}{ext}"
+            usados.add(rel)
+            z.writestr(rel, texto)
+    return buf.getvalue()
+
+
 def file_tree(owner: str | None) -> dict:
     """Árvore de arquivos (relativa) mostrada em Configurações."""
     settings = repo.get_settings()

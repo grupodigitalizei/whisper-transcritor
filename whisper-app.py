@@ -8006,6 +8006,12 @@ class VSBulkPatch(BaseModel):
     category_id: "int | str | None" = None
 
 
+class VSExport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[int] = Field(..., min_length=1, max_length=2000)
+    format: str = Field("md", pattern="^(md|zip)$")
+
+
 class VSBulk(BaseModel):
     model_config = ConfigDict(extra="forbid")
     ids: list[int] = Field(..., min_length=1, max_length=1000)
@@ -8270,6 +8276,31 @@ async def api_vs_bulk(body: VSBulk, request: Request):
     for dono in donos:
         _vs_dispatch(dono)
     return {"ok": True, "done": feitos, "failed": falhas}
+
+
+@_vs_router.post("/export")
+async def api_vs_export(body: VSExport, request: Request):
+    """Os .md dos vídeos selecionados num arquivo só (format=md, também usado no "Copiar") ou
+    num .zip com um .md por vídeo (format=zip), para entregar ao Claude. Vídeo de outro dono ou ainda sem transcrição (fila, processando, erro) fica de fora."""
+    prontos = []
+    for vid in dict.fromkeys(body.ids):
+        try:
+            v = _vs_video_or_404(vid, request)
+        except HTTPException:
+            continue
+        if v["state"] == "ready":
+            prontos.append(vid)
+    if not prontos:
+        raise HTTPException(400, "Nenhum dos vídeos selecionados está pronto (ainda sem transcrição).")
+    nome = f"biblioteca-{time.strftime('%Y-%m-%d')}-{len(prontos)}-videos.{body.format}"
+    if body.format == "zip":
+        corpo, tipo = await run_in_threadpool(videos_md.bundle_zip, prontos), "application/zip"
+    else:
+        corpo, tipo = await run_in_threadpool(videos_md.bundle_md, prontos), "text/markdown; charset=utf-8"
+    return Response(corpo, media_type=tipo,
+                    headers={"Content-Disposition": f'attachment; filename="{nome}"',
+                             "X-Exported": str(len(prontos)),
+                             "X-Skipped": str(len(dict.fromkeys(body.ids)) - len(prontos))})
 
 
 @_vs_router.post("/labels/normalize")
