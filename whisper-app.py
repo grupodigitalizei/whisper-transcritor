@@ -30,6 +30,7 @@ except ImportError:
 # Módulos de redes sociais (coleta via ego-lite + download HD). Portados do
 # sistema IGSorter do usuário — bem mais robustos que o yt-dlp para Instagram.
 import gdrive  # download de arquivos públicos do Google Drive (trata token de confirmação)
+import ego_cookies     # cookies da sessão logada do ego lite (YouTube pede login)
 import download_engine  # cascata de motores: se um jeito de baixar falha, tenta o próximo
 import subscriptions    # assinaturas: acompanha canais/perfis e traz o que sai de novo
 import storage         # inventário de disco: o que ocupa espaço e como limpar
@@ -144,6 +145,30 @@ COOKIE_ALLOWED_SUFFIXES = (
     "youtube.com", "youtu.be", "youtube-nocookie.com",
     "google.com", "googlevideo.com", "ggpht.com",
 )
+
+# Cookies do YouTube exportados de um navegador logado (formato Netscape). Quando
+# o YouTube passa a pedir "confirme que não é um robô", só baixa com sessão — e
+# este Mac não tem perfil do Chrome para o `cookiesfrombrowser` ler. Se o arquivo
+# existe, ele tem prioridade; senão, cai no Chrome como antes. Fica em
+# .whisper_data (fora do git) e só vai para os hosts da lista acima.
+YOUTUBE_COOKIES_FILE = os.path.join(DATA_DIR, "youtube_cookies.txt")
+
+# O arquivo acima é regravado a partir da sessão do ego lite (ver ego_cookies.py),
+# no máximo a cada 10 min — assim os cookies não envelhecem e ninguém precisa
+# exportá-los na mão. Se o ego não estiver instalado ou a leitura falhar, fica o
+# arquivo que já existe (ou o Chrome).
+_EGO_COOKIES_TTL = 600
+_ego_cookies_at  = 0.0
+
+def _refresh_ego_cookies() -> None:
+    global _ego_cookies_at
+    if time.time() - _ego_cookies_at < _EGO_COOKIES_TTL or not ego_cookies.disponivel():
+        return
+    _ego_cookies_at = time.time()
+    try:
+        ego_cookies.exportar(YOUTUBE_COOKIES_FILE, COOKIE_ALLOWED_SUFFIXES)
+    except Exception as e:  # noqa: BLE001 — sem cookie novo, segue com o que tem
+        _log_interno("ego-cookies", repr(e))
 
 # Same-origin hosts accepted for state-changing requests (CSRF guard, finding #3).
 # O host real da requisição (header Host) é sempre aceito além destes — sem isso
@@ -504,10 +529,14 @@ def _build_ydl_opts(url: str, progress_hook, base: dict | None = None) -> dict:
         # usa plugin de yt-dlp, então não se perde nada.
         'plugin_dirs': [],
     }
-    if _host_allows_cookies(url) and _chrome_tem_cookies():
+    if _host_allows_cookies(url):
         # YouTube/Google need login cookies for progressive URLs. Only sent to
         # allowlisted hosts so cookies never leak to arbitrary domains.
-        opts['cookiesfrombrowser'] = ('chrome',)
+        _refresh_ego_cookies()
+        if os.path.isfile(YOUTUBE_COOKIES_FILE):
+            opts['cookiefile'] = YOUTUBE_COOKIES_FILE
+        elif _chrome_tem_cookies():
+            opts['cookiesfrombrowser'] = ('chrome',)
     if base:
         opts.update(base)
     return opts

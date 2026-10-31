@@ -71,3 +71,10 @@ def _dados_reais_intocados():
     assert not mudou, f"a suíte mexeu na pasta real de Vídeos salvos: {sorted(mudou)[:5]}"
     mudou_rt = _assinatura_videos(_REAL_ROTEIROS) ^ antes_roteiros
     assert not mudou_rt, f"a suíte mexeu na pasta real de Roteiros: {sorted(mudou_rt)[:5]}"
+
+
+@pytest.fixture(autouse=True)
+def _sem_ler_cookies_do_ego(monkeypatch):
+    """Nenhum teste lê o Keychain nem regrava o youtube_cookies.txt real."""
+    import ego_cookies
+    monkeypatch.setattr(ego_cookies, "disponivel", lambda: False)
