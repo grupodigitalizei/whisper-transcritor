@@ -2450,7 +2450,38 @@ async def api_ytdlp_update(request: Request):
         _log_interno("ytdlp-update", (result.stderr or result.stdout)[-2000:])
         raise HTTPException(500, "Falha ao atualizar o yt-dlp. Detalhes no log do servidor.")
     _YTDLP_UPDATE_CHECK_CACHE["latest"] = None  # força recheck na próxima consulta a /status
-    return {"ok": True, "restart_required": True, "output": result.stdout[-800:]}
+    installed = _reload_ytdlp()
+    return {"ok": True, "installed": installed,
+            "restart_required": installed is None,
+            "output": result.stdout[-800:]}
+
+def _reload_ytdlp() -> str | None:
+    """Carrega no processo o yt-dlp que o pip acabou de instalar.
+
+    Sem isto o botão "Atualizar agora" instalava a versão nova no venv, mas o
+    módulo já importado continuava o antigo até alguém reiniciar o app — e o
+    banner voltava dizendo "desatualizado", parecendo que o botão não fazia
+    nada. Aqui tiramos o yt-dlp (e o yt-dlp-ejs) do sys.modules e importamos de
+    novo. Downloads já em andamento seguram a referência ao módulo velho e
+    terminam com ele; os próximos usam o novo. Devolve a versão carregada, ou
+    None se a recarga falhou (aí só reiniciando)."""
+    global yt_dlp, YT_DLP_OK
+    import importlib
+    antigos = {n: m for n, m in sys.modules.items()
+               if n == "yt_dlp" or n.startswith(("yt_dlp.", "yt_dlp_ejs"))}
+    for n in antigos:
+        sys.modules.pop(n, None)
+    importlib.invalidate_caches()
+    try:
+        novo = importlib.import_module("yt_dlp")
+        versao = novo.version.__version__
+    except Exception as e:  # noqa: BLE001 — volta ao que estava rodando
+        sys.modules.update(antigos)
+        _log_interno("ytdlp-reload", repr(e))
+        return None
+    yt_dlp, YT_DLP_OK = novo, True
+    _chrome_tem_cookies.cache_clear()
+    return versao
 
 # ── Redes sociais (Instagram via ego-lite) ─────────────────────
 # Coleta perfis/URLs com a sessão logada do ego-lite (motor do IGSorter, bem mais
