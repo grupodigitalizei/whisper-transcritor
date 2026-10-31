@@ -376,6 +376,7 @@ def test_com_base_de_cookies_o_chrome_continua_sendo_usado(monkeypatch):
     """A guarda não pode custar os cookies de quem os tem — eles são o que
     destrava o conteúdo que exige sessão."""
     monkeypatch.setattr(app, "_chrome_tem_cookies", lambda: True)
+    monkeypatch.setattr(app, "YOUTUBE_COOKIES_FILE", "/nao/existe/youtube_cookies.txt")
     opts = app._build_ydl_opts("https://www.youtube.com/watch?v=abc", lambda d: None)
     assert opts["cookiesfrombrowser"] == ("chrome",)
     # E segue valendo só para os hosts da allowlist.
