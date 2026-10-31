@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Whisper Transcritor — FastAPI + HTML frontend"""
 from __future__ import annotations
-import asyncio, hashlib, os, sys, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools
+import asyncio, hashlib, os, sys, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools, platform
+import importlib.util
 from urllib.parse import urlparse, quote, urljoin, urlencode
 from html.parser import HTMLParser
 from html import unescape as html_unescape
@@ -800,6 +801,37 @@ _VALID_MODELS = {
     "medium", "medium.en", "large-v1", "large-v2", "large-v3",
     "large", "large-v3-turbo", "turbo",
 }
+
+# Modelos MLX (Apple Silicon): o mesmo Whisper, rodando na GPU do chip da Apple via
+# mlx-whisper. Em teste comparativo (aula de 5,8 min, M4 Pro) o large-v3-turbo MLX
+# levou 21 s e 1,3 GB, contra 58 s e 4,6 GB do turbo em PyTorch/CPU, com o texto
+# praticamente idêntico (~1% de diferença). O id vira o repositório no Hugging Face.
+_MLX_MODELS = {
+    "mlx-turbo": "mlx-community/whisper-large-v3-turbo",
+}
+_MLX_DISPONIVEL = (sys.platform == "darwin" and platform.machine() == "arm64"
+                   and importlib.util.find_spec("mlx_whisper") is not None)
+_VALID_MODELS |= set(_MLX_MODELS)
+
+# O MLX usa a GPU do chip; duas transcrições MLX ao mesmo tempo disputariam a mesma
+# fila de comandos Metal sem ganho nenhum. Serializa só as chamadas MLX.
+_mlx_lock = threading.Lock()
+
+
+class _ModeloMLX:
+    """Adaptador com a mesma interface que o app usa do whisper.load_model():
+    transcribe(path, language=, task=, verbose=) devolvendo text/segments/language.
+    O mlx-whisper usa tqdm igual ao Whisper original, então a barra de progresso
+    (hook em tqdm.tqdm) continua funcionando sem mudança."""
+
+    def __init__(self, repo: str):
+        self.repo = repo
+
+    def transcribe(self, path, language=None, task="transcribe", verbose=False, **_):
+        import mlx_whisper  # import tardio: só quem usa MLX paga o custo
+        with _mlx_lock:
+            return mlx_whisper.transcribe(path, path_or_hf_repo=self.repo, language=language,
+                                          task=task, verbose=verbose)
 _VALID_TASKS = {"transcribe", "translate"}
 
 def _validate_transcribe_params(model: str, task: str) -> None:
@@ -807,6 +839,9 @@ def _validate_transcribe_params(model: str, task: str) -> None:
     deixar o valor inválido virar erro lá dentro da thread de transcrição."""
     if model not in _VALID_MODELS:
         raise HTTPException(400, f"Modelo inválido: {model!r}")
+    if model in _MLX_MODELS and not _MLX_DISPONIVEL:
+        raise HTTPException(400, "O modelo MLX só funciona em Mac com chip Apple e com o "
+                                 "pacote mlx-whisper instalado.")
     if task not in _VALID_TASKS:
         raise HTTPException(400, f"Tarefa inválida: {task!r}")
 
@@ -826,7 +861,15 @@ def _load_model(name: str):
             # Marca como usado por último (dict preserva ordem de inserção).
             _models[name] = _models.pop(name)
             return _models[name]
-        _models[name] = whisper.load_model(name)
+        if name in _MLX_MODELS:
+            if not _MLX_DISPONIVEL:
+                raise ValueError("modelo MLX indisponível nesta máquina (precisa de Mac "
+                                 "com chip Apple e do pacote mlx-whisper)")
+            # O mlx-whisper guarda os pesos carregados por conta própria; aqui fica só
+            # o adaptador, que é leve.
+            _models[name] = _ModeloMLX(_MLX_MODELS[name])
+        else:
+            _models[name] = whisper.load_model(name)
         # Descarta o menos usado recentemente. Só a referência é solta: o
         # próximo uso recarrega do disco, que é barato perto de manter GB presos.
         while len(_models) > _MAX_CACHED_MODELS:
@@ -6639,7 +6682,7 @@ _CAR_MIME_EXT        = {"audio/webm": ".webm", "audio/mp4": ".m4a", "audio/ogg":
                         "video/webm": ".webm", "video/mp4": ".mp4", "video/quicktime": ".mov"}
 _CAR_MSG_SEM_IMAGEM  = ("A IA de imagens ainda não está configurada. O administrador ativa em "
                         "Configurações de IA.")
-_CAR_WHISPER_ORDER   = ("tiny", "base", "small", "medium", "large-v3", "large-v3-turbo", "turbo")
+_CAR_WHISPER_ORDER   = ("tiny", "base", "small", "medium", "large-v3", "large-v3-turbo", "turbo", "mlx-turbo")
 
 
 def _car_scrub(msg) -> str:
@@ -7056,8 +7099,7 @@ async def api_carousel_create(
         raise HTTPException(400, "Origem de imagem inválida.")
     if image_source == "ai" and not carousel_ai.image("Fotos na criação", "admin").available():
         raise HTTPException(400, _CAR_MSG_SEM_IMAGEM)
-    if whisper_model not in _VALID_MODELS:
-        raise HTTPException(400, f"Modelo inválido: {whisper_model!r}")
+    _validate_transcribe_params(whisper_model, "transcribe")
     if not re.fullmatch(r"auto|[a-z]{2,3}(-[A-Za-z]{2,4})?", whisper_language or ""):
         raise HTTPException(400, "Idioma da transcrição inválido.")
     if not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?", language or ""):

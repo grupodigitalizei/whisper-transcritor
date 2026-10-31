@@ -258,4 +258,4 @@ console.log(JSON.stringify({seq, ign:P.recNext('idle','stop'),
     assert o["t1"] == {"title": "Gravando… 01:15", "sub": "Toque no quadrado para parar", "aria": "Parar gravação"}
     assert o["t2"]["title"] == "Áudio gravado · 00:12" and o["t2"]["sub"] == "Toque para gravar de novo"
     assert o["adv"] == "turbo · Detectar"
-    assert o["wh"] == ["turbo", "small"] and o["whAll"] == 5
+    assert o["wh"] == ["turbo", "small"] and o["whAll"] == 6  # turbo, mlx-turbo, large-v3, medium, small, base
