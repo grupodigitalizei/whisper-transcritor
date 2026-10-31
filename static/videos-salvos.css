@@ -343,3 +343,4 @@
 /* o cartão da página tem overflow: hidden, que impede o position: sticky da barra de lote;
    clip recorta igual sem virar contêiner de rolagem */
 #card-saved { overflow: clip; }
+.vs-drawer-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }

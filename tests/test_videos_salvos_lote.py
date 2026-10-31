@@ -106,3 +106,36 @@ def test_normaliza_tags_e_ferramentas_e_reaproveita_a_grafia_existente():
     assert st == 200 and d["applied"] is True and sorted(d["videos"]) == sorted([a, c])
     assert repo.get_video(c)["tags"] == ["open source"] and sorted(repo.get_video(a)["tags"]) == ["open source", "segurança"]
     assert req("public", "POST", "/api/videos-salvos/labels/normalize")[0] in (401, 403)
+
+
+def test_exporta_md_dos_selecionados_num_arquivo_so():
+    ids = _prontos("admin", 2, base="https://www.instagram.com/reel/Exp")
+    fila = repo.create_processing("admin", "https://www.instagram.com/reel/ExpFila/", state="queued")
+    st, texto = req("admin", "POST", "/api/videos-salvos/export", {"ids": ids + [fila]})
+    texto = texto.decode() if isinstance(texto, bytes) else texto
+    assert st == 200, texto
+    assert texto.startswith("# Biblioteca de conhecimento — 2 vídeos")
+    assert "1. v0" in texto and "2. v1" in texto and texto.count("## Transcript") == 2
+    assert "ExpFila" not in texto                       # sem transcrição: fica de fora
+
+
+def test_exporta_so_o_que_e_do_dono_e_recusa_selecao_sem_pronto():
+    meus = _prontos("public", 1, base="https://www.instagram.com/reel/ExpPub")
+    do_admin = _prontos("admin", 1, base="https://www.instagram.com/reel/ExpAdm")
+    st, texto = req("public", "POST", "/api/videos-salvos/export", {"ids": meus + do_admin})
+    texto = texto.decode() if isinstance(texto, bytes) else texto
+    assert st == 200 and "ExpPub" in texto and "ExpAdm" not in texto
+    st, d = req("public", "POST", "/api/videos-salvos/export", {"ids": do_admin})
+    assert st == 400, d
+
+
+def test_exporta_zip_com_um_md_por_video():
+    import io
+    import zipfile
+    ids = _prontos("admin", 2, base="https://www.instagram.com/reel/Zip")
+    st, corpo = req("admin", "POST", "/api/videos-salvos/export", {"ids": ids, "format": "zip"})
+    assert st == 200, corpo
+    z = zipfile.ZipFile(io.BytesIO(corpo))
+    nomes = z.namelist()
+    assert len(nomes) == 2 and all(n.endswith(".md") for n in nomes), nomes
+    assert all(z.read(n).decode().startswith("---\nid: ") for n in nomes)
