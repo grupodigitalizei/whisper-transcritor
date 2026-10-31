@@ -1006,6 +1006,8 @@ async function transcribeSelectedMedia() {
     choices: [
       { value: 'turbo', label: 'Turbo', description: 'Rápido — recomendado',
         icon: `<polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>` },
+      { value: 'mlx-turbo', label: 'Turbo MLX', description: 'Mesma qualidade do Turbo, ~3× mais rápido no Mac',
+        icon: `<polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>` },
       { value: 'medium', label: 'Medium', description: 'Meio-termo entre velocidade e precisão',
         icon: `<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>` },
       { value: 'large-v3', label: 'Large-v3', description: 'Máxima precisão, bem mais lento',

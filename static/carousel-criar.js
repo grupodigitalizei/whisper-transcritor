@@ -45,6 +45,7 @@
                       viral: 'Viral', storytelling: 'Story', twitter: 'Twitter / X' };
   var WHISPER = [
     { value: 'turbo', label: 'turbo (recomendado)' },
+    { value: 'mlx-turbo', label: 'turbo MLX (~3× mais rápido no Mac)' },
     { value: 'large-v3', label: 'large-v3 (mais preciso)' },
     { value: 'medium', label: 'medium' },
     { value: 'small', label: 'small' },
