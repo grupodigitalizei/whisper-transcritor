@@ -2947,11 +2947,15 @@ async function updateYtdlp() {
       return;
     }
     document.getElementById('ytdlp-outdated-banner').style.display = 'none';
-    await showAlert({
-      title: 'Downloader atualizado',
-      message: 'A nova versão só entra em uso depois de reiniciar o app — feche e abra o Whisper Transcritor novamente antes de baixar do YouTube.',
-      confirmText: 'Entendi',
-    });
+    if (data.restart_required) {
+      await showAlert({
+        title: 'Downloader atualizado',
+        message: 'A nova versão foi instalada, mas não deu para carregá-la com o app aberto — feche e abra o Whisper Transcritor novamente antes de baixar do YouTube.',
+        confirmText: 'Entendi',
+      });
+    } else {
+      showToast(`Downloader atualizado para ${data.installed} — já está em uso.`, 'success');
+    }
   } catch {
     showToast('Erro de rede ao atualizar.', 'error');
   } finally {
