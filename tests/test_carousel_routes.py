@@ -715,6 +715,7 @@ def test_lifespan_zera_jobs_velhos(tmp_path, monkeypatch):
     app.carousel_store.patch_server(doc["id"], lambda d: d.update(status="gerando_imagens"))
     monkeypatch.setattr(app, "CAROUSELS_DIR", app.carousel_store.base_dir())   # o lifespan religa o base dir
     monkeypatch.setattr(app, "VIDEOS_DIR", str(tmp_path / "videos"))           # idem para Vídeos salvos
+    monkeypatch.setattr(app, "ROTEIROS_DIR", str(tmp_path / "roteiros"))       # idem para Roteiros
 
     async def go():
         async with app._lifespan(app.app):
@@ -728,6 +729,7 @@ def test_lifespan_zera_jobs_velhos(tmp_path, monkeypatch):
         run(go())
     finally:
         app.videos_db.set_base_dir(None)
+        app.roteiros_db.set_base_dir(None)
     assert os.path.isfile(tmp_path / "videos" / "videos.db")                  # o boot cria o banco
     assert run(R.api_carousel_get(doc["id"]))["status"] == "pronto"
     assert carousel.deps()["transcribe"] is app._carousel_transcribe

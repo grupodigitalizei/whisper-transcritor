@@ -59,23 +59,6 @@ def _jobs_terminam_antes_do_teardown():
 
 
 @pytest.fixture(autouse=True, scope="session")
-def _roteiros_fora_da_pasta_real(tmp_path_factory):
-    """O banco de Roteiros, sem pasta definida, cai em .whisper_data/roteiros/roteiros.db.
-
-    Alguns testes chegam ao módulo sem passar pelo fixture de test_roteiros.py (que define
-    e depois devolve a pasta para None). Numa máquina onde o banco já existe, só abrir não
-    muda nada e passa despercebido; numa máquina nova (CI, contêiner) a abertura CRIA o
-    arquivo e _dados_reais_intocados acusa. Apontar o padrão para uma pasta temporária
-    vale para a sessão inteira, inclusive depois de um set_base_dir(None).
-    """
-    from roteiros import db as roteiros_db
-    original = roteiros_db._DEFAULT_BASE
-    roteiros_db._DEFAULT_BASE = str(tmp_path_factory.mktemp("roteiros-padrao"))
-    yield
-    roteiros_db._DEFAULT_BASE = original
-
-
-@pytest.fixture(autouse=True, scope="session")
 def _dados_reais_intocados():
     antes = _listar()
     antes_videos = _assinatura_videos()
