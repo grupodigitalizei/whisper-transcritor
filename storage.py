@@ -257,6 +257,21 @@ def apagar(cat_id: str, ids: list) -> dict:
             "falhas": falhas, "em_uso": em_uso}
 
 
+def apagar_uploads_antigos(dias: float, agora: float | None = None) -> dict:
+    """Apaga os arquivos enviados (categoria "uploads") com mais de `dias` dias.
+
+    Para quem guarda o texto em outro lugar e não quer o disco enchendo de áudio e vídeo.
+    Usa `apagar`, então o arquivo que uma tarefa está usando agora fica de fora.
+    `dias` <= 0 não apaga nada.
+    """
+    if not dias or dias <= 0:
+        return {"apagados": 0, "liberados_bytes": 0, "falhas": [], "em_uso": []}
+    limite = (agora if agora is not None else time.time()) - float(dias) * 86400
+    pasta = CATEGORIAS["uploads"]["pasta"]
+    velhos = [n for n in _listar(pasta)
+              if _item_visivel("uploads", n) and _mtime(os.path.join(pasta, n)) < limite]
+    return apagar("uploads", velhos)
+
 def limpar_categoria(cat_id: str) -> dict:
     """Esvazia uma categoria inteira (usado nas regeneráveis)."""
     cfg = CATEGORIAS.get(cat_id)

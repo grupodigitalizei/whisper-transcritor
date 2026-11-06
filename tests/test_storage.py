@@ -241,3 +241,29 @@ def test_modais_ficam_fora_do_app_shell():
         assert pos > fim_shell, (
             f"{mid} está dentro do .app-shell: o focus-trap vai deixá-lo inerte "
             f"e seus botões não vão funcionar")
+
+
+def test_retencao_apaga_so_os_uploads_antigos(disco):
+    agora = 2_000_000_000.0
+    velho, novo = disco["up"] / "abc_video.mp4", disco["up"] / "def_audio.mp3"
+    os.utime(velho, (agora - 8 * 86400, agora - 8 * 86400))
+    os.utime(novo, (agora - 2 * 86400, agora - 2 * 86400))
+    r = storage.apagar_uploads_antigos(7, agora=agora)
+    assert r["apagados"] == 1 and r["liberados_bytes"] == 5000
+    assert not velho.exists() and novo.exists()
+    assert (disco["res"] / "abc_video" / "t.txt").exists()      # o texto fica
+
+
+def test_retencao_poupa_arquivo_em_uso(disco):
+    agora = 2_000_000_000.0
+    for f in disco["up"].iterdir():
+        os.utime(f, (agora - 30 * 86400, agora - 30 * 86400))
+    storage.configure(em_uso=lambda nome: "tarefa" if nome == "abc_video.mp4" else None)
+    r = storage.apagar_uploads_antigos(7, agora=agora)
+    assert r["em_uso"] == ["abc_video.mp4"] and (disco["up"] / "abc_video.mp4").exists()
+    assert not (disco["up"] / "def_audio.mp3").exists()
+
+
+def test_retencao_desligada_nao_apaga(disco):
+    assert storage.apagar_uploads_antigos(0)["apagados"] == 0
+    assert len(list(disco["up"].iterdir())) == 2
