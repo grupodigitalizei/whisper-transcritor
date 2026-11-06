@@ -1,0 +1,28 @@
+# O que não entra na imagem.
+.git
+.github
+venv
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.env
+.env.*
+!.env.example
+
+# Dados e modelos vão em volume, nunca na imagem.
+.whisper_data
+
+# Documentação e testes não rodam no servidor (docs/design sozinho tem ~25 MB).
+docs
+tests
+AUDITORIA-UI-UX.md
+audit-checklist.html
+
+# Scripts do Mac.
+install.sh
+publicar.sh
+auditar-tela.sh
+cooldown_retry.sh
+monitor_redirect.sh
+run_redirect_transcripts.sh
