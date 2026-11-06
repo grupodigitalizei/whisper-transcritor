@@ -228,12 +228,19 @@ def export_frame(path: str, t: float, dest: str, y_frac: float = 0.0,
     vf = (f"crop=iw:trunc(ih*{h_frac:.5f}/2)*2:0:trunc(ih*{y_frac:.5f}/2)*2,"
           f"scale=w=min(iw\\,{max_w}):h=-2")
     os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
-    _run([_ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-          "-ss", f"{max(0.0, float(t)):.3f}", "-i", path, "-frames:v", "1",
-          "-vf", vf, "-q:v", "2", dest], "Não consegui exportar o quadro")
-    if not os.path.isfile(dest) or os.path.getsize(dest) == 0:
-        raise FramesError("Não consegui exportar o quadro.")
-    return dest
+    # Um instante perto do fim pode cair depois do último quadro. Algumas versões do
+    # ffmpeg (as do Linux, por exemplo) terminam sem erro e sem gravar nada; nesse caso,
+    # tenta de novo um pouco antes.
+    t = max(0.0, float(t))
+    for tentativa in (t, t - 0.5, t - 2.0, 0.0):
+        if tentativa < 0.0:
+            continue
+        _run([_ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+              "-ss", f"{tentativa:.3f}", "-i", path, "-frames:v", "1",
+              "-vf", vf, "-q:v", "2", dest], "Não consegui exportar o quadro")
+        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            return dest
+    raise FramesError("Não consegui exportar o quadro.")
 
 
 def extract_best(video: str, dest_dir: str, k: int = 3) -> list[dict]:
