@@ -9688,6 +9688,37 @@ async def v1_models(request: Request):
         },
     }
 
+@v1_router.get("/storage", tags=["Conta"], summary="Espaço em disco e uso por categoria",
+               responses=_V1_ERRORS)
+async def v1_storage(request: Request):
+    """Quanto do disco está livre e quanto o acervo ocupa, por categoria.
+
+    Serve para um sistema que integra o transcritor avisar antes de o disco encher.
+    É o mesmo inventário da tela Armazenamento, num formato estável.
+    """
+    ov = await run_in_threadpool(storage.overview)
+    try:
+        st = os.statvfs(DATA_DIR)
+        total = st.f_blocks * st.f_frsize
+        livre = st.f_bavail * st.f_frsize
+    except OSError:
+        total, livre = 0, int(ov.get("livre_bytes") or 0)
+    return {
+        "disk": {
+            "total_bytes": total,
+            "free_bytes": livre,
+            "free_percent": round(livre * 100.0 / total, 1) if total else None,
+        },
+        "app": {
+            "used_bytes": int(ov.get("total_bytes") or 0),
+            "categories": [
+                {"id": c["id"], "title": c["titulo"], "items": c["itens"],
+                 "bytes": c["bytes"], "regenerable": bool(c["regeneravel"])}
+                for c in ov.get("categorias", [])
+            ],
+        },
+    }
+
 @v1_router.post("/transcriptions", status_code=202, response_model=V1Item,
                 responses=_V1_ERRORS, tags=["Transcrições"],
                 summary="Cria uma transcrição enviando um arquivo")
