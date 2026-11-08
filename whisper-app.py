@@ -77,7 +77,7 @@ from carousel.create import run_create as _carousel_run_create
 from carousel.schema import CarouselUpdate, valid_cid as _carousel_valid_cid
 import videos                                      # aba Vídeos salvos (pacote próprio, banco SQLite)
 from videos import db as videos_db, repo as videos_repo, markdown as videos_md, \
-                   pipeline as videos_pipeline
+                   pipeline as videos_pipeline, git_sync as videos_git
 import roteiros                                    # aba Roteiros (método Mestre Viral com o Claude)
 from roteiros import db as roteiros_db, repo as roteiros_repo, metodo as roteiros_metodo, \
                      settings as roteiros_settings, service as roteiros_service, live as roteiros_live
@@ -1690,6 +1690,7 @@ async def _lifespan(_app: FastAPI):
         videos_repo.seed_categories()
         videos_repo.reset_stale()
         _vs_dispatch()          # retoma a fila que ficou do último desligamento
+        videos_git.start()      # pasta dos .md com .git → commit + push periódico
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
         print(f"[vídeos salvos] não inicializou: {type(exc).__name__}: {exc}")
     # Roteiros: banco SQLite e geração interrompida no último desligamento vira erro.
@@ -1701,6 +1702,7 @@ async def _lifespan(_app: FastAPI):
         print(f"[roteiros] não inicializou: {type(exc).__name__}: {exc}")
     yield
     subscriptions.stop_poller()
+    videos_git.stop()
     try:
         webhooks.stop()
         apikeys.flush()
@@ -8552,7 +8554,7 @@ async def api_vs_settings(request: Request):
     settings = videos_repo.get_settings()
     arvore = await run_in_threadpool(videos_md.file_tree, None)
     return {"settings": settings, "storage_root": videos_md.storage_root(settings),
-            "files": arvore["files"], "ai": _vs_ai_status()}
+            "files": arvore["files"], "ai": _vs_ai_status(), "github": dict(videos_git.status)}
 
 
 @_vs_router.put("/settings")
