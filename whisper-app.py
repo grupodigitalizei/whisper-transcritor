@@ -1895,6 +1895,26 @@ _OPEN_PATHS = {"/login", "/api/auth/login", "/api/auth/state", "/favicon.ico"}
 def _is_open_path(path: str) -> bool:
     return path in _OPEN_PATHS or path.startswith("/static/")
 
+# Acesso local sem senha: desligado por padrão, liga com WHISPER_LOCAL_SEM_SENHA=1.
+# Não é liberação por IP: atrás do túnel (Tailscale Funnel) todo request chega
+# como 127.0.0.1, então além do cliente em loopback exigimos Host local e
+# nenhum cabeçalho de proxy. Quem publica o app num túnel NÃO deve ligar isso.
+_LOOPBACK_IPS = {"127.0.0.1", "::1"}
+_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+_PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+                  "forwarded", "x-real-ip", "tailscale-user-login")
+
+def _acesso_local_sem_senha(client_host: str | None, headers) -> bool:
+    if os.environ.get("WHISPER_LOCAL_SEM_SENHA") != "1":
+        return False
+    if client_host not in _LOOPBACK_IPS:
+        return False
+    if any(headers.get(h) for h in _PROXY_HEADERS):
+        return False
+    host = (headers.get("host") or "").strip().lower()
+    nome = host[1:].split("]", 1)[0] if host.startswith("[") else host.rsplit(":", 1)[0]
+    return nome in _LOCAL_HOSTNAMES
+
 # ── Envelope de erro da API v1 ─────────────────────────────────
 _V1_ERROR_CODES = {
     400: "invalid_request", 401: "unauthenticated", 403: "forbidden",
@@ -2002,7 +2022,8 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     Autenticação: sem credencial válida, nada é servido além de /login e dos
     estáticos. Não existe liberação por IP de propósito — atrás de um túnel
     (Tailscale Funnel) TODO request chega como 127.0.0.1, então confiar no IP
-    daria acesso de administrador para a internet inteira."""
+    daria acesso de administrador para a internet inteira. A única exceção é
+    opcional e mais estreita que o IP: ver `_acesso_local_sem_senha`."""
     path = request.url.path
     request.state.api_key_id = None
 
@@ -2059,6 +2080,9 @@ async def _auth_and_csrf_guard(request: Request, call_next):
                 return _guard_error(path, 403, "Origem não permitida (CSRF)")
 
     role = auth.role_for_token(request.cookies.get(auth.COOKIE_NAME))
+    if role is None and _acesso_local_sem_senha(
+            request.client.host if request.client else None, request.headers):
+        role = auth.ROLE_ADMIN
     request.state.role = role
 
     if role is None and not _is_open_path(path):

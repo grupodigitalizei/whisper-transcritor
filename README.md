@@ -181,6 +181,17 @@ Para redefinir uma senha esquecida sem mexer em JSON:
 WHISPER_ADMIN_PASSWORD='sua-nova-senha' ./venv/bin/python whisper-app.py
 ```
 
+Para usar **no próprio computador sem digitar senha**, ligue o acesso local:
+
+```bash
+WHISPER_LOCAL_SEM_SENHA=1 ./venv/bin/python whisper-app.py
+```
+
+Quem abre `http://127.0.0.1:7860` (ou `localhost`) nesta máquina entra direto
+como admin. Acessos por túnel/proxy continuam pedindo senha, mas **não ligue
+isso se o app estiver publicado num túnel** (Tailscale Funnel, Cloudflare etc.):
+por ali todo acesso chega como se fosse local.
+
 ### Como um item vai para a Área Pública
 
 Nada é compartilhado por acidente: **todo o acervo que já existia é privado**, e
