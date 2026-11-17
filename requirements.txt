@@ -1,12 +1,12 @@
 annotated-doc==0.0.4
 annotated-types==0.7.0
-anyio==4.13.0
-certifi==2026.4.22
+anyio==4.14.2
+certifi==2026.10.18
 charset-normalizer==3.4.7
 click==8.3.3
 fastapi==0.136.0
-filelock==3.29.0
-fsspec==2026.3.0
+filelock==4.2.1
+fsspec==2026.6.0
 h11==0.16.0
 idna==3.19
 Jinja2==3.1.6
@@ -30,7 +30,7 @@ torch==2.14.1
 tqdm==4.67.3
 typing-inspection==0.4.2
 typing_extensions==4.15.0
-urllib3==2.7.0
+urllib3==2.8.0
 uvicorn==0.46.0
 # yt-dlp fica com piso (>=) de propósito: os sites mudam toda semana e o app
 # tem botão para atualizar (/api/ytdlp/update). O resto é fixo para a instalação
