@@ -1650,6 +1650,31 @@ def _reset_stale_on_boot():
         if changed:
             _atomic_write_json(HISTORY_FILE, history)
 
+# ── Retenção dos arquivos enviados (opcional) ───────────────────
+# WHISPER_UPLOADS_RETENTION_DAYS=7 apaga, a cada 6 horas, o áudio/vídeo enviado há mais de
+# 7 dias. Desligado por padrão (0): no uso local o acervo é do usuário. Serve a quem guarda
+# o texto em outro sistema e não quer o disco do servidor enchendo de mídia.
+_RETENCAO_INTERVALO_S = 6 * 3600
+_retencao_parar = threading.Event()
+
+def _retencao_dias() -> float:
+    try:
+        return max(0.0, float(os.environ.get("WHISPER_UPLOADS_RETENTION_DAYS", "0") or 0))
+    except ValueError:
+        return 0.0
+
+def _retencao_uploads_loop(dias: float) -> None:
+    while True:
+        try:
+            r = storage.apagar_uploads_antigos(dias)
+            if r["apagados"]:
+                print(f"[retenção] {r['apagados']} arquivo(s) com mais de {dias:g} dias apagado(s), "
+                      f"{r['liberados_bytes'] // (1024 * 1024)} MB liberados.")
+        except Exception as exc:   # noqa: BLE001 — a limpeza nunca derruba o app
+            print(f"[retenção] falhou: {type(exc).__name__}: {exc}")
+        if _retencao_parar.wait(_RETENCAO_INTERVALO_S):
+            return
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     _reset_stale_on_boot()
@@ -1672,6 +1697,12 @@ async def _lifespan(_app: FastAPI):
         storage.configure(em_uso=_active_task_for)
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
         print(f"[subs] poller não iniciou: {exc}")
+    # Retenção dos arquivos enviados: só liga com WHISPER_UPLOADS_RETENTION_DAYS > 0.
+    _dias_retencao = _retencao_dias()
+    if _dias_retencao > 0:
+        _retencao_parar.clear()
+        threading.Thread(target=_retencao_uploads_loop, args=(_dias_retencao,),
+                         daemon=True, name="retencao-uploads").start()
     # Carrosséis: injeta o pipeline do app e fecha o que ficou pendente no
     # último desligamento (jobs não sobrevivem ao reinício).
     try:
@@ -1701,6 +1732,7 @@ async def _lifespan(_app: FastAPI):
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
         print(f"[roteiros] não inicializou: {type(exc).__name__}: {exc}")
     yield
+    _retencao_parar.set()
     subscriptions.stop_poller()
     videos_git.stop()
     try:
