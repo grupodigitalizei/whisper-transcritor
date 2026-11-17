@@ -10110,5 +10110,10 @@ def _reexec_into_venv_if_needed() -> None:
 
 if __name__ == "__main__":
     _reexec_into_venv_if_needed()
-    print("✅  Whisper Transcritor → http://127.0.0.1:7860")
-    uvicorn.run(app, host="127.0.0.1", port=7860, log_level="warning")
+    # Endereço e porta configuráveis para rodar em contêiner (o Docker precisa de
+    # 0.0.0.0 para a porta ser alcançável de fora). O padrão continua o de sempre:
+    # só a própria máquina, na 7860.
+    _host = os.environ.get("WHISPER_HOST", "127.0.0.1")
+    _port = int(os.environ.get("WHISPER_PORT", "7860"))
+    print(f"✅  Whisper Transcritor → http://{_host}:{_port}")
+    uvicorn.run(app, host=_host, port=_port, log_level="warning")

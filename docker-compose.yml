@@ -1,0 +1,35 @@
+# Whisper Transcritor num servidor (Coolify ou docker compose puro).
+#
+# Variáveis (no painel do Coolify, ou num .env ao lado deste arquivo):
+#   WHISPER_ADMIN_PASSWORD   senha do administrador. Sem ela, uma senha aleatória é criada no primeiro
+#                            início e aparece UMA vez no log do contêiner.
+#   WHISPER_PUBLIC_PASSWORD  senha da área pública (opcional, mesma regra).
+#   WHISPER_ALLOWED_HOSTS    nomes pelos quais o app é chamado, separados por vírgula
+#                            (ex.: transcritor-api.exemplo.com). Sem isso, chamadas por outro nome são recusadas.
+#   TRANSCRITOR_CPUS / TRANSCRITOR_MEMORIA  teto do contêiner (padrão: 2 núcleos e 3500m).
+
+services:
+  transcritor:
+    build: .
+    restart: unless-stopped
+    environment:
+      WHISPER_ADMIN_PASSWORD: ${WHISPER_ADMIN_PASSWORD:-}
+      WHISPER_PUBLIC_PASSWORD: ${WHISPER_PUBLIC_PASSWORD:-}
+      WHISPER_ALLOWED_HOSTS: ${WHISPER_ALLOWED_HOSTS:-}
+      # O PyTorch abre uma linha de trabalho por núcleo da MÁQUINA, não do teto do contêiner. Com mais
+      # linhas que núcleos permitidos, o kernel pausa o contêiner a cada fatia de tempo e a transcrição
+      # anda a uma fração da velocidade (medido: 3,5 vezes mais lenta). Igualar ao teto acaba com isso.
+      OMP_NUM_THREADS: ${TRANSCRITOR_CPUS:-2}
+      MKL_NUM_THREADS: ${TRANSCRITOR_CPUS:-2}
+    volumes:
+      - dados:/app/.whisper_data
+      - modelos:/modelos
+    # O Whisper usa toda a CPU que encontrar. O teto protege o resto da máquina.
+    cpus: ${TRANSCRITOR_CPUS:-2}
+    mem_limit: ${TRANSCRITOR_MEMORIA:-3500m}
+    expose:
+      - "7860"
+
+volumes:
+  dados:
+  modelos:
