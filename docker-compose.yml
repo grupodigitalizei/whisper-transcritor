@@ -16,6 +16,11 @@ services:
       WHISPER_ADMIN_PASSWORD: ${WHISPER_ADMIN_PASSWORD:-}
       WHISPER_PUBLIC_PASSWORD: ${WHISPER_PUBLIC_PASSWORD:-}
       WHISPER_ALLOWED_HOSTS: ${WHISPER_ALLOWED_HOSTS:-}
+      # O PyTorch abre uma linha de trabalho por núcleo da MÁQUINA, não do teto do contêiner. Com mais
+      # linhas que núcleos permitidos, o kernel pausa o contêiner a cada fatia de tempo e a transcrição
+      # anda a uma fração da velocidade (medido: 3,5 vezes mais lenta). Igualar ao teto acaba com isso.
+      OMP_NUM_THREADS: ${TRANSCRITOR_CPUS:-2}
+      MKL_NUM_THREADS: ${TRANSCRITOR_CPUS:-2}
     volumes:
       - dados:/app/.whisper_data
       - modelos:/modelos

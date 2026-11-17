@@ -25,8 +25,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     WHISPER_KB_DIR=/app/.whisper_data/base-de-conhecimento
 
 # ffmpeg: áudio e vídeo. git: o openai-whisper vem do GitHub (ver requirements.txt).
-# Deno: o yt-dlp-ejs precisa dele para baixar do YouTube.
-ARG DENO_VERSION=v2.1.4
+# Deno: o yt-dlp-ejs precisa dele para baixar do YouTube. Precisa ser 2.3.0 ou mais novo: com uma
+# versão anterior o yt-dlp ignora o Deno SEM erro e o YouTube responde "No video formats found".
+ARG DENO_VERSION=v2.9.8
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg git ca-certificates curl unzip tzdata \
  && curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s "$DENO_VERSION" \
