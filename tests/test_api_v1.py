@@ -395,6 +395,27 @@ def test_models_me_folders_kb(env, monkeypatch):
     assert get(env, "/api/v1/knowledge-base")[0] == 200
 
 
+def test_storage_mostra_disco_e_categorias(env, monkeypatch):
+    monkeypatch.setattr(wa.storage, "overview", lambda: {
+        "categorias": [{"id": "uploads", "titulo": "Uploads", "descricao": "", "regeneravel": False,
+                        "itens": 3, "bytes": 1500, "existe": True}],
+        "total_bytes": 1500, "livre_bytes": 999})
+    st, _, c = get(env, "/api/v1/storage")
+    corpo = json_de(c)
+    assert st == 200
+    assert corpo["app"]["used_bytes"] == 1500
+    assert corpo["app"]["categories"] == [{"id": "uploads", "title": "Uploads", "items": 3,
+                                           "bytes": 1500, "regenerable": False}]
+    disco = corpo["disk"]
+    assert disco["total_bytes"] > 0 and 0 <= disco["free_bytes"] <= disco["total_bytes"]
+    assert 0 <= disco["free_percent"] <= 100
+
+
+def test_storage_exige_chave(env):
+    st, _, _ = chamar(wa.app, "GET", "/api/v1/storage")
+    assert st == 401
+
+
 def test_openapi_so_tem_v1_e_swagger(env):
     st, _, c = get(env, "/api/v1/openapi.json")
     spec = json_de(c)
