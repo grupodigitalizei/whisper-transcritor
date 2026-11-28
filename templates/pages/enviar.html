@@ -78,6 +78,25 @@
           </div>
         </div>
 
+        <label class="send-check" for="enviar-editar">
+          <input type="checkbox" id="enviar-editar" onchange="enviarEditarMudou()" aria-controls="enviar-edicao-opcoes" />
+          <span>Também editar o vídeo <small class="field-hint">(já deixa pronto para cortar pelo texto)</small></span>
+        </label>
+        <div class="send-two" id="enviar-edicao-opcoes" hidden>
+          <div class="send-field">
+            <label class="field-label" for="enviar-perfil">Jeito de cortar os silêncios</label>
+            <select id="enviar-perfil" class="select">
+              <option value="adin" selected>Natural — mantém os respiros</option>
+              <option value="seco">Seco — para roteiro gravado</option>
+              <option value="justo">Justo — tira toda pausa</option>
+            </select>
+          </div>
+          <label class="send-check send-check-alinhado" for="enviar-ia">
+            <input type="checkbox" id="enviar-ia" checked />
+            <span>Analisar as pausas com IA <small class="field-hint">(mantém o respiro dos momentos de emoção)</small></span>
+          </label>
+        </div>
+
         <button type="button" class="btn btn-primary-lg send-submit" id="enviar-btn" onclick="enviarTudo()">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></svg>
           Enviar

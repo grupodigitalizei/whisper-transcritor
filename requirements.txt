@@ -63,3 +63,12 @@ pycparser==3.11
 # Dev/test only
 pytest==9.1.1
 mlx-whisper==0.4.3 ; sys_platform == "darwin" and platform_machine == "arm64"  # modelo "mlx-turbo" (GPU Apple)
+# Editor de vídeo pelo texto (edicao/): alinhador de palavras em português
+# (wav2vec2 por CTC). O modelo é baixado UMA vez por modelos/baixar.sh; em uso,
+# o app só lê do cache (local_files_only) e nunca baixa nada sozinho.
+transformers==5.23.0
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface-hub==2.4.0
+pyyaml==6.0.3
+packaging==26.3

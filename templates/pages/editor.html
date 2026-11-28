@@ -1,0 +1,179 @@
+{% extends "layout.html" %}
+{% block head %}
+  <link rel="stylesheet" href="{{ asset('editor.css') }}" />
+{% endblock %}
+{% block content %}
+    <!-- Editor de vídeo pelo texto (nativo). /editor lista os arquivos prontos para
+         editar; /editor/<arquivo> abre o editor. Plano: docs/PLANO-editor-por-texto.md -->
+    <div class="card ed" id="card-editor" role="region" aria-labelledby="ed-titulo">
+
+      <!-- Lista de arquivos (sem arquivo na URL) -->
+      <section class="ed-lista" id="ed-lista" hidden>
+        <div class="card-header">
+          <h1 class="card-title" id="ed-titulo-lista">Editor de vídeo</h1>
+        </div>
+        <div class="ed-lista-corpo">
+          <p class="ed-ajuda">Apague palavras no texto e o trecho sai do vídeo. Os silêncios já vêm tratados: as pausas vazias saem e os respiros de emoção ficam.</p>
+          <div id="ed-lista-itens" class="ed-lista-itens" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- Editor de um arquivo -->
+      <section class="ed-app" id="ed-app" hidden>
+        <header class="ed-topo">
+          <a class="btn btn-sm ed-voltar" href="/editor" aria-label="Voltar para a lista de arquivos">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+          </a>
+          <div class="ed-topo-titulo">
+            <h1 id="ed-titulo">Editor de vídeo</h1>
+            <p class="ed-salvo" id="ed-salvo" role="status" aria-live="polite"></p>
+          </div>
+          <div class="ed-topo-acoes">
+            <button type="button" class="btn btn-sm" id="ed-desfazer" onclick="edDesfazer()" aria-keyshortcuts="Meta+Z Control+Z" disabled>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+              <span class="ed-rot">Desfazer</span>
+            </button>
+            <button type="button" class="btn btn-sm" id="ed-refazer" onclick="edRefazer()" aria-keyshortcuts="Meta+Shift+Z Control+Shift+Z" disabled>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>
+              <span class="ed-rot">Refazer</span>
+            </button>
+            <button type="button" class="btn btn-sm btn-primary" id="ed-btn-exportar" onclick="edAbrirExportar()">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              Exportar
+            </button>
+          </div>
+        </header>
+
+        <!-- Estados: carregando / precisa preparar / preparando / erro / sem original -->
+        <div class="ed-estado" id="ed-estado" role="status" aria-live="polite"></div>
+
+        <div class="ed-grade" id="ed-grade" hidden>
+          <div class="ed-col-midia">
+            <div class="ed-player" id="ed-player">
+              <video id="ed-video" playsinline preload="metadata" aria-label="Prévia do vídeo editado"></video>
+              <audio id="ed-audio" preload="metadata" hidden></audio>
+              <div class="ed-player-msg" id="ed-player-msg" hidden></div>
+            </div>
+            <div class="ed-controles">
+              <button type="button" class="btn btn-sm" id="ed-play" onclick="edTocar()" aria-keyshortcuts="Space">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" id="ed-play-ico"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                <span id="ed-play-rot">Tocar</span>
+              </button>
+              <span class="ed-tempo" id="ed-tempo" aria-live="off">0:00</span>
+              <label class="ed-check" for="ed-so-editado">
+                <input type="checkbox" id="ed-so-editado" checked onchange="edTrocarModoPrevia()" />
+                <span>Pular os cortes</span>
+              </label>
+            </div>
+            <div class="ed-linha" id="ed-linha">
+              <canvas id="ed-onda" role="img" aria-label="Linha do tempo com a forma de onda e os cortes"></canvas>
+              <button type="button" class="ed-linha-clique" id="ed-linha-clique" aria-label="Linha do tempo: clique para ir a um ponto do vídeo; setas andam 5 segundos" onclick="edCliqueLinha(event)"></button>
+            </div>
+            <dl class="ed-numeros" id="ed-numeros">
+              <div><dt>Original</dt><dd id="ed-n-original">-</dd></div>
+              <div><dt>Editado</dt><dd id="ed-n-editado">-</dd></div>
+              <div><dt>Saiu</dt><dd id="ed-n-cortado">-</dd></div>
+            </dl>
+            <ul class="ed-legenda" aria-label="Legenda">
+              <li><span class="ed-chip ed-chip-cortar" aria-hidden="true">✂ 0,8 s</span> pausa que sai</li>
+              <li><span class="ed-chip ed-chip-encurtar" aria-hidden="true">◐ 0,5 s</span> pausa encurtada</li>
+              <li><span class="ed-chip ed-chip-manter" aria-hidden="true">● 0,8 s</span> respiro que fica</li>
+              <li><span class="ed-w ed-w-apagada" aria-hidden="true">palavra</span> sai do vídeo</li>
+            </ul>
+          </div>
+
+          <div class="ed-col-texto">
+            <!-- Cortes virais: cada corte é uma edição própria do mesmo vídeo -->
+            <div class="ed-cortes-barra">
+              <label class="ed-campo ed-campo-largo" for="ed-edicao">
+                <span>Edição</span>
+                <select id="ed-edicao" class="select" onchange="edTrocarEdicao(this.value)">
+                  <option value="">Vídeo inteiro</option>
+                </select>
+              </label>
+              <button type="button" class="btn btn-sm" id="ed-btn-cortes" onclick="edAbrirCortes()" hidden>Sugerir cortes virais</button>
+            </div>
+            <div class="ed-corte-info" id="ed-corte-info" hidden></div>
+
+            <div class="ed-ferramentas" role="toolbar" aria-label="Ferramentas de edição">
+              <label class="ed-campo" for="ed-perfil">
+                <span>Silêncios</span>
+                <select id="ed-perfil" class="select" onchange="edMudarPerfil(this.value)">
+                  <option value="adin">Natural — mantém os respiros</option>
+                  <option value="seco">Seco — para roteiro gravado</option>
+                  <option value="justo">Justo — tira toda pausa</option>
+                </select>
+              </label>
+              <button type="button" class="btn btn-sm" id="ed-btn-apagar" onclick="edApagarSelecao()" aria-keyshortcuts="Delete Backspace" disabled>Apagar seleção</button>
+              <button type="button" class="btn btn-sm" id="ed-btn-vicios" onclick="edAceitarVicios()" disabled>Tirar vícios</button>
+              <button type="button" class="btn btn-sm" id="ed-btn-ia" onclick="edAnalisarIA()" hidden>Analisar pausas com IA</button>
+            </div>
+            <p class="ed-dica" id="ed-dica">Clique numa palavra para ir até ela. Selecione um trecho (arraste ou Shift + clique) e aperte Delete para tirar; apague de novo para voltar.</p>
+            <div class="ed-texto" id="ed-texto" tabindex="0" role="region" aria-label="Transcrição editável. Selecione palavras e aperte Delete para tirar do vídeo." aria-describedby="ed-dica"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Popover das pausas (um só, reaproveitado) -->
+    <div class="ed-pop" id="ed-pop" role="dialog" aria-modal="false" aria-labelledby="ed-pop-titulo" hidden>
+      <p class="ed-pop-titulo" id="ed-pop-titulo">Pausa</p>
+      <p class="ed-pop-motivo" id="ed-pop-motivo"></p>
+      <div class="ed-pop-opcoes" role="group" aria-label="O que fazer com a pausa">
+        <button type="button" class="btn btn-sm" data-dec="cortar" onclick="edDecidirPausa('cortar')">Cortar</button>
+        <button type="button" class="btn btn-sm" data-dec="encurtar" onclick="edDecidirPausa('encurtar')">Encurtar</button>
+        <button type="button" class="btn btn-sm" data-dec="manter" onclick="edDecidirPausa('manter')">Manter</button>
+      </div>
+      <button type="button" class="ed-pop-voltar" id="ed-pop-voltar" onclick="edDecidirPausa(null)" hidden>Voltar à sugestão automática</button>
+    </div>
+
+    <!-- Sugerir cortes virais -->
+    <div class="ed-pop ed-exp" id="ed-cortes-pop" role="dialog" aria-modal="false" aria-labelledby="ed-cortes-titulo" hidden>
+      <p class="ed-pop-titulo" id="ed-cortes-titulo">Sugerir cortes virais</p>
+      <p class="ed-pop-motivo">O Claude lê a transcrição inteira e escolhe os trechos com gancho, dor sentida e fechamento natural. Nada é reescrito. Cada corte vira uma edição própria.</p>
+      <label class="ed-campo ed-campo-largo" for="ed-cortes-qtd">
+        <span>Quantos cortes, no máximo</span>
+        <select id="ed-cortes-qtd" class="select">
+          <option value="3">Até 3</option>
+          <option value="5" selected>Até 5</option>
+          <option value="8">Até 8</option>
+          <option value="12">Até 12</option>
+        </select>
+      </label>
+      <label class="ed-campo ed-campo-largo ed-campo-texto" for="ed-cortes-contexto">
+        <span>Contexto (opcional)</span>
+        <textarea id="ed-cortes-contexto" rows="3" class="select" placeholder="Ex.: aula da Formação para terapeutas cristãos; público: quem sofre com ansiedade"></textarea>
+      </label>
+      <div class="ed-exp-progresso" id="ed-cortes-progresso" role="status" aria-live="polite"></div>
+      <div class="ed-exp-acoes">
+        <button type="button" class="btn btn-sm" onclick="edFecharPops()">Fechar</button>
+        <button type="button" class="btn btn-sm btn-primary" id="ed-cortes-ir" onclick="edSugerirCortes()">Sugerir</button>
+      </div>
+    </div>
+
+    <!-- Exportar -->
+    <div class="ed-pop ed-exp" id="ed-exp" role="dialog" aria-modal="false" aria-labelledby="ed-exp-titulo" hidden>
+      <p class="ed-pop-titulo" id="ed-exp-titulo">Exportar o vídeo editado</p>
+      <fieldset class="ed-exp-formatos">
+        <legend class="ed-sr">Formatos</legend>
+        <label><input type="checkbox" value="mp4" checked /> Vídeo final (qualidade original)</label>
+        <label><input type="checkbox" value="whatsapp" /> Versão para WhatsApp (até 25 MB)</label>
+        <label><input type="checkbox" value="srt" checked /> Legenda (SRT)</label>
+        <label><input type="checkbox" value="vtt" /> Legenda (VTT)</label>
+        <label><input type="checkbox" value="edl" /> DaVinci: EDL</label>
+        <label><input type="checkbox" value="fcpxml" /> DaVinci: FCPXML</label>
+      </fieldset>
+      <label class="ed-exp-todos" id="ed-exp-todos-rot" hidden><input type="checkbox" id="ed-exp-todos" /> Exportar todos os cortes de uma vez</label>
+      <div class="ed-exp-progresso" id="ed-exp-progresso" role="status" aria-live="polite"></div>
+      <ul class="ed-exp-arquivos" id="ed-exp-arquivos"></ul>
+      <div class="ed-exp-acoes">
+        <button type="button" class="btn btn-sm" onclick="edFecharPops()">Fechar</button>
+        <button type="button" class="btn btn-sm" id="ed-exp-cancelar" onclick="edCancelarExportar()" hidden>Cancelar</button>
+        <button type="button" class="btn btn-sm btn-primary" id="ed-exp-ir" onclick="edExportar()">Exportar</button>
+      </div>
+    </div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset('js/pages/editor.js') }}" defer></script>
+{% endblock %}

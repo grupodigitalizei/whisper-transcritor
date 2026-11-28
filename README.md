@@ -54,6 +54,52 @@ níveis (leve/médio/forte); o diálogo mostra a estimativa real antes de confir
 
 ---
 
+## ✂️ Editor de vídeo pelo texto
+
+Menu **Criar → Editor de vídeo** (`/editor`), o selo "Pronto para editar" ou **Editar o
+vídeo cortando o texto** no menu de cada transcrição. Vídeo e transcrição lado a lado:
+apague palavras com Delete e o trecho sai do vídeo; as pausas vêm com decisão (cortar,
+encurtar, manter) e o motivo; vícios e hesitações viram sugestões; desfazer/refazer,
+prévia que pula os cortes e exportação. **Sugerir cortes virais** (administrador) pede
+ao Claude os melhores trechos para Reels, com as regras das skills de decupagem; cada
+corte vira uma edição própria e dá para exportar todos de uma vez. A IA (pausas e
+cortes) precisa da chave da Anthropic em Configurações → IA. Plano e decisões em
+[docs/PLANO-editor-por-texto.md](docs/PLANO-editor-por-texto.md).
+
+Tudo roda no servidor do Transcritor: nada sai do computador além da chamada à IA
+quando ela é usada. **Preparar para edição** acerta o tempo de cada palavra com um
+alinhador de português (erro típico de 12 ms, contra 142 ms do Whisper sozinho) e acha
+os sons de voz que a transcrição não escreveu. Não transcreve de novo: uma aula de 48 min
+fica pronta em ~2 min 20 s.
+
+```bash
+./modelos/baixar.sh     # uma vez: baixa e confere os modelos (alinhador ~1,3 GB)
+```
+
+- `POST /api/edicao/{arquivo}/preparar` começa; `GET /api/edicao/{arquivo}` dá o
+  estado (`?incluir_palavras=1` traz as palavras e os sons).
+- O resultado fica ao lado da transcrição (`results/<base>/<base>_palavras.json`
+  e `_volume.npy`) e some junto quando ela é apagada.
+- Sem o modelo baixado, funciona do mesmo jeito, só que com o ajuste pelo
+  volume (menos preciso). O app nunca baixa modelo sozinho.
+- No envio dá para escolher "Só a transcrição" ou "Transcrever e editar o
+  vídeo" (perfil Natural, Seco ou Justo e análise das pausas com IA); o
+  arquivo já sai preparado e o original fica protegido das limpezas até a
+  edição ser encerrada.
+- **Plano de cortes** (`POST /api/edicao/{arquivo}/plano`): o motor de silêncio
+  é o mesmo dos vídeos da Andreia já aprovados (bate quadro a quadro); cada
+  pausa tem decisão (cortar, encurtar, manter) com o motivo, vícios e
+  repetições viram sugestões, e a IA de texto decide só as pausas duvidosas
+  (só o administrador; a decisão fica guardada).
+- **Exportar** (`POST /api/edicao/{arquivo}/exportar`): MP4 com fade em cada
+  emenda, versão WhatsApp (< 25 MB), legenda SRT/VTT, EDL e FCPXML para o
+  DaVinci. Os arquivos ficam em `.whisper_data/edicao/<arquivo>/`.
+- No Docker o editor funciona com o ajuste pelo volume; o alinhador fino precisa
+  do modelo (`HF_HOME=/modelos/hf ./modelos/baixar.sh`) e de mais memória que os
+  3,5 GB padrão.
+
+---
+
 ## 🖥️ Requisitos
 
 - macOS (testado) ou Linux
@@ -180,6 +226,17 @@ Para redefinir uma senha esquecida sem mexer em JSON:
 ```bash
 WHISPER_ADMIN_PASSWORD='sua-nova-senha' ./venv/bin/python whisper-app.py
 ```
+
+Para usar **no próprio computador sem digitar senha**, ligue o acesso local:
+
+```bash
+WHISPER_LOCAL_SEM_SENHA=1 ./venv/bin/python whisper-app.py
+```
+
+Quem abre `http://127.0.0.1:7860` (ou `localhost`) nesta máquina entra direto
+como admin. Acessos por túnel/proxy continuam pedindo senha, mas **não ligue
+isso se o app estiver publicado num túnel** (Tailscale Funnel, Cloudflare etc.):
+por ali todo acesso chega como se fosse local.
 
 ### Como um item vai para a Área Pública
 
