@@ -635,9 +635,21 @@ def test_router_checa_o_dono_do_carrossel():
     assert app._require_admin in admin_deps
 
 
+def _rotas_planas(routes):
+    # Desde o FastAPI 0.16x, include_router guarda o router como _IncludedRouter
+    # em app.routes, em vez de copiar as rotas; effective_candidates() devolve
+    # as rotas já com o prefixo. Nas versões antigas não há o que abrir.
+    for r in routes:
+        if hasattr(r, "effective_candidates"):
+            yield from _rotas_planas(r.effective_candidates())
+        else:
+            yield r
+
+
 def test_todas_as_rotas_de_carrossel_estao_registradas():
-    rotas = {(m, r.path) for r in app.app.routes if "carousel" in getattr(r, "path", "")
-             for m in r.methods}
+    rotas = {(m, r.path) for r in _rotas_planas(app.app.routes)
+             if "carousel" in (getattr(r, "path", None) or "")
+             for m in (r.methods or ())}
     esperadas = {
         ("GET", "/api/carousel/config"), ("GET", "/api/carousel"), ("POST", "/api/carousel"),
         ("GET", "/api/carousel/job/{job_id}"), ("POST", "/api/carousel/job/{job_id}/cancel"),
