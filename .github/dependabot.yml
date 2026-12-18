@@ -1,0 +1,18 @@
+# Dependabot: PRs semanais de atualização (segunda, 06:00). Rodada 10 (r10-integracoes-04):
+# `cooldown` de 7 dias (só sobe versão publicada há pelo menos uma semana; atualização de segurança ignora o prazo).
+# Bump do Dependabot nunca é mesclado sozinho: só com revisão de uma pessoa.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule: { interval: "weekly", day: "monday", time: "06:00", timezone: "America/Sao_Paulo" }
+    open-pull-requests-limit: 5
+    cooldown: { default-days: 7 }
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule: { interval: "weekly", day: "monday", time: "06:00", timezone: "America/Sao_Paulo" }
+    open-pull-requests-limit: 5
+    cooldown: { default-days: 7 }
