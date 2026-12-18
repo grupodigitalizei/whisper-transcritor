@@ -19,7 +19,7 @@ numba==0.65.0
 numpy==2.4.4
 openai-whisper @ git+https://github.com/openai/whisper.git@86098128c0b4f24f0e2aa2994de830614b474227  # main pós-20250625 (SDPA/beam search); voltar ao PyPI no próximo release
 pydantic==2.13.3
-pydantic_core==2.46.3
+pydantic_core==2.50.5
 python-multipart==0.0.32
 regex==2026.4.4
 requests==2.33.1
