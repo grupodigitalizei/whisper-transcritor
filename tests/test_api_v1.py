@@ -140,8 +140,10 @@ def test_item_da_api_nasce_privado(env):
 def test_from_url(env, monkeypatch):
     visto = {}
 
-    def kick(url, model, language, task, filt, folder, existing_filename=None, visibility=None):
+    def kick(url, model, language, task, filt, folder, existing_filename=None, visibility=None,
+             edicao=None):
         visto.update(url=url, model=model, folder=folder, vis=visibility)
+        assert edicao is None          # sem "edit": só transcrição
         wa._set_task("t-url", status="queued", filename="abcd_v.mp3")
         wa._save_to_history("abcd_v.mp3", {}, model, status="queued", task_id="t-url",
                             original_name="v", folder=folder, source="url")

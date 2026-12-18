@@ -103,8 +103,23 @@ function enviarAtualizarResumo() {
   if (el) el.textContent = partes.length ? `Pronto para enviar: ${partes.join(' e ')}.` : '';
 }
 
+// ── editar o vídeo ─────────────────────────────────────────────
+function enviarEditarMudou() {
+  const on = !!document.getElementById('enviar-editar')?.checked;
+  const opc = document.getElementById('enviar-edicao-opcoes');
+  if (opc) opc.hidden = !on;
+}
+
+function _enviarEdicao() {
+  if (!document.getElementById('enviar-editar')?.checked) return null;
+  return {
+    perfil: document.getElementById('enviar-perfil')?.value || 'adin',
+    ia: !!document.getElementById('enviar-ia')?.checked,
+  };
+}
+
 // ── envio ──────────────────────────────────────────────────────
-async function _enviarLinks(urls, model, language, folder) {
+async function _enviarLinks(urls, model, language, folder, edicao = null) {
   _uploadStart();
   try {
     const fd = new FormData();
@@ -112,6 +127,7 @@ async function _enviarLinks(urls, model, language, folder) {
     fd.append('model', model);
     fd.append('language', language);
     fd.append('folder', folder);
+    _anexarEdicao(fd, edicao);
     const r = await fetch('/api/transcribe-batch', { method: 'POST', body: fd });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) { showToast(data.detail || 'Erro ao enviar os links.', 'error'); return false; }
@@ -143,6 +159,7 @@ async function enviarTudo() {
   }
   const model = document.getElementById('enviar-model')?.value || 'turbo';
   const language = document.getElementById('enviar-lang')?.value || 'pt';
+  const edicao = _enviarEdicao();
   const btn = document.getElementById('enviar-btn');
 
   _enviarEnviando = true;
@@ -156,14 +173,14 @@ async function enviarTudo() {
     }
     let enviou = false;
     if (urls.length) {
-      if (await _enviarLinks(urls, model, language, pasta.folder)) {
+      if (await _enviarLinks(urls, model, language, pasta.folder, edicao)) {
         enviou = true;
         document.getElementById('enviar-urls').value = '';
       }
     }
     let okArq = 0;
     for (const f of arquivos) {
-      if (await sendFile(f, model, language, 'transcribe', false, pasta.folder)) okArq++;
+      if (await sendFile(f, model, language, 'transcribe', false, pasta.folder, edicao)) okArq++;
     }
     if (arquivos.length) {
       if (okArq) {

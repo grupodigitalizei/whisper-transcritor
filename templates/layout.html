@@ -360,6 +360,50 @@
       <!-- Transcribe-only fields: hidden when mode=download in URL or Lote tabs -->
       <div id="transcribe-fields">
 
+      <!-- O que fazer com o arquivo: só o texto, ou o texto + editor de vídeo -->
+      <div class="objetivo-bloco">
+        <span class="field-label" id="objetivo-label">O que você quer?</span>
+        <div class="mode-switch objetivo-switch" role="radiogroup" aria-labelledby="objetivo-label">
+          <button type="button" class="mode-opt" role="radio" aria-checked="true" data-objetivo="transcrever" onclick="setObjetivo('transcrever')" onkeydown="onObjetivoKey(event)">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+            <span style="display:block">
+              <span class="mode-title" style="display:block">Só a transcrição</span>
+              <span class="mode-sub" style="display:block">Texto, legenda e tempos</span>
+            </span>
+          </button>
+          <button type="button" class="mode-opt" role="radio" aria-checked="false" tabindex="-1" data-objetivo="editar" onclick="setObjetivo('editar')" onkeydown="onObjetivoKey(event)">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+            <span style="display:block">
+              <span class="mode-title" style="display:block">Transcrever e editar o vídeo</span>
+              <span class="mode-sub" style="display:block">Já deixa pronto para cortar pelo texto</span>
+            </span>
+          </button>
+        </div>
+
+        <div id="edicao-opcoes" class="edicao-opcoes" hidden>
+          <div>
+            <label class="field-label" for="perfil-edicao">Jeito de cortar os silêncios</label>
+            <select id="perfil-edicao" class="select">
+              <option value="adin" selected>Natural — mantém os respiros</option>
+              <option value="seco">Seco — para roteiro gravado</option>
+              <option value="justo">Justo — tira toda pausa</option>
+            </select>
+          </div>
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <div class="toggle-label">Analisar as pausas com IA</div>
+              <div class="toggle-sub">Mantém o respiro dos momentos de emoção e corta a pausa vazia</div>
+            </div>
+            <label class="switch" aria-label="Analisar as pausas com IA">
+              <input type="checkbox" id="pausas-ia" checked />
+              <span class="switch-track"></span>
+              <span class="switch-thumb"></span>
+            </label>
+          </div>
+          <p class="edicao-nota" id="edicao-nota-url" hidden>Para editar, o vídeo é baixado inteiro (não só o áudio).</p>
+        </div>
+      </div>
+
       <!-- Model -->
       <div>
         <label class="field-label" for="mode-select">Modelo de transcrição</label>

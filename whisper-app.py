@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Whisper Transcritor — FastAPI + HTML frontend"""
 from __future__ import annotations
-import asyncio, hashlib, os, sys, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools, platform
+import asyncio, hashlib, math, os, sys, json, shutil, threading, uuid, datetime, re, zipfile, time, tempfile, ipaddress, subprocess, socket, functools, platform
 import importlib.util
 from urllib.parse import urlparse, quote, urljoin, urlencode
 from html.parser import HTMLParser
@@ -700,6 +700,8 @@ _DEFAULT_SETTINGS = {
     # software o ffmpeg come a CPU que o Whisper precisa. 2 é um meio-termo que
     # aproveita a máquina sem competir com a transcrição.
     "compress_concurrent":   2,   # quantos ffmpeg em paralelo
+    # Preparar para edição (alinhador de palavras, ~1,3 GB de RAM): um por vez.
+    "edit_concurrent":       1,
 }
 _SETTINGS_CACHE: dict = {}
 
@@ -769,6 +771,7 @@ class _DynamicSem:
 _transcribe_sem = _DynamicSem("transcribe_concurrent")  # was Semaphore(1) — now user-tunable
 _compress_sem   = _DynamicSem("compress_concurrent")    # a compressão era a única fila sem teto
 _download_sem   = _DynamicSem("download_concurrent")    # NEW — gate yt-dlp jobs
+_edit_sem       = _DynamicSem("edit_concurrent")        # preparar para edição (alinhador)
 
 _thread_local = threading.local()
 
@@ -856,11 +859,19 @@ class _ModeloMLX:
     def __init__(self, repo: str):
         self.repo = repo
 
-    def transcribe(self, path, language=None, task="transcribe", verbose=False, **_):
+    def transcribe(self, path, language=None, task="transcribe", verbose=False,
+                   word_timestamps=False, initial_prompt=None, **_):
         import mlx_whisper  # import tardio: só quem usa MLX paga o custo
+        # Só repassa o que foi pedido: o tempo por palavra (editor de vídeo) e o
+        # prompt inicial. Antes os dois eram engolidos pelo **_ sem aviso.
+        extra = {}
+        if word_timestamps:
+            extra["word_timestamps"] = True
+        if initial_prompt:
+            extra["initial_prompt"] = initial_prompt
         with _mlx_lock:
             return mlx_whisper.transcribe(path, path_or_hf_repo=self.repo, language=language,
-                                          task=task, verbose=verbose)
+                                          task=task, verbose=verbose, **extra)
 _VALID_TASKS = {"transcribe", "translate"}
 
 def _validate_transcribe_params(model: str, task: str) -> None:
@@ -1034,13 +1045,23 @@ def _barra_demuxer_perigoso(path: str) -> None:
 
 
 # ── Transcription core ─────────────────────────────────────────
-def _transcribe_one(path: str, model, language: str, task_type: str) -> dict:
+def _transcribe_one(path: str, model, language: str, task_type: str,
+                    palavras: bool = False) -> dict:
+    """`palavras=True` pede o tempo de cada palavra (editor de vídeo). As
+    palavras saem em "palavras" no retorno e NÃO entram no JSON salvo: ali
+    `segments` fica como sempre foi (a API v1 e o histórico não incham)."""
     _barra_demuxer_perigoso(path)   # upload não pode puxar mídia privada vizinha via ffmpeg
     lang   = None if language == "auto" else language
-    result = model.transcribe(path, language=lang, task=task_type, verbose=False)
+    extra  = {"word_timestamps": True} if palavras else {}
+    result = model.transcribe(path, language=lang, task=task_type, verbose=False, **extra)
 
     text     = result["text"].strip()
     segments = result["segments"]
+    lista_palavras = None
+    if palavras:
+        from edicao import palavras as _pal
+        lista_palavras = _pal.para_json(_pal.de_whisper(segments))
+        segments = [{k: v for k, v in seg.items() if k != "words"} for seg in segments]
     ts_lines, srt_parts = [], []
 
     for i, seg in enumerate(segments):
@@ -1062,6 +1083,7 @@ def _transcribe_one(path: str, model, language: str, task_type: str) -> dict:
         "words":        len(text.split()),
         "segments":     len(segments),
         "lang":         result.get("language", language or "?"),
+        **({"palavras": lista_palavras} if palavras else {}),
     }
 
 # ── File persistence ───────────────────────────────────────────
@@ -1327,7 +1349,8 @@ def _save_to_history(filename: str, result: dict, model_name: str,
                      status: str = "done", error: str | None = None,
                      task_id: str | None = None, original_name: str | None = None,
                      folder: str | None = None, source: str | None = None,
-                     task_type: str | None = None, filter_fillers: bool | None = None):
+                     task_type: str | None = None, filter_fillers: bool | None = None,
+                     edicao: dict | None | bool = None):
     # Atomic read-modify-write under a single lock to prevent lost updates
     with _history_lock:
         history = _load_history()
@@ -1363,6 +1386,11 @@ def _save_to_history(filename: str, result: dict, model_name: str,
             "source":       source_to_use,
             "task_type":      task_type_to_use,
             "filter_fillers": filter_fillers_to_use,
+            # Pedido de edição do vídeo (None = só transcrição). Como task_type,
+            # só chega no kickoff; as gravações seguintes preservam.
+            # False = a pessoa escolheu "Só a transcrição" de novo: tira o pedido.
+            "edicao":       (None if edicao is False
+                             else edicao if edicao is not None else existing.get("edicao")),
             # Área pública: o valor já gravado manda (só /api/visibility troca);
             # na primeira gravação, vale a intenção registrada no kickoff.
             "visibility":   existing.get("visibility") or _pending_visibility(filename),
@@ -1512,6 +1540,83 @@ def _assert_task_capacity(novos: int = 1) -> None:
                                  "Espere alguns terminarem e tente de novo.")
 
 
+# ── Editor de vídeo: o pedido feito no envio ────────────────────
+# "Transcrever e editar o vídeo" grava no histórico {"perfil", "ia"}; ao fim da
+# transcrição o arquivo já é preparado para edição (palavras com tempo exato).
+# Enquanto a edição não é encerrada, a mídia original fica protegida das
+# limpezas (faxina de 7 dias, retenção automática e Armazenamento).
+_PERFIS_EDICAO = {
+    "adin":  "ADIN natural",     # -46 dB, respiros mantidos (padrão)
+    "seco":  "Seco (NAIE)",      # -38 dB, cortes secos
+    "justo": "Justo (GC)",       # corta todo silêncio acima de 0,10 s
+}
+
+
+def _edicao_do_form(objetivo: str | None, perfil: str | None, pausas_ia: str | None,
+                    task: str | None = None) -> dict | None:
+    """Campos do formulário -> pedido de edição (ou None = só transcrição).
+    Quem chama o endpoint direto (API v1, testes) pode deixar os campos no
+    padrão do FastAPI (objeto Form): conta como não informado."""
+    objetivo, perfil, pausas_ia = (x if isinstance(x, str) else None
+                                   for x in (objetivo, perfil, pausas_ia))
+    objetivo = (objetivo or "transcrever").strip().lower()
+    if objetivo == "transcrever":
+        return None
+    if objetivo != "editar":
+        raise HTTPException(400, "Escolha inválida: use transcrever ou editar.")
+    perfil = (perfil or "adin").strip().lower()
+    if perfil not in _PERFIS_EDICAO:
+        raise HTTPException(400, f"Perfil de edição inválido: {perfil!r}")
+    if task == "translate":
+        # O alinhamento casa o texto com o áudio: texto em inglês sobre fala
+        # em português não alinha.
+        raise HTTPException(400, "Para editar o vídeo, use \"Transcrever\" (não a tradução).")
+    return {"perfil": perfil, "ia": (pausas_ia or "true").strip().lower() != "false"}
+
+
+def _edicao_pedida(filename: str) -> dict | None:
+    """O pedido de edição gravado no histórico deste arquivo, se houver."""
+    for h in _load_history():
+        if h.get("file") == filename:
+            ed = h.get("edicao")
+            return ed if isinstance(ed, dict) else None
+    return None
+
+
+_em_edicao_cache: dict = {"chave": None, "arquivos": frozenset()}
+_em_edicao_cache_lock = threading.Lock()
+
+
+def _arquivos_em_edicao() -> frozenset:
+    """Arquivos com edição aberta. As limpezas perguntam isso para cada item
+    do disco; reler o history.json a cada pergunta era O(n²). O conjunto é
+    refeito só quando o arquivo muda (mtime + tamanho)."""
+    try:
+        st = os.stat(HISTORY_FILE)
+        chave = (HISTORY_FILE, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return frozenset()
+    with _em_edicao_cache_lock:
+        if _em_edicao_cache["chave"] == chave:
+            return _em_edicao_cache["arquivos"]
+    arquivos = frozenset(
+        h.get("file") for h in _load_history()
+        if isinstance(h.get("edicao"), dict) and not h["edicao"].get("encerrada") and h.get("file"))
+    with _em_edicao_cache_lock:
+        _em_edicao_cache.update(chave=chave, arquivos=arquivos)
+    return arquivos
+
+
+def _em_edicao(filename: str) -> bool:
+    """Pedido de edição ainda aberto: a mídia original não pode ser limpa."""
+    return bool(filename) and filename in _arquivos_em_edicao()
+
+
+def _em_uso_ou_edicao(filename: str):
+    """Trava das limpezas de mídia: em uso por uma tarefa ou em edição."""
+    return _active_task_for(filename) or ("edicao-aberta" if _em_edicao(filename) else None)
+
+
 def _active_task_for(filename: str) -> str | None:
     """task_id de uma tarefa viva para este arquivo, ou None.
 
@@ -1525,6 +1630,11 @@ def _active_task_for(filename: str) -> str | None:
         for tid, t in _tasks.items():
             if t.get("filename") == filename and t.get("status") in _ACTIVE_STATES:
                 return tid
+    with _edicao_lock:   # preparar e exportar também leem a mídia e gravam no resultado
+        if _edicao_jobs.get(filename, {}).get("estado") == "preparando":
+            return "edicao:" + filename
+        if _edicao_export_jobs.get(filename, {}).get("estado") == "exportando":
+            return "exportar:" + filename
     return None
 
 def _get_task(task_id: str) -> dict:
@@ -1584,7 +1694,11 @@ def _run_transcription(task_id, file_path, filename, model_name,
             model = _load_model(model_name)
             _set_task(task_id, progress=25)
 
-            result = _transcribe_one(file_path, model, language, task_type)
+            pedido_edicao = _edicao_pedida(filename)
+            if pedido_edicao and pedido_edicao.get("encerrada"):
+                pedido_edicao = None        # edição encerrada: transcreve normal
+            result = _transcribe_one(file_path, model, language, task_type,
+                                     palavras=bool(pedido_edicao))
             _set_task(task_id, progress=82, phase_progress=100)
 
             # If user requested cancel while the (uninterruptible) transcription
@@ -1620,6 +1734,13 @@ def _run_transcription(task_id, file_path, filename, model_name,
                       completed_at=completed_at, processing_secs=processing_secs)
             _save_media(filename, _result_base(filename), is_transcribed=True, status="done")
             _kb_gancho(filename)
+            if pedido_edicao:
+                # Pediu para editar: já deixa pronto (palavras com tempo exato).
+                # Roda na fila própria; um erro aqui não desfaz a transcrição.
+                try:
+                    _edicao_iniciar(filename, palavras=result.get("palavras"))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[edicao] não deu para preparar {filename}: {exc}")
 
         except Exception as exc:
             error_msg = str(exc)
@@ -1690,11 +1811,14 @@ async def _lifespan(_app: FastAPI):
     created = auth.ensure_initialized()
     if created:
         _anunciar_senhas_iniciais(created)
+    # Retenção automática e o apagar do Armazenamento poupam o que está em
+    # uso agora e o que está em edição (o editor corta a mídia original).
+    # Fica fora do try das assinaturas: uma falha lá não pode desligar a trava.
+    storage.configure(em_uso=_em_uso_ou_edicao)
     # Assinaturas: liga o módulo ao pipeline e sobe o poller de fundo.
     try:
         _configure_subscriptions()
         subscriptions.start_poller()
-        storage.configure(em_uso=_active_task_for)
     except Exception as exc:   # noqa: BLE001 — nunca impedir o app de subir
         print(f"[subs] poller não iniciou: {exc}")
     # Retenção dos arquivos enviados: só liga com WHISPER_UPLOADS_RETENTION_DAYS > 0.
@@ -1789,6 +1913,7 @@ _PAGES = {
     "carrosseis": ("/carrosseis", "Carrosséis", False, "carrosseis"),
     "videos-salvos": ("/videos-salvos", "Biblioteca de conhecimento", False, "videos-salvos"),
     "roteiros": ("/roteiros", "Roteiros", False, "roteiros"),
+    "editor": ("/editor", "Editor de vídeo", False, "editor"),
     "admin-ia": ("/admin/ia", "Configurações e Integrações", True, "admin-ia"),
     "configuracoes": ("/configuracoes", "Configurações e Integrações", True, "configuracoes"),
     "config-roteiros": ("/configuracoes/roteiros", "Configurações e Integrações", True, "config-roteiros"),
@@ -1871,6 +1996,12 @@ _NAV = [
     {"label": "Criar", "empty_for_public": False, "items": [
         _nav_item("carousel", "Carrosséis", "card-carousel"),
         _nav_item("scripts", "Roteiros", "card-scripts"),
+        # Editor de vídeo pelo texto (nativo). /editor lista os arquivos prontos;
+        # /editor/<arquivo> abre o editor.
+        {"tab": "editor", "label": "Editor de vídeo", "card": "card-editor",
+         "admin_only": False, "page": "editor", "pages": ("editor",),
+         "href": "/editor",
+         "icon": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>'},
     ]},
     {"label": "Ferramentas", "empty_for_public": True, "items": [
         _nav_item("storage", "Armazenamento", "card-storage", True),
@@ -1926,6 +2057,26 @@ _OPEN_PATHS = {"/login", "/api/auth/login", "/api/auth/state", "/favicon.ico"}
 
 def _is_open_path(path: str) -> bool:
     return path in _OPEN_PATHS or path.startswith("/static/")
+
+# Acesso local sem senha: desligado por padrão, liga com WHISPER_LOCAL_SEM_SENHA=1.
+# Não é liberação por IP: atrás do túnel (Tailscale Funnel) todo request chega
+# como 127.0.0.1, então além do cliente em loopback exigimos Host local e
+# nenhum cabeçalho de proxy. Quem publica o app num túnel NÃO deve ligar isso.
+_LOOPBACK_IPS = {"127.0.0.1", "::1"}
+_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+_PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+                  "forwarded", "x-real-ip", "tailscale-user-login")
+
+def _acesso_local_sem_senha(client_host: str | None, headers) -> bool:
+    if os.environ.get("WHISPER_LOCAL_SEM_SENHA") != "1":
+        return False
+    if client_host not in _LOOPBACK_IPS:
+        return False
+    if any(headers.get(h) for h in _PROXY_HEADERS):
+        return False
+    host = (headers.get("host") or "").strip().lower()
+    nome = host[1:].split("]", 1)[0] if host.startswith("[") else host.rsplit(":", 1)[0]
+    return nome in _LOCAL_HOSTNAMES
 
 # ── Envelope de erro da API v1 ─────────────────────────────────
 _V1_ERROR_CODES = {
@@ -2034,7 +2185,8 @@ async def _auth_and_csrf_guard(request: Request, call_next):
     Autenticação: sem credencial válida, nada é servido além de /login e dos
     estáticos. Não existe liberação por IP de propósito — atrás de um túnel
     (Tailscale Funnel) TODO request chega como 127.0.0.1, então confiar no IP
-    daria acesso de administrador para a internet inteira."""
+    daria acesso de administrador para a internet inteira. A única exceção é
+    opcional e mais estreita que o IP: ver `_acesso_local_sem_senha`."""
     path = request.url.path
     request.state.api_key_id = None
 
@@ -2091,6 +2243,10 @@ async def _auth_and_csrf_guard(request: Request, call_next):
                 return _guard_error(path, 403, "Origem não permitida (CSRF)")
 
     role = auth.role_for_token(request.cookies.get(auth.COOKIE_NAME))
+    cliente = getattr(request, "client", None)
+    if role is None and _acesso_local_sem_senha(
+            cliente.host if cliente else None, request.headers):
+        role = auth.ROLE_ADMIN
     request.state.role = role
 
     if role is None and not _is_open_path(path):
@@ -2292,6 +2448,812 @@ async def api_set_visibility(request: Request,
 # Serve CSS / JS / fonts locally so the UI works offline and avoids CDN dependency.
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
+# ── Endereço antigo do editor (Rescript, removido em 28/11/26) ──
+# Favoritos e links /editor-texto?arquivo=X vão para o editor nativo.
+@app.get("/editor-texto")
+async def pagina_editor_texto_antiga(arquivo: str = ""):
+    if arquivo:
+        try:
+            return RedirectResponse("/editor/" + quote(_safe_filename(arquivo), safe=""), status_code=301)
+        except HTTPException:
+            pass
+    return RedirectResponse("/editor", status_code=301)
+
+
+# ── Editor nativo · Parte A: preparar para edição ──────────────
+# Palavras com o tempo exato (alinhador CTC + volume) e o volume do áudio,
+# gravados ao lado da transcrição (results/<base>/<base>_palavras.json e
+# _volume.npy). Some junto quando a transcrição é apagada.
+# Plano completo: docs/PLANO-editor-por-texto.md.
+_edicao_lock = threading.Lock()
+_edicao_jobs: dict = {}     # filename -> {estado, progresso, etapa, erro, resumo}
+
+
+def _edicao_estado_leve(filename: str) -> str:
+    """Só o estado (para a lista): não abre o arquivo de palavras, que num
+    vídeo longo passa de 1 MB."""
+    with _edicao_lock:
+        est = (_edicao_jobs.get(filename) or {}).get("estado")
+    if est in ("preparando", "erro"):
+        return est
+    if _active_task_for(filename):
+        return "nao_preparado"      # transcrevendo de novo: o preparado antigo não vale
+    base = _result_base(filename)
+    if os.path.isfile(os.path.join(RESULTS_DIR, base, f"{base}_palavras.json")):
+        return "pronto"
+    return est or "nao_preparado"
+
+
+def _edicao_status(filename: str) -> dict:
+    with _edicao_lock:
+        job = dict(_edicao_jobs.get(filename) or {})
+    if job.get("estado") == "preparando":
+        return job
+    base = _result_base(filename)
+    from edicao import preparar as _prep
+    dados = _prep.ler(os.path.join(RESULTS_DIR, base), base)
+    if dados:
+        return {"estado": "pronto", "progresso": 1.0, "metodo": dados.get("metodo"),
+                "total": len(dados.get("palavras") or []), "duracao": dados.get("duracao"),
+                "criado": dados.get("criado"), "fontes": dados.get("fontes")}
+    if job.get("estado") == "erro":
+        return job
+    return {"estado": "nao_preparado"}
+
+
+def _edicao_rodar(filename: str, midia: str, resultado: dict, base: str,
+                  palavras: list | None = None) -> None:
+    from edicao import preparar as _prep
+
+    def _prog(frac: float, etapa: str):
+        with _edicao_lock:
+            j = _edicao_jobs.get(filename)
+            if j is not None:
+                j["progresso"], j["etapa"] = round(frac, 3), etapa
+    try:
+        with _edit_sem:
+            _prog(0.0, "Começando")
+            resumo = _prep.preparar(midia, resultado, os.path.join(RESULTS_DIR, base), base,
+                                    progresso=_prog, palavras_iniciais=palavras)
+        # Prévia leve para a tela (vídeo): faz parte de preparar. Falhar aqui não
+        # impede editar — a página gera de novo quando abrir.
+        try:
+            _edicao_gerar_previa(filename, midia)
+        except Exception as e:  # noqa: BLE001
+            print(f"[edicao] prévia de {filename} não saiu: {e}")
+        # Palavras novas = índices novos: o que estava apagado/aceito apontaria
+        # para outras palavras. A edição recomeça do zero (o pedido continua).
+        # Vale também para a edição de cada corte viral (os cortes em si ficam:
+        # são faixas de tempo, que o realinhamento não muda).
+        pasta_res = os.path.join(RESULTS_DIR, base)
+        for nome in os.listdir(pasta_res) if os.path.isdir(pasta_res) else []:
+            if re.match(re.escape(base) + r"_(edicao|plano)(_c\d+)?\.json$", nome):
+                try:
+                    os.remove(os.path.join(pasta_res, nome))
+                except OSError:
+                    pass
+        with _edicao_lock:
+            _edicao_jobs.pop(filename, None)
+        print(f"[edicao] {filename} preparado: {resumo}")
+    except Exception as e:  # noqa: BLE001 — erro vira estado legível na tela
+        print(f"[edicao] erro ao preparar {filename}: {e}")
+        with _edicao_lock:
+            _edicao_jobs[filename] = {"estado": "erro", "erro": "Não deu para preparar este "
+                                      "arquivo para edição. Veja o log do servidor."}
+
+
+def _edicao_iniciar(filename: str, palavras: list | None = None) -> dict:
+    """Põe o arquivo na fila de preparação. Levanta HTTPException se não dá.
+    `palavras`: as que a transcrição acabou de produzir (tempo por palavra do
+    Whisper), ponto de partida melhor que o tempo de cada trecho."""
+    midia = os.path.join(UPLOAD_DIR, filename)
+    if os.path.commonpath([os.path.realpath(midia), os.path.realpath(UPLOAD_DIR)]) != os.path.realpath(UPLOAD_DIR):
+        raise HTTPException(400, "Filename inválido")
+    if not os.path.isfile(midia):
+        raise HTTPException(409, "O arquivo original foi apagado. Envie o vídeo de novo "
+                                 "para editar.")
+    base = _result_base(filename)
+    cam_json = os.path.join(RESULTS_DIR, base, f"{base}.json")
+    try:
+        with open(cam_json, encoding="utf-8") as f:
+            resultado = json.load(f)
+    except (OSError, ValueError):
+        raise HTTPException(409, "Este arquivo ainda não tem transcrição.")
+    with _edicao_lock:
+        if _edicao_jobs.get(filename, {}).get("estado") == "preparando":
+            return dict(_edicao_jobs[filename])
+    tarefa = _active_task_for(filename)
+    if tarefa and palavras is None:
+        raise HTTPException(409, "Este arquivo ainda está sendo processado.")
+    try:
+        _barra_demuxer_perigoso(midia)
+    except ValueError:
+        raise HTTPException(400, "Formato de mídia não suportado.")
+    with _edicao_lock:
+        if _edicao_jobs.get(filename, {}).get("estado") == "preparando":
+            return dict(_edicao_jobs[filename])
+        _edicao_jobs[filename] = {"estado": "preparando", "progresso": 0.0, "etapa": "Na fila"}
+    threading.Thread(target=_edicao_rodar, args=(filename, midia, resultado, base, palavras),
+                     daemon=True, name=f"edicao-{base[:20]}").start()
+    return _edicao_status(filename)
+
+
+@app.get("/api/edicao/{filename}")
+async def api_edicao_status(filename: str, request: Request, incluir_palavras: int = 0):
+    """Estado da preparação e o pedido feito no envio. Com ?incluir_palavras=1 e
+    pronto, devolve as palavras e os sons sem palavra."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    st = _edicao_status(filename)
+    st["pedido"] = _edicao_pedida(filename)
+    if incluir_palavras and st.get("estado") == "pronto":
+        from edicao import preparar as _prep
+        base = _result_base(filename)
+        dados = _prep.ler(os.path.join(RESULTS_DIR, base), base) or {}
+        st["palavras"] = dados.get("palavras") or []
+        st["sons"] = dados.get("sons") or []
+        st["limiar_db"] = dados.get("limiar_db")
+    return st
+
+
+@app.post("/api/edicao/{filename}/preparar")
+async def api_edicao_preparar(filename: str, request: Request):
+    """Prepara um arquivo já transcrito para edição (não transcreve de novo)."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    st = _edicao_iniciar(filename)
+    # Preparar é pedir para editar: registra o pedido (protege o original das
+    # limpezas) se o arquivo não veio marcado no envio, ou reabre um encerrado.
+    with _history_lock:
+        history = _load_history()
+        entry = next((h for h in history if h.get("file") == filename), None)
+        if entry is not None:
+            ed = dict(entry.get("edicao") or {"perfil": "adin", "ia": True})
+            ed.pop("encerrada", None)
+            if entry.get("edicao") != ed:
+                entry["edicao"] = ed
+                _atomic_write_json(HISTORY_FILE, history)
+    return {"ok": True, **st}
+
+
+@app.post("/api/edicao/{filename}/encerrar")
+async def api_edicao_encerrar(filename: str, request: Request, reabrir: int = 0):
+    """Encerra (ou reabre) a edição. Encerrada, a mídia original volta a poder
+    ser limpa pela faxina; as palavras preparadas continuam salvas."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    with _history_lock:
+        history = _load_history()
+        entry = next((h for h in history if h.get("file") == filename), None)
+        if entry is None:
+            raise HTTPException(404, "Arquivo não encontrado")
+        if not isinstance(entry.get("edicao"), dict) and not reabrir:
+            raise HTTPException(409, "Este arquivo não está em edição.")
+        ed = dict(entry.get("edicao") or {"perfil": "adin", "ia": True})
+        if reabrir:
+            ed.pop("encerrada", None)
+        else:
+            ed["encerrada"] = True
+        entry["edicao"] = ed
+        _atomic_write_json(HISTORY_FILE, history)
+    return {"ok": True, "edicao": ed}
+
+
+# ── Editor nativo · Parte C: plano de cortes e exportação ──────
+# Estado da edição (o que a pessoa apagou, aceitou, travou) e o plano calculado
+# ficam ao lado da transcrição; os arquivos exportados (MP4, legenda, EDL,
+# FCPXML) ficam em .whisper_data/edicao/<base>/.
+EDICAO_DIR = os.path.join(DATA_DIR, "edicao")
+_EDICAO_FORMATOS = {"mp4", "whatsapp", "srt", "vtt", "edl", "fcpxml"}
+_EDICAO_CAMPOS = {"perfil", "ia", "apagadas", "sugestoes_aceitas", "sugestoes_recusadas",
+                  "decisoes_pausa", "sem_cortes_de"}
+_edicao_export_jobs: dict = {}      # filename -> {estado, progresso, etapa, erro, arquivos}
+_volume_cache: dict = {"chave": None, "volume": None}
+_volume_cache_lock = threading.Lock()
+_plano_locks: dict = {}          # um cálculo de plano por arquivo de cada vez
+_plano_locks_lock = threading.Lock()
+
+
+def _edicao_caminho(filename: str, sufixo: str, corte: int | None = None) -> str:
+    """results/<base>/<base>_<sufixo>.json; cada corte viral tem os seus
+    (<sufixo>_c<id>): estado e plano próprios, a mesma mídia e as mesmas palavras."""
+    base = _result_base(filename)
+    if corte is not None:
+        sufixo = f"{sufixo}_c{int(corte)}"
+    return os.path.join(RESULTS_DIR, base, f"{base}_{sufixo}.json")
+
+
+def _edicao_cortes(filename: str) -> dict:
+    return _edicao_ler_json(_edicao_caminho(filename, "cortes")) or {"cortes": []}
+
+
+def _edicao_corte(filename: str, corte: int | None) -> dict | None:
+    """O corte viral pedido (404 se não existe); None = o vídeo inteiro."""
+    if corte is None:
+        return None
+    for c in _edicao_cortes(filename).get("cortes") or []:
+        if c.get("id") == int(corte):
+            return c
+    raise HTTPException(404, "Este corte não existe mais.")
+
+
+def _edicao_ler_json(caminho: str) -> dict | None:
+    try:
+        with open(caminho, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _edicao_volume(midia: str):
+    """Medidor de volume do áudio da mídia (soma acumulada, ~8 bytes por
+    amostra a 16 kHz: ~460 MB por hora). Cache de 1 arquivo: recalcular o plano
+    a cada clique não pode decodificar uma aula de 1 h toda vez. A decodificação
+    roda na fila de edição (é o pico de memória)."""
+    from edicao import audio as _au, silencio as _si
+    st = os.stat(midia)
+    chave = (midia, st.st_mtime_ns, st.st_size)
+    with _volume_cache_lock:
+        if _volume_cache["chave"] == chave:
+            return _volume_cache["volume"]
+    with _edit_sem:
+        vol = _si.Volume(_au.carregar(midia), 16000)
+    with _volume_cache_lock:
+        _volume_cache.update(chave=chave, volume=vol)
+    return vol
+
+
+def _edicao_lock_de(filename: str) -> threading.Lock:
+    with _plano_locks_lock:
+        return _plano_locks.setdefault(filename, threading.Lock())
+
+
+def _edicao_estado(filename: str, corte: int | None = None) -> dict:
+    pedido = _edicao_pedida(filename) or {}
+    est = _edicao_ler_json(_edicao_caminho(filename, "edicao", corte)) or {}
+    est.setdefault("perfil", pedido.get("perfil", "adin"))
+    est.setdefault("ia", bool(pedido.get("ia", True)))
+    est.setdefault("apagadas", [])
+    est.setdefault("sugestoes_aceitas", None)
+    est.setdefault("sugestoes_recusadas", [])
+    est.setdefault("decisoes_pausa", {})
+    est.setdefault("sem_cortes_de", None)
+    est.setdefault("ia_decisoes", {})
+    return est
+
+
+def _edicao_validar_estado(novo: dict) -> dict:
+    out = {}
+    for k, v in (novo or {}).items():
+        if k not in _EDICAO_CAMPOS:
+            continue
+        if k == "perfil":
+            if v not in _PERFIS_EDICAO:
+                raise HTTPException(400, f"Perfil de edição inválido: {v!r}")
+        elif k == "ia":
+            v = bool(v)
+        elif k in ("apagadas", "sugestoes_recusadas") or (k == "sugestoes_aceitas" and v is not None):
+            if not isinstance(v, list) or len(v) > 200000 or not all(isinstance(i, int) for i in v):
+                raise HTTPException(400, f"{k} deve ser uma lista de números")
+        elif k == "decisoes_pausa":
+            if not isinstance(v, dict) or len(v) > 20000:
+                raise HTTPException(400, "decisoes_pausa inválido")
+            limpo = {}
+            for c, d in v.items():
+                if not isinstance(d, dict) or d.get("decisao") not in ("cortar", "encurtar", "manter"):
+                    continue
+                alvo = None
+                if d["decisao"] == "encurtar":
+                    try:
+                        alvo = float(d.get("alvo") if d.get("alvo") is not None else 0.6)
+                    except (TypeError, ValueError):
+                        raise HTTPException(400, "alvo da pausa deve ser um número")
+                    if not math.isfinite(alvo):
+                        raise HTTPException(400, "alvo da pausa inválido")
+                    alvo = min(max(alvo, 0.1), 1.5)
+                limpo[str(c)[:16]] = {"decisao": d["decisao"], "alvo": alvo}
+            v = limpo
+        elif k == "sem_cortes_de" and v is not None:
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "sem_cortes_de deve ser um número")
+            if not math.isfinite(v) or v < 0:
+                raise HTTPException(400, "sem_cortes_de inválido")
+        out[k] = v
+    return out
+
+
+def _edicao_calcular(filename: str, estado: dict, usar_ia: bool, usuario: str,
+                     corte: dict | None = None) -> dict:
+    from edicao import conferir as _conf, cortes as _cortes, ia as _ia, preparar as _prep
+    base = _result_base(filename)
+    dados = _prep.ler(os.path.join(RESULTS_DIR, base), base)
+    if not dados:
+        raise HTTPException(409, "Prepare o arquivo para edição primeiro.")
+    midia = os.path.join(UPLOAD_DIR, filename)
+    if not os.path.isfile(midia):
+        raise HTTPException(409, "O arquivo original foi apagado. Envie o vídeo de novo para editar.")
+    info = _conf.sondar(midia)
+    fps = info.get("fps") or __import__("fractions").Fraction(30000, 1001)
+    volume = _edicao_volume(midia)
+    cache_ia = estado.setdefault("ia_decisoes", {})
+
+    def julgar(ps):
+        """Decisões da IA ficam guardadas por pausa: recalcular o plano (cada
+        palavra apagada) não chama a IA de novo para o que ela já decidiu."""
+        reaproveitadas = 0
+        for p in ps:
+            dec = cache_ia.get(p["chave"]) if p.get("duvidosa") else None
+            if dec:
+                p.update(decisao=dec["decisao"], alvo=dec.get("alvo"), motivo=dec.get("motivo", ""),
+                         fonte="ia", duvidosa=False)
+                reaproveitadas += 1
+        if not usar_ia:
+            return None
+        res = _ia.julgar(ps, usuario=usuario)
+        for p in ps:
+            if p.get("fonte") == "ia":
+                cache_ia[p["chave"]] = {"decisao": p["decisao"], "alvo": p.get("alvo"),
+                                        "motivo": p.get("motivo", "")}
+        return {**(res or {}), "reaproveitadas": reaproveitadas}
+    plano = _cortes.montar(
+        som=None, volume=volume, sr=16000, palavras=dados["palavras"], duracao=dados["duracao"],
+        fps=float(fps),
+        perfil_id=estado["perfil"], sons=dados.get("sons") or [],
+        limiar_db=dados.get("limiar_db") or -46.0, apagadas=estado["apagadas"],
+        sugestoes_aceitas=estado["sugestoes_aceitas"],
+        sugestoes_recusadas=estado["sugestoes_recusadas"],
+        decisoes_pausa=estado["decisoes_pausa"], sem_cortes_de=estado["sem_cortes_de"],
+        trechos=corte["trechos"] if corte else None, julgar_pausas=julgar)
+    plano.update(fps=[fps.numerator, fps.denominator], vfr=bool(info.get("vfr")),
+                 tem_video=bool(info.get("tem_video")), tem_audio=bool(info.get("tem_audio", True)),
+                 palavras_criado=dados.get("criado"), largura=info.get("largura"),
+                 altura=info.get("altura"), corte=(corte or {}).get("id"),
+                 criado=datetime.datetime.now().isoformat(timespec="seconds"))
+    if plano.get("ia") is None and estado.get("ia") and not usar_ia:
+        plano["ia"] = {"enviadas": 0, "decididas": 0,
+                       "erro": "A análise por IA é feita pelo administrador."}
+    return plano
+
+
+def _edicao_previa_caminho(filename: str) -> str:
+    return os.path.join(_edicao_saida_dir(filename), ".previa.mp4")
+
+
+_previa_lock = threading.Lock()
+_previas_em_curso: set = set()
+
+
+def _edicao_gerar_previa(filename: str, midia: str) -> str | None:
+    """Gera a prévia 720p (só vídeo). Devolve o caminho ou None se for áudio."""
+    from edicao import conferir as _conf, previa as _prev
+    if not _conf.sondar(midia).get("tem_video"):
+        return None
+    destino = _edicao_previa_caminho(filename)
+    with _previa_lock:
+        if filename in _previas_em_curso:
+            return None
+        _previas_em_curso.add(filename)
+    try:
+        with _compress_sem:
+            return _prev.gerar(midia, destino)
+    finally:
+        with _previa_lock:
+            _previas_em_curso.discard(filename)
+
+
+@app.get("/api/edicao/{filename}/previa")
+async def api_edicao_previa(filename: str, request: Request):
+    """O que a tela toca: a prévia 720p do vídeo ou, para áudio, o próprio
+    original. Se a prévia ainda não existe, começa a gerar em segundo plano e
+    responde 202 (a página tenta de novo). Suporta Range."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    midia = os.path.join(UPLOAD_DIR, filename)
+    if not os.path.isfile(midia):
+        raise HTTPException(404, "O arquivo original foi apagado.")
+    caminho = _edicao_previa_caminho(filename)
+    if os.path.isfile(caminho):
+        return FileResponse(caminho, media_type="video/mp4")
+    from edicao import conferir as _conf
+    info = await run_in_threadpool(_conf.sondar, midia)
+    if not info.get("tem_video"):
+        import mimetypes
+        tipo = mimetypes.guess_type(midia)[0] or "application/octet-stream"
+        return FileResponse(midia, media_type=tipo)
+    with _previa_lock:
+        em_curso = filename in _previas_em_curso
+    if not em_curso:
+        def _gerar():
+            try:
+                _edicao_gerar_previa(filename, midia)
+            except Exception as e:  # noqa: BLE001
+                print(f"[edicao] prévia de {filename} não saiu: {e}")
+        threading.Thread(target=_gerar, daemon=True, name="previa").start()
+    return JSONResponse({"gerando": True}, status_code=202)
+
+
+@app.get("/api/edicao/{filename}/onda")
+async def api_edicao_onda(filename: str, request: Request, pontos: int = 2000):
+    """Forma de onda para a linha do tempo (pico em dB por fatia)."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    import numpy as _np
+    from edicao import preparar as _prep, previa as _prev
+    pontos = max(10, min(int(pontos), 20000))
+    base = _result_base(filename)
+    _pal, cam_vol = _prep.caminhos(os.path.join(RESULTS_DIR, base), base)
+    try:
+        vol = _np.load(cam_vol)
+    except (OSError, ValueError):
+        raise HTTPException(409, "Prepare o arquivo para edição primeiro.")
+    return {"passo": round(len(vol) * 0.01 / pontos, 4),
+            "duracao": round(len(vol) * 0.01, 3),
+            "db": _prev.onda(vol, pontos)}
+
+
+@app.get("/api/edicao/{filename}/plano")
+async def api_edicao_plano(filename: str, request: Request, corte: int | None = None):
+    """O último plano de cortes calculado e o estado da edição (?corte=N: de um
+    corte viral)."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    _edicao_corte(filename, corte)
+    plano = _edicao_ler_json(_edicao_caminho(filename, "plano", corte))
+    if plano is None:
+        raise HTTPException(404, "Ainda não há plano de cortes para este arquivo.")
+    estado = {k: v for k, v in _edicao_estado(filename, corte).items() if k != "ia_decisoes"}
+    return {"estado": estado, "plano": plano}
+
+
+@app.post("/api/edicao/{filename}/plano")
+async def api_edicao_plano_calcular(filename: str, request: Request, corte: int | None = None):
+    """Calcula o plano de cortes. O corpo (JSON, opcional) atualiza o estado:
+    perfil, ia, apagadas, sugestoes_aceitas, sugestoes_recusadas,
+    decisoes_pausa, sem_cortes_de. A IA só roda para o administrador."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    try:
+        corpo = await request.json() if int(request.headers.get("content-length") or 0) else {}
+    except ValueError:
+        raise HTTPException(400, "Corpo JSON inválido")
+    if not isinstance(corpo, dict):
+        raise HTTPException(400, "Corpo JSON inválido")
+    novo = _edicao_validar_estado(corpo)
+    admin = _is_admin(request)
+    _edicao_corte(filename, corte)          # 404 rápido se o corte não existe
+
+    def _fazer():
+        # Um cálculo por arquivo de cada vez: dois cliques seguidos não podem
+        # terminar fora de ordem e o mais velho sobrescrever o mais novo.
+        from edicao import preparar as _prep
+        with _edicao_lock_de(filename):
+            # lido de novo sob a trava: uma nova sugestão pode ter trocado os cortes
+            info_corte = _edicao_corte(filename, corte)
+            estado = _edicao_estado(filename, corte)
+            estado.update(novo)
+            usar_ia = bool(estado.get("ia")) and admin
+            plano = _edicao_calcular(filename, estado, usar_ia, "admin" if admin else "publico",
+                                     corte=info_corte)
+            _prep._grava_json(_edicao_caminho(filename, "edicao", corte),
+                              {**estado, "palavras_criado": plano.get("palavras_criado"),
+                               "atualizado": datetime.datetime.now().isoformat(timespec="seconds")})
+            _prep._grava_json(_edicao_caminho(filename, "plano", corte), plano)
+            return estado, plano
+    estado, plano = await run_in_threadpool(_fazer)
+    estado = {k: v for k, v in estado.items() if k != "ia_decisoes"}
+    return {"estado": estado, "plano": plano}
+
+
+def _edicao_saida_dir(filename: str) -> str:
+    d = os.path.join(EDICAO_DIR, _result_base(filename))
+    if os.path.commonpath([os.path.realpath(d), os.path.realpath(EDICAO_DIR)]) != os.path.realpath(EDICAO_DIR):
+        raise HTTPException(400, "Filename inválido")
+    return d
+
+
+def _edicao_rotulo_corte(c: dict | None) -> str:
+    if not c:
+        return ""
+    # o nome seguro tira espaço das pontas: o " - " vai por fora
+    return " - " + _nome_seguro_arquivo(f"corte {c['id']} - {c.get('titulo', '')}"[:70]).rstrip(" .")
+
+
+def _edicao_exportar_rodar(filename: str, formatos: list, itens) -> None:
+    """Exporta um ou vários planos (o vídeo inteiro ou cortes virais), em fila.
+    `itens`: [(plano, rotulo)] ou um plano só (compatibilidade)."""
+    if isinstance(itens, dict):
+        itens = [(itens, "")]
+    n = max(1, len(itens))
+    feitos_todos, problemas_todos = [], []
+    for k, (plano, rotulo) in enumerate(itens):
+        r = _edicao_exportar_um(filename, formatos, plano, rotulo, k, n)
+        feitos_todos += r["feitos"]
+        problemas_todos += r["problemas"]
+        if r["estado"] != "pronto":
+            with _edicao_lock:
+                j = _edicao_export_jobs.get(filename)
+                if j is not None:
+                    j.update(estado=r["estado"], arquivos=feitos_todos,
+                             **({"erro": r["erro"]} if r.get("erro") else {}))
+            return
+    with _edicao_lock:
+        j = _edicao_export_jobs.get(filename)
+        if j is not None:
+            j.update(estado="pronto", progresso=1.0, etapa="Pronto", arquivos=feitos_todos,
+                     problemas=problemas_todos)
+
+
+def _edicao_exportar_um(filename: str, formatos: list, plano: dict, rotulo: str,
+                        k: int = 0, n: int = 1) -> dict:
+    from fractions import Fraction
+    from edicao import conferir as _conf, exportar as _exp, preparar as _prep
+    midia = os.path.join(UPLOAD_DIR, filename)
+    base = _result_base(filename)
+    feitos, problemas = [], []
+    prefixo = f"Corte {k + 1} de {n}: " if n > 1 else ""
+
+    def _job(**kw):
+        if "etapa" in kw:
+            kw["etapa"] = prefixo + kw["etapa"]
+        with _edicao_lock:
+            j = _edicao_export_jobs.get(filename)
+            if j is not None:
+                j.update(kw)
+
+    def _cancelar():
+        return bool((_edicao_export_jobs.get(filename) or {}).get("cancelar"))
+    try:
+        nome = _original_name_for(filename) or base
+        seguro = _nome_seguro_arquivo(nome) + rotulo
+        pasta = _edicao_saida_dir(filename)
+        os.makedirs(pasta, exist_ok=True)
+        fps = Fraction(*plano["fps"])
+        quadros = plano["quadros"]
+        dados = _prep.ler(os.path.join(RESULTS_DIR, base), base) or {}
+        if plano.get("palavras_criado") and dados.get("criado") != plano.get("palavras_criado"):
+            raise ValueError("as palavras mudaram depois do plano: calcule o plano de novo")
+        textos = {
+            "srt": lambda: _exp.legenda(dados.get("palavras") or [], quadros, fps, "srt"),
+            "vtt": lambda: _exp.legenda(dados.get("palavras") or [], quadros, fps, "vtt"),
+            "edl": lambda: _exp.edl(quadros, fps, os.path.basename(filename), titulo=seguro[:60]),
+            "fcpxml": lambda: _exp.fcpxml(quadros, fps, midia, seguro, plano.get("largura") or 1920,
+                                          plano.get("altura") or 1080, plano["duracao_original"],
+                                          tem_audio=bool(plano.get("tem_audio", True)),
+                                          tem_video=bool(plano.get("tem_video", True))),
+        }
+        for fmt in [f for f in formatos if f in textos]:
+            _job(etapa=f"Gerando {fmt.upper()}")
+            destino = os.path.join(pasta, f"{seguro} - editado.{fmt}")
+            with open(destino, "w", encoding="utf-8") as fh:
+                fh.write(textos[fmt]())
+            feitos.append(os.path.basename(destino))
+        videos = [(f, alt) for f, alt in (("mp4", None), ("whatsapp", 1080)) if f in formatos]
+        for i, (fmt, alt) in enumerate(videos):
+            sufixo = " - editado" if fmt == "mp4" else " - editado (WhatsApp)"
+            destino = os.path.join(pasta, f"{seguro}{sufixo}.mp4")
+            _job(etapa="Renderizando o vídeo" + (" para WhatsApp" if fmt == "whatsapp" else ""))
+
+            def _prog(frac, i=i):
+                _job(progresso=round((k + (i + frac) / max(1, len(videos))) / n, 3))
+            with _compress_sem:
+                res = _exp.render(midia, quadros, fps, destino, fade=plano.get("fade", 0.012),
+                                  altura_max=alt, progresso=_prog, cancelar=_cancelar,
+                                  cfr=bool(plano.get("vfr")),
+                                  tem_video=None if plano.get("tem_video") else False,
+                                  tamanho_max_mb=25 if fmt == "whatsapp" else None)
+            feitos.append(os.path.basename(res["saida"]))
+            for p in _conf.conferir_saida(res["saida"], plano["duracao_editada"], fps):
+                problemas.append({**p, "arquivo": os.path.basename(res["saida"])})
+        return {"estado": "pronto", "feitos": feitos, "problemas": problemas}
+    except _exp.Cancelado:
+        _job(etapa="Cancelado")
+        return {"estado": "cancelado", "feitos": feitos, "problemas": problemas}
+    except Exception as e:  # noqa: BLE001
+        print(f"[edicao] erro ao exportar {filename}: {e}")
+        return {"estado": "erro", "feitos": feitos, "problemas": problemas,
+                "erro": "Não deu para exportar. Veja o log do servidor."}
+
+
+@app.post("/api/edicao/{filename}/exportar")
+async def api_edicao_exportar(filename: str, request: Request, corte: int | None = None):
+    """Exporta o último plano. Corpo JSON: {"formatos": ["mp4", "whatsapp",
+    "srt", "vtt", "edl", "fcpxml"]}. Roda em segundo plano (o vídeo usa a fila
+    de compressão); acompanhe por GET na mesma rota."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    try:
+        corpo = await request.json() if int(request.headers.get("content-length") or 0) else {}
+    except ValueError:
+        raise HTTPException(400, "Corpo JSON inválido")
+    formatos = (corpo or {}).get("formatos") or ["mp4", "srt"]
+    if not isinstance(formatos, list) or not set(formatos) <= _EDICAO_FORMATOS:
+        raise HTTPException(400, "formatos aceita: " + ", ".join(sorted(_EDICAO_FORMATOS)))
+    info_corte = _edicao_corte(filename, corte)
+    plano = _edicao_ler_json(_edicao_caminho(filename, "plano", corte))
+    if not plano:
+        raise HTTPException(409, "Calcule o plano de cortes antes de exportar.")
+    return _edicao_iniciar_exportacao(filename, formatos, [(plano, _edicao_rotulo_corte(info_corte))])
+
+
+def _edicao_iniciar_exportacao(filename: str, formatos: list, itens: list) -> dict:
+    if not os.path.isfile(os.path.join(UPLOAD_DIR, filename)):
+        raise HTTPException(409, "O arquivo original foi apagado.")
+    with _edicao_lock:
+        if (_edicao_export_jobs.get(filename) or {}).get("estado") == "exportando":
+            return dict(_edicao_export_jobs[filename])
+        _edicao_export_jobs[filename] = {"estado": "exportando", "progresso": 0.0,
+                                         "etapa": "Na fila", "formatos": formatos}
+    threading.Thread(target=_edicao_exportar_rodar, args=(filename, formatos, itens),
+                     daemon=True, name=f"exportar-{_result_base(filename)[:20]}").start()
+    return dict(_edicao_export_jobs[filename])
+
+
+# ── Editor nativo · Parte E: cortes virais ─────────────────────
+@app.get("/api/edicao/{filename}/cortes")
+async def api_edicao_cortes(filename: str, request: Request):
+    """Os cortes virais sugeridos para este arquivo (vazio se ainda não pediu)."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    return _edicao_cortes(filename)
+
+
+@app.post("/api/edicao/{filename}/cortes")
+async def api_edicao_cortes_sugerir(filename: str, request: Request):
+    """Pede ao Claude os cortes virais (skills de decupagem). Só o administrador
+    (custa IA). Corpo JSON opcional: {"quantidade": 1–12, "contexto": "..."}.
+    Substitui os cortes anteriores (e as edições deles)."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    if not _is_admin(request):
+        raise HTTPException(403, "Sugerir cortes com IA é feito pelo administrador.")
+    try:
+        corpo = await request.json() if int(request.headers.get("content-length") or 0) else {}
+    except ValueError:
+        raise HTTPException(400, "Corpo JSON inválido")
+    corpo = corpo if isinstance(corpo, dict) else {}
+    try:
+        quantidade = max(1, min(int(corpo.get("quantidade") or 5), 12))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "quantidade deve ser um número de 1 a 12")
+    contexto = str(corpo.get("contexto") or "")[:2000]
+    from edicao import decupagem as _dec, preparar as _prep
+    base = _result_base(filename)
+    dados = _prep.ler(os.path.join(RESULTS_DIR, base), base)
+    if not dados:
+        raise HTTPException(409, "Prepare o arquivo para edição primeiro.")
+
+    anteriores = _edicao_cortes(filename)
+    proximo = max([int(anteriores.get("proximo_id") or 1)]
+                  + [int(c.get("id", 0)) + 1 for c in anteriores.get("cortes") or []])
+
+    def _fazer():
+        return _dec.sugerir(dados["palavras"], quantidade=quantidade, contexto=contexto,
+                            titulo=_original_name_for(filename) or base, usuario="admin",
+                            primeiro_id=proximo)
+    try:
+        res = await run_in_threadpool(_fazer)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    except Exception as e:  # noqa: BLE001 — erro do provedor vira mensagem
+        print(f"[edicao] cortes virais de {filename}: {e}")
+        raise HTTPException(502, "A IA não conseguiu analisar agora. Tente de novo em instantes.")
+    with _edicao_lock_de(filename):
+        pasta = os.path.join(RESULTS_DIR, base)
+        for nome in os.listdir(pasta) if os.path.isdir(pasta) else []:
+            if re.match(re.escape(base) + r"_(edicao|plano)_c\d+\.json$", nome):
+                os.remove(os.path.join(pasta, nome))
+        salvo = {**res, "palavras_criado": dados.get("criado"),
+                 "proximo_id": proximo + len(res["cortes"]),
+                 "criado": datetime.datetime.now().isoformat(timespec="seconds"),
+                 "quantidade": quantidade, "contexto": contexto}
+        _prep._grava_json(_edicao_caminho(filename, "cortes"), salvo)
+    return salvo
+
+
+@app.delete("/api/edicao/{filename}/cortes/{corte}")
+async def api_edicao_corte_descartar(filename: str, corte: int, request: Request):
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    if not _is_admin(request):
+        raise HTTPException(403, "Descartar cortes é feito pelo administrador.")
+    from edicao import preparar as _prep
+    with _edicao_lock_de(filename):
+        dados = _edicao_cortes(filename)
+        antes = len(dados.get("cortes") or [])
+        dados["cortes"] = [c for c in dados.get("cortes") or [] if c.get("id") != int(corte)]
+        if len(dados["cortes"]) == antes:
+            raise HTTPException(404, "Este corte não existe mais.")
+        _prep._grava_json(_edicao_caminho(filename, "cortes"), dados)
+        for suf in ("edicao", "plano"):
+            try:
+                os.remove(_edicao_caminho(filename, suf, int(corte)))
+            except OSError:
+                pass
+    return dados
+
+
+@app.post("/api/edicao/{filename}/cortes/exportar")
+async def api_edicao_cortes_exportar(filename: str, request: Request):
+    """Exporta vários cortes em fila. Corpo: {"ids": [1, 2], "formatos": [...]}.
+    Corte sem plano ganha o plano padrão (perfil do pedido) antes de exportar."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    try:
+        corpo = await request.json() if int(request.headers.get("content-length") or 0) else {}
+    except ValueError:
+        raise HTTPException(400, "Corpo JSON inválido")
+    corpo = corpo if isinstance(corpo, dict) else {}
+    formatos = corpo.get("formatos") or ["mp4", "srt"]
+    if not isinstance(formatos, list) or not set(formatos) <= _EDICAO_FORMATOS:
+        raise HTTPException(400, "formatos aceita: " + ", ".join(sorted(_EDICAO_FORMATOS)))
+    ids = corpo.get("ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, int) for i in ids) or len(ids) > 20:
+        raise HTTPException(400, "ids deve ser uma lista de 1 a 20 cortes")
+    ids = list(dict.fromkeys(ids))
+    with _edicao_lock:
+        if (_edicao_export_jobs.get(filename) or {}).get("estado") == "exportando":
+            return dict(_edicao_export_jobs[filename])
+    for i in ids:
+        _edicao_corte(filename, i)
+    admin = _is_admin(request)
+    from edicao import preparar as _prep
+
+    def _planos():
+        itens = []
+        for i in ids:
+            with _edicao_lock_de(filename):
+                c = _edicao_corte(filename, i)
+                plano = _edicao_ler_json(_edicao_caminho(filename, "plano", c["id"]))
+                if not plano:
+                    estado = _edicao_estado(filename, c["id"])
+                    plano = _edicao_calcular(filename, estado, bool(estado.get("ia")) and admin,
+                                             "admin" if admin else "publico", corte=c)
+                    _prep._grava_json(_edicao_caminho(filename, "plano", c["id"]), plano)
+            itens.append((plano, _edicao_rotulo_corte(c)))
+        return itens
+    itens = await run_in_threadpool(_planos)
+    return _edicao_iniciar_exportacao(filename, formatos, itens)
+
+
+@app.get("/api/edicao/{filename}/exportar")
+async def api_edicao_exportar_status(filename: str, request: Request):
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    with _edicao_lock:
+        job = dict(_edicao_export_jobs.get(filename) or {"estado": "parado"})
+    pasta = _edicao_saida_dir(filename)
+    job["disponiveis"] = sorted(n for n in (os.listdir(pasta) if os.path.isdir(pasta) else [])
+                                if not n.startswith("."))
+    return job
+
+
+@app.post("/api/edicao/{filename}/exportar/cancelar")
+async def api_edicao_exportar_cancelar(filename: str, request: Request):
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    with _edicao_lock:
+        j = _edicao_export_jobs.get(filename)
+        if j and j.get("estado") == "exportando":
+            j["cancelar"] = True
+    return {"ok": True}
+
+
+@app.get("/api/edicao/{filename}/arquivo/{nome}")
+async def api_edicao_arquivo(filename: str, nome: str, request: Request):
+    """Baixa um arquivo exportado (só os desta edição)."""
+    filename = _safe_filename(filename)
+    _require_file_access(filename, request)
+    nome = _safe_filename(nome)
+    pasta = _edicao_saida_dir(filename)
+    caminho = os.path.join(pasta, nome)
+    if os.path.commonpath([os.path.realpath(caminho), os.path.realpath(pasta)]) != os.path.realpath(pasta) \
+            or not os.path.isfile(caminho):
+        raise HTTPException(404, "Arquivo não encontrado")
+    return FileResponse(caminho, filename=nome)
+
+
 def _home_redirect_for(query_params, role) -> str:
     """Destino do GET / (compatibilidade com links e favoritos do SPA antigo):
     ?aba=<tab> vai para a rota que substituiu a aba; ?vis=public (admin) vai para
@@ -2329,6 +3291,14 @@ for _pid, (_rota, _t, _a, _s) in _PAGES.items():
 # Sub-rotas que servem a mesma página: o JS lê location.pathname.
 _registrar_pagina("carrosseis", "/carrosseis/novo")
 _registrar_pagina("admin-ia", "/admin/ia/uso")
+
+
+@app.get("/editor/{filename}", response_class=HTMLResponse)
+async def pagina_editor_arquivo(filename: str, request: Request):
+    """O editor de um arquivo: a mesma página /editor; o JS lê o nome da URL.
+    O acesso ao arquivo é conferido pelas rotas /api/edicao/... que a página chama."""
+    _safe_filename(filename)
+    return _render_page("editor", _role_of(request))
 
 
 @app.get("/carrosseis/{cid}", response_class=HTMLResponse)
@@ -2374,6 +3344,9 @@ async def api_history(request: Request):
     for h in history:
         entry = dict(h)
         entry["has_original"] = entry.get("file") in on_disk
+        if isinstance(entry.get("edicao"), dict):
+            # Selo da lista: preparando / pronto para editar / erro.
+            entry["edicao_estado"] = _edicao_estado_leve(entry.get("file") or "")
         url = media_url_map.get(entry.get("file"))
         if url:
             entry["url"] = url
@@ -3507,8 +4480,8 @@ def _audit_old_media(min_age_days: float = 7.0) -> dict:
         # Nunca listar arquivo em uso. `queued_at` é PRESERVADO num retry, então
         # um arquivo antigo re-enfileirado hoje continua parecendo velho aqui —
         # e a faxina apagava o original no meio do model.transcribe().
-        if entry.get("status") in _ACTIVE_STATES or _active_task_for(filename):
-            continue
+        if entry.get("status") in _ACTIVE_STATES or _em_uso_ou_edicao(filename):
+            continue          # em uso agora, ou em edição (o editor precisa do original)
         # Prefer queued_at (when first ingested); fall back to file mtime.
         ts = entry.get("queued_at") or os.path.getmtime(path)
         age = now - ts
@@ -3560,7 +4533,7 @@ async def api_media_cleanup(request: Request, files: str = Form(...)):
     for filename in requested:
         # Segunda linha de defesa (a primeira é _audit_old_media não listar):
         # a exclusão em lote da Biblioteca chega aqui direto, sem passar por lá.
-        if _active_task_for(filename):
+        if _em_uso_ou_edicao(filename):
             skipped_active.append(filename)
             continue
         path = os.path.join(UPLOAD_DIR, filename)
@@ -3599,8 +4572,12 @@ async def api_transcribe(
     task:            str        = Form("transcribe"),
     filter_fillers:  str        = Form("false"),
     folder:          str        = Form(""),
+    objetivo:        str        = Form("transcrever"),   # transcrever | editar
+    perfil_edicao:   str        = Form("adin"),
+    pausas_ia:       str        = Form("true"),
 ):
     _validate_transcribe_params(model, task)
+    edicao = _edicao_do_form(objetivo, perfil_edicao, pausas_ia, task)
     original_name = file.filename or f"audio_{uuid.uuid4().hex[:8]}.mp3"
     task_id  = str(uuid.uuid4())
     # O nome de exibição (original_name) é preservado como veio. Já o nome que vai
@@ -3646,7 +4623,8 @@ async def api_transcribe(
 
     # Register immediately in history so it survives refresh
     _save_to_history(filename, {}, model, status="queued", task_id=task_id, original_name=_result_base(original_name),
-                     folder=folder, source="upload", task_type=task, filter_fillers=(filter_fillers == "true"))
+                     folder=folder, source="upload", task_type=task, filter_fillers=(filter_fillers == "true"),
+                     edicao=edicao)
     _save_media(filename, original_name, is_transcribed=True, status="queued")
 
     t = threading.Thread(
@@ -3665,7 +4643,10 @@ async def api_transcribe_existing(request: Request,
                                   language: str = Form("pt"),
                                   task: str = Form("transcribe"),
                                   filter_fillers: str = Form("false"),
-                                  folder: str = Form("")):
+                                  folder: str = Form(""),
+                                  objetivo: str = Form("transcrever"),
+                                  perfil_edicao: str = Form("adin"),
+                                  pausas_ia: str = Form("true")):
     """Transcreve arquivos que JÁ estão no disco (Biblioteca de Mídia).
 
     Diferente de /api/transcribe (que recebe um upload) e de /api/retry (que
@@ -3676,6 +4657,10 @@ async def api_transcribe_existing(request: Request,
     `files` vem separado por \\n — nome de arquivo pode conter vírgula.
     """
     _validate_transcribe_params(model, task)
+    edicao = _edicao_do_form(objetivo, perfil_edicao, pausas_ia, task)
+    if edicao is None and isinstance(objetivo, str) and objetivo.strip().lower() == "transcrever" \
+            and "objetivo" in (await request.form() if request is not None else {}):
+        edicao = False   # escolheu "Só a transcrição" de novo: tira um pedido antigo
     folder = _validate_folder_name(folder) if folder else ""
     _ensure_folder_tree(folder)
 
@@ -3711,7 +4696,7 @@ async def api_transcribe_existing(request: Request,
         _save_to_history(filename, {}, model, status="queued", task_id=task_id,
                          original_name=_result_base(nome_exibicao), folder=folder,
                          source="library", task_type=task,
-                         filter_fillers=(filter_fillers == "true"))
+                         filter_fillers=(filter_fillers == "true"), edicao=edicao)
         _save_media(filename, nome_exibicao, is_transcribed=True, status="queued")
         threading.Thread(
             target=_run_transcription,
@@ -4121,9 +5106,21 @@ async def api_delete(filename: str, request: Request, scope: str = "both"):
             raise HTTPException(400, "Filename inválido")
         if os.path.isdir(d):
             shutil.rmtree(d)
+        # Os vídeos exportados do editor vão junto com a transcrição.
+        with _edicao_lock:
+            _edicao_export_jobs.pop(filename, None)
+            _edicao_jobs.pop(filename, None)
+        ed = os.path.join(EDICAO_DIR, base)
+        if os.path.isdir(ed) and os.path.commonpath(
+                [os.path.realpath(ed), os.path.realpath(EDICAO_DIR)]) == os.path.realpath(EDICAO_DIR):
+            shutil.rmtree(ed, ignore_errors=True)
 
     if scope in ("both", "media"):
         upload_path = os.path.join(UPLOAD_DIR, filename)
+        try:   # a prévia do editor é cópia do original: some junto
+            os.remove(_edicao_previa_caminho(filename))
+        except (OSError, HTTPException):
+            pass
         if os.path.commonpath([os.path.realpath(upload_path), os.path.realpath(UPLOAD_DIR)]) == os.path.realpath(UPLOAD_DIR):
             if os.path.exists(upload_path):
                 try: os.remove(upload_path)
@@ -4244,7 +5241,7 @@ def _run_gdrive_download_only(task_id, url, existing_filename=None, visibility=V
                   name="Erro no Download", error=str(e), filename=state["filename"])
 
 def _kickoff_gdrive_transcription(url, model, language, task, filter_fillers, folder,
-                                  existing_filename=None, visibility=VIS_PRIVATE):
+                                  existing_filename=None, visibility=VIS_PRIVATE, edicao=None):
     task_id = str(uuid.uuid4())
     stem = os.path.splitext(existing_filename)[0] if existing_filename else f"{task_id[:8]}_gdrive"
     state = {"filename": existing_filename or (stem + ".mp4")}
@@ -4258,7 +5255,7 @@ def _kickoff_gdrive_transcription(url, model, language, task, filter_fillers, fo
         state["filename"] = fn
         _mark_pending_visibility(fn, visibility)
         _save_to_history(fn, {}, model, status="queued", task_id=task_id, original_name=title or fn,
-                         folder=folder, source="url", task_type=task, filter_fillers=filter_fillers)
+                         folder=folder, source="url", task_type=task, filter_fillers=filter_fillers, edicao=edicao)
         _save_media(fn, f"{title}{os.path.splitext(fn)[1]}", url=url, is_transcribed=True, status="queued", force_name=True)
         _set_task(task_id, filename=fn)
 
@@ -4286,7 +5283,7 @@ def _kickoff_gdrive_transcription(url, model, language, task, filter_fillers, fo
             _cleanup_task_files(os.path.splitext(state["filename"])[0])
             _save_to_history(state["filename"], {}, model, status="error",
                              error=f"Erro ao baixar do Google Drive: {e}", task_id=task_id,
-                             folder=folder, source="url", task_type=task, filter_fillers=filter_fillers)
+                             folder=folder, source="url", task_type=task, filter_fillers=filter_fillers, edicao=edicao)
             _save_media(state["filename"], "Erro no Download", url=url, is_transcribed=True, status="error")
             _set_task(task_id, status="error", progress=0, phase="error",
                       name="Erro no Download", error=str(e), filename=state["filename"])
@@ -4466,12 +5463,12 @@ def _run_social_download_only(task_id, url, media_type, existing_filename=None,
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 def _kickoff_social_transcription(url, model, language, task, filter_fillers, folder,
-                                  existing_filename=None, visibility=VIS_PRIVATE):
+                                  existing_filename=None, visibility=VIS_PRIVATE, edicao=None):
     task_id = str(uuid.uuid4())
     fn = existing_filename or f"{task_id[:8]}_social.mp4"   # vídeo é sempre mesclado p/ mp4
     _mark_pending_visibility(fn, visibility)
     _save_to_history(fn, {}, model, status="queued", task_id=task_id, original_name=_result_base(fn),
-                     folder=folder, source="url", task_type=task, filter_fillers=filter_fillers)
+                     folder=folder, source="url", task_type=task, filter_fillers=filter_fillers, edicao=edicao)
     _save_media(fn, "Obtendo mídia…", url=url, is_transcribed=True, status="queued")
     _set_task(task_id, status="processing", progress=0, phase="download", phase_progress=0,
               name="Baixando da rede social…", filename=fn)
@@ -4491,13 +5488,13 @@ def _kickoff_social_transcription(url, model, language, task, filter_fillers, fo
             os.replace(src, final)   # força o nome .mp4 esperado pela entrada
             title = res.get("title") or os.path.splitext(fn)[0]
             _save_to_history(fn, {}, model, status="queued", task_id=task_id, original_name=title,
-                             folder=folder, source="url", task_type=task, filter_fillers=filter_fillers)
+                             folder=folder, source="url", task_type=task, filter_fillers=filter_fillers, edicao=edicao)
             _save_media(fn, f"{title}.mp4", url=url, is_transcribed=True, status="queued", force_name=True)
         except Exception as e:
             _cleanup_task_files(os.path.splitext(fn)[0])
             _save_to_history(fn, {}, model, status="error",
                              error=f"Erro ao baixar da rede social: {e}", task_id=task_id,
-                             folder=folder, source="url", task_type=task, filter_fillers=filter_fillers)
+                             folder=folder, source="url", task_type=task, filter_fillers=filter_fillers, edicao=edicao)
             _save_media(fn, "Erro no Download", url=url, is_transcribed=True, status="error")
             _set_task(task_id, status="error", progress=0, phase="error",
                       name="Erro no Download", error=str(e), filename=fn)
@@ -4512,18 +5509,29 @@ def _kickoff_social_transcription(url, model, language, task, filter_fillers, fo
 def _kickoff_url_transcription(url: str, model: str, language: str, task: str,
                                 filter_fillers: bool, folder: str,
                                 existing_filename: str | None = None,
-                                visibility: str = VIS_PRIVATE) -> dict:
+                                visibility: str = VIS_PRIVATE,
+                                edicao: dict | None = None) -> dict:
     # Google Drive: caminho dedicado (o yt-dlp não é confiável aqui).
     if gdrive.is_gdrive_url(url):
         return _kickoff_gdrive_transcription(url, model, language, task, filter_fillers, folder,
-                                             existing_filename=existing_filename, visibility=visibility)
+                                             existing_filename=existing_filename, visibility=visibility,
+                                             edicao=edicao)
     # Redes sociais (IG/TikTok/FB/X): yt-dlp com plano B no navegador logado.
     if _is_social_dl_url(url):
         return _kickoff_social_transcription(url, model, language, task, filter_fillers, folder,
-                                             existing_filename=existing_filename, visibility=visibility)
+                                             existing_filename=existing_filename, visibility=visibility,
+                                             edicao=edicao)
     task_id = str(uuid.uuid4())
     safe_name = re.sub(r'[^\w.-]', '_', url.split('/')[-1] or 'video')[:50] or 'video'
-    original_name = f"{safe_name}.mp3"
+    # Para editar o vídeo é preciso o VÍDEO: o fluxo normal baixa só o áudio.
+    # Num retry (existing_filename) o tipo fica o do nome já registrado: um item
+    # que nasceu .mp3 continua áudio (editar o áudio também funciona), senão o
+    # vídeo chegaria com um nome que não é o rastreado.
+    if existing_filename:
+        ext_saida = ".mp4" if existing_filename.lower().endswith(".mp4") else ".mp3"
+    else:
+        ext_saida = ".mp4" if edicao else ".mp3"
+    original_name = f"{safe_name}{ext_saida}"
     # Retry: reaproveita o MESMO filename — atualiza o item já existente em
     # history.json/media.json em vez de criar um novo (só um envio novo gera
     # um filename fresco a partir do task_id).
@@ -4551,13 +5559,24 @@ def _kickoff_url_transcription(url: str, model: str, language: str, task: str,
             except (ValueError, TypeError):
                 pass  # malformed progress string — skip this update
 
-    ydl_opts = _build_ydl_opts(url, _hook_main, base={
-        'format': 'bestaudio/best',
-        'outtmpl': upload_path.replace('.mp3', '.%(ext)s'),
-        'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3'}],
-    })
+    if ext_saida == ".mp4":
+        ydl_base = {
+            'format': 'bv*[height<=2160]+ba/b',
+            'merge_output_format': 'mp4',
+            'outtmpl': upload_path[:-len(ext_saida)] + '.%(ext)s',
+            # Quando o site entrega um arquivo único (webm/mkv), não há mescla e o
+            # merge_output_format não vale: o remux garante o .mp4 rastreado.
+            'postprocessors': [{'key': 'FFmpegVideoRemuxer', 'preferedformat': 'mp4'}],
+        }
+    else:
+        ydl_base = {
+            'format': 'bestaudio/best',
+            'outtmpl': upload_path.replace('.mp3', '.%(ext)s'),
+            'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3'}],
+        }
+    ydl_opts = _build_ydl_opts(url, _hook_main, base=ydl_base)
     _save_to_history(filename, {}, model, status="queued", task_id=task_id, original_name=_result_base(original_name),
-                     folder=folder, source="url", task_type=task, filter_fillers=filter_fillers)
+                     folder=folder, source="url", task_type=task, filter_fillers=filter_fillers, edicao=edicao)
     _save_media(filename, original_name, url=url, is_transcribed=True, status="queued")
 
     def _run_download_and_transcribe():
@@ -4571,8 +5590,8 @@ def _kickoff_url_transcription(url: str, model: str, language: str, task: str,
             if title:
                 _save_to_history(filename, {}, model, status="queued",
                                  task_id=task_id, original_name=title,
-                                 folder=folder, source="url", task_type=task, filter_fillers=filter_fillers)
-                _save_media(filename, f"{title}.mp3", url=url,
+                                 folder=folder, source="url", task_type=task, filter_fillers=filter_fillers, edicao=edicao)
+                _save_media(filename, f"{title}{ext_saida}", url=url,
                             is_transcribed=True, status="queued", force_name=True)
         except _UserCancelled:
             _cleanup_task_files(os.path.splitext(filename)[0])   # drop partial/.part downloads (finding #5)
@@ -4622,18 +5641,23 @@ async def api_transcribe_url(
     task: str = Form("transcribe"),
     filter_fillers: str = Form("false"),
     folder: str = Form(""),
+    objetivo: str = Form("transcrever"),
+    perfil_edicao: str = Form("adin"),
+    pausas_ia: str = Form("true"),
 ):
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado. Execute: pip install yt-dlp")
 
     url = _validate_media_url(url)   # SSRF + scheme guard (finding #10)
+    edicao = _edicao_do_form(objetivo, perfil_edicao, pausas_ia, task)
     _assert_task_capacity(1)
     folder = _validate_folder_name(folder) if folder else ""
     _ensure_folder_tree(folder)
 
     return _kickoff_url_transcription(url, model, language, task,
                                        filter_fillers == "true", folder,
-                                       visibility=_visibility_for_new(request))
+                                       visibility=_visibility_for_new(request),
+                                       edicao=edicao)
 
 
 # Batch dispatch — accepts a newline / comma separated list of URLs and fires
@@ -4653,8 +5677,12 @@ async def api_transcribe_batch(
     transcribe:     str  = Form("true"),   # NEW: "false" = download-only
     media_type:     str  = Form("auto"),  # NEW: used when transcribe=false
     quality:        str  = Form("best"),   # NEW: used when transcribe=false
+    objetivo:       str  = Form("transcrever"),
+    perfil_edicao:  str  = Form("adin"),
+    pausas_ia:      str  = Form("true"),
 ):
     media_type = _validate_media_type(media_type)
+    edicao = _edicao_do_form(objetivo, perfil_edicao, pausas_ia, task) if transcribe == "true" else None
     quality = _validate_quality(quality)
     if not YT_DLP_OK:
         raise HTTPException(400, "yt-dlp não instalado. Execute: pip install yt-dlp")
@@ -4708,7 +5736,7 @@ async def api_transcribe_batch(
                 raise ValueError("URL recusada")
             if do_transcribe:
                 res = _kickoff_url_transcription(u, model, language, task, do_filter, folder,
-                                                 visibility=new_vis)
+                                                 visibility=new_vis, edicao=edicao)
             else:
                 res = _kickoff_download_only(u, media_type, quality, visibility=new_vis)
             task_ids.append(res["task_id"])
@@ -4790,7 +5818,8 @@ def _retry_item_core(filename: str) -> dict:
                 raise HTTPException(400, "Não foi possível encontrar a URL original deste item.")
             url = _validate_media_url(url)
             res = _kickoff_url_transcription(url, model, lang, task_type, filter_fillers, folder,
-                                             existing_filename=filename)
+                                             existing_filename=filename,
+                                             edicao=hist_entry.get("edicao"))
             return {"kind": "transcribe", "task_id": res["task_id"]}
 
         # source == "upload" e o arquivo já não existe mais — não tem como
@@ -9493,6 +10522,10 @@ class V1UrlIn(BaseModel):
     task: str = "transcribe"
     folder: str = ""
     filter_fillers: bool = False
+    # Editor de vídeo: baixa o vídeo (não só o áudio) e já prepara para edição.
+    edit: bool = False
+    edit_profile: str = "adin"
+    edit_ai: bool = True
     webhook_url: "str | None" = None
     webhook_include_text: "bool | None" = None
     metadata: "dict | None" = None
@@ -9762,6 +10795,9 @@ async def v1_create_transcription(
     task: str = Form("transcribe"),
     folder: str = Form(""),
     filter_fillers: bool = Form(False),
+    edit: bool = Form(False),
+    edit_profile: str = Form("adin"),
+    edit_ai: bool = Form(True),
     webhook_url: "str | None" = Form(None),
     webhook_include_text: "bool | None" = Form(None),
     metadata: "str | None" = Form(None),
@@ -9779,7 +10815,8 @@ async def v1_create_transcription(
     wh_url, wh_inc = _v1_webhook_plan(webhook_url, webhook_include_text)
     idem_k = _v1_idem_key(request, idempotency_key)
     fp = _v1_fingerprint("upload", file.filename, getattr(file, "size", None), model, language,
-                         task, folder, filter_fillers, wh_url, wh_inc, meta)
+                         task, folder, filter_fillers, wh_url, wh_inc, meta,
+                         *(("edit", edit_profile, edit_ai) if edit else ()))
     if idem_k:
         existente = _v1_idem_begin(idem_k, fp)
         if existente:
@@ -9789,7 +10826,10 @@ async def v1_create_transcription(
         res = await api_transcribe(request, BackgroundTasks(), file=file, model=model,
                                    language=language, task=task,
                                    filter_fillers="true" if filter_fillers else "false",
-                                   folder=folder)
+                                   folder=folder,
+                                   objetivo="editar" if edit else "transcrever",
+                                   perfil_edicao=edit_profile,
+                                   pausas_ia="true" if edit_ai else "false")
     except BaseException:
         _v1_idem_abort(idem_k)
         raise
@@ -9812,7 +10852,8 @@ async def v1_create_from_url(
     wh_url, wh_inc = _v1_webhook_plan(body.webhook_url, body.webhook_include_text)
     idem_k = _v1_idem_key(request, idempotency_key)
     fp = _v1_fingerprint("url", url, body.model, language, body.task, folder,
-                         body.filter_fillers, wh_url, wh_inc, meta)
+                         body.filter_fillers, wh_url, wh_inc, meta,
+                         *(("edit", body.edit_profile, body.edit_ai) if body.edit else ()))
     if idem_k:
         existente = _v1_idem_begin(idem_k, fp)
         if existente:
@@ -9820,8 +10861,11 @@ async def v1_create_from_url(
     try:
         _v1_queue_check()
         _ensure_folder_tree(folder)
+        edicao = _edicao_do_form("editar" if body.edit else "transcrever",
+                                 body.edit_profile, "true" if body.edit_ai else "false", body.task)
         res = _kickoff_url_transcription(url, body.model, language, body.task,
-                                         body.filter_fillers, folder, visibility=VIS_PRIVATE)
+                                         body.filter_fillers, folder, visibility=VIS_PRIVATE,
+                                         edicao=edicao)
     except BaseException:
         _v1_idem_abort(idem_k)
         raise
@@ -9895,7 +10939,10 @@ async def v1_get_transcription(item_id: str, request: Request):
 
 @v1_router.get("/transcriptions/{item_id}/result", responses=_V1_ERRORS,
                tags=["Transcrições"], summary="Texto, texto com tempos e SRT")
-async def v1_get_result(item_id: str, request: Request):
+async def v1_get_result(item_id: str, request: Request, include: "str | None" = None):
+    """`?include=words` acrescenta `words`: cada palavra com início e fim exatos
+    (só quando o item foi preparado para edição). Fica de fora por padrão porque
+    multiplica o tamanho da resposta."""
     file, job, task = _v1_resolve(item_id)
     item = _v1_item(file, job, task, item_id=item_id)
     if item["status"] != "done":
@@ -9903,6 +10950,17 @@ async def v1_get_result(item_id: str, request: Request):
     res = _load_result_files(file)
     if res is None:
         raise _V1HTTPError(404, "not_found", "Resultado não encontrado.")
+    pedidos = {p.strip() for p in (include or "").split(",") if p.strip()}
+    if pedidos - {"words"}:
+        raise _V1HTTPError(400, "invalid_request", "include aceita apenas: words.")
+    if "words" in pedidos:
+        from edicao import preparar as _prep
+        base = _result_base(file)
+        dados = _prep.ler(os.path.join(RESULTS_DIR, base), base)
+        res = dict(res)
+        res["words"] = [{"text": w["texto"], "start": w["ini"], "end": w["fim"],
+                         **({"doubtful": True} if w.get("duvidosa") else {})}
+                        for w in (dados or {}).get("palavras") or []] if dados else None
     return res
 
 @v1_router.get("/transcriptions/{item_id}/files/{fmt}", responses=_V1_ERRORS,

@@ -226,6 +226,10 @@ function _historyToFiles(data) {
       // que a Biblioteca mostra. Sem carregar aqui, a aba não teria como
       // oferecer o que o outro lado oferece.
       extras:         Array.isArray(h.extras) ? h.extras : [],
+      // Editor de vídeo: pedido feito no envio ({perfil, ia, encerrada?}) e o
+      // estado da preparação (preparando / pronto / erro / nao_preparado).
+      edicao:         (h.edicao && typeof h.edicao === 'object') ? h.edicao : null,
+      edicao_estado:  h.edicao_estado || null,
       _progress:      carried._progress,
       _phase:         carried._phase,
       _phaseProgress: carried._phaseProgress,
@@ -233,8 +237,22 @@ function _historyToFiles(data) {
   });
 }
 
+// Enquanto algum item está "Preparando edição", a lista se atualiza sozinha
+// (a preparação roda no servidor e leva ~3 s por minuto de áudio).
+let _edicaoTimer = null;
+function _agendarAtualizacaoEdicao(lista) {
+  if (_edicaoTimer || !(lista || []).some(f => f.edicao_estado === 'preparando')) return;
+  _edicaoTimer = setTimeout(() => {
+    _edicaoTimer = null;
+    if (typeof loadHistory === 'function') loadHistory();
+  }, 5000);
+}
+
 function _makeFingerprint(data) {
-  return data.map(h => `${h.file}|${h.status}|${h.words}|${h.duration}|${h.visibility || ''}|${h.name || ''}`).join('\n');
+  // edicao/edicao_estado: o selo "Preparando a edição" → "Pronto para editar"
+  // muda sem o status da transcrição mudar.
+  return data.map(h => `${h.file}|${h.status}|${h.words}|${h.duration}|${h.visibility || ''}|${h.name || ''}`
+    + `|${h.edicao ? (h.edicao.encerrada ? 'E' : 'A') : ''}|${h.edicao_estado || ''}`).join('\n');
 }
 
 // Estados de carga da lista: 'loading' | 'ready' | 'error'.
@@ -249,6 +267,7 @@ async function loadHistory() {
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     files = _historyToFiles(data);
+    _agendarAtualizacaoEdicao(files);
     _syncFingerprint = _makeFingerprint(data);
     _listState = 'ready';
     if (typeof renderFiles === 'function') renderFiles();
@@ -346,6 +365,7 @@ async function _autoSyncTick() {
     if (fp === _syncFingerprint) return; // nothing changed
     _syncFingerprint = fp;
     files = _historyToFiles(data);
+    _agendarAtualizacaoEdicao(files);
     if (typeof renderFiles === 'function') renderFiles();
     _renderQueueStat();
     loadStats();
@@ -1848,9 +1868,10 @@ document.addEventListener('keydown', e => {
 function openModal(tab = 'file') {
   // Reset BOTH mode-switches to the default ("transcribe") on every open so
   // the user doesn't inherit a previous session's "Apenas baixar" selection.
-  document.querySelectorAll('#overlay .mode-opt').forEach(b => {
+  document.querySelectorAll('#overlay .mode-opt[data-mode]').forEach(b => {
     b.setAttribute('aria-checked', String(b.dataset.mode === 'transcribe'));
   });
+  setObjetivo('transcrever');   // cada envio começa em "Só a transcrição"
   switchTab(tab);
   _populateFolderSelect();
   document.getElementById('overlay').classList.add('open');
@@ -1991,9 +2012,10 @@ function switchTab(tab) {
 
   const txBtn = document.getElementById('transcribe-btn');
   if (txBtn) {
-    txBtn.style.display = 'block';
+    txBtn.style.display = '';   // volta ao flex do CSS (com 'block' o ícone colava no texto)
     if (tab === 'file') {
       txBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>TRANSCREVER';
+      _ajustarObjetivo();
     }
   }
 }
@@ -2421,6 +2443,64 @@ function setModalMode(mode) {
       : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>';
     txBtn.innerHTML = icon + (labels[`${tab}|${mode}`] || 'TRANSCREVER');
   }
+  _ajustarObjetivo();
+}
+
+// ── "O que você quer?" — só transcrição ou transcrição + editor de vídeo ──
+function _objetivoAtual() {
+  return document.querySelector('#overlay .objetivo-switch .mode-opt[aria-checked="true"]')
+    ?.dataset.objetivo || 'transcrever';
+}
+
+function setObjetivo(objetivo) {
+  document.querySelectorAll('#overlay .objetivo-switch .mode-opt').forEach(b => {
+    const on = b.dataset.objetivo === objetivo;
+    b.setAttribute('aria-checked', String(on));
+    b.tabIndex = on ? 0 : -1;          // radiogroup: só o marcado entra no Tab
+  });
+  const opc = document.getElementById('edicao-opcoes');
+  if (opc) opc.hidden = objetivo !== 'editar';
+  _ajustarObjetivo();
+}
+
+// Setas trocam a opção, como num grupo de rádio nativo.
+function onObjetivoKey(ev) {
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.key)) return;
+  ev.preventDefault();
+  const novo = _objetivoAtual() === 'editar' ? 'transcrever' : 'editar';
+  setObjetivo(novo);
+  document.querySelector(`#overlay .objetivo-switch .mode-opt[data-objetivo="${novo}"]`)?.focus();
+}
+
+// Rótulo do botão e aviso de download de vídeo seguem a escolha.
+function _ajustarObjetivo() {
+  const editar = _objetivoAtual() === 'editar';
+  const tab = typeof _activeModalTab === 'function' ? _activeModalTab() : 'file';
+  const nota = document.getElementById('edicao-nota-url');
+  if (nota) nota.hidden = !(editar && (tab === 'url' || tab === 'batch'));
+  const txBtn = document.getElementById('transcribe-btn');
+  if (!txBtn) return;
+  const ultimo = [...txBtn.childNodes].reverse().find(n => n.nodeType === Node.TEXT_NODE);
+  if (!ultimo) return;
+  const base = ultimo.textContent.replace(/ E EDITAR$/, '');
+  if (!base.startsWith('TRANSCREVER')) return;       // "BAIXAR" não muda
+  ultimo.textContent = editar ? base + ' E EDITAR' : base;
+}
+
+// Pedido de edição para o FormData (vazio = só transcrição).
+function _edicaoDoModal() {
+  if (_objetivoAtual() !== 'editar') return null;
+  return {
+    perfil: document.getElementById('perfil-edicao')?.value || 'adin',
+    ia: !!document.getElementById('pausas-ia')?.checked,
+  };
+}
+
+function _anexarEdicao(fd, edicao) {
+  if (!edicao) return;
+  fd.append('objetivo', 'editar');
+  fd.append('perfil_edicao', edicao.perfil || 'adin');
+  fd.append('pausas_ia', edicao.ia === false ? 'false' : 'true');
 }
 
 // Back-compat shim — old call sites used updateBatchMode(); now route through setModalMode
@@ -2440,7 +2520,7 @@ function updateBatchQualityOptions() {
        <option value="worst">Menor Espaço</option>`;
 }
 
-async function dispatchBatch(urls, model, language, taskType, filterFillers, folder) {
+async function dispatchBatch(urls, model, language, taskType, filterFillers, folder, edicao = null) {
   // Mode now comes from the visual cards (.mode-opt), not a hidden checkbox.
   const downloadOnly = (document.querySelector('#content-batch .mode-opt[aria-checked="true"]')?.dataset.mode === 'download');
   const mediaType    = document.getElementById('batch-media-type')?.value || 'video';
@@ -2460,6 +2540,7 @@ async function dispatchBatch(urls, model, language, taskType, filterFillers, fol
     fd.append('transcribe',     downloadOnly ? 'false' : 'true');
     fd.append('media_type',     mediaType);
     fd.append('quality',        quality);
+    if (!downloadOnly) _anexarEdicao(fd, edicao);
     const r = await fetch('/api/transcribe-batch', { method: 'POST', body: fd });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) { showToast(data.detail || 'Erro ao enfileirar lote.', 'error'); return; }
@@ -2519,6 +2600,7 @@ async function startTranscription() {
   const _folderRes = resolveModalFolder();
   if (!_folderRes.ok) { showToast(_folderRes.error, 'error'); return; }
   const folder = _folderRes.folder;
+  const edicao = _edicaoDoModal();   // lido antes de closeModal (que não reseta, mas por clareza)
 
   if (activeTab === 'url') {
     const mode = _currentModalMode();
@@ -2536,7 +2618,7 @@ async function startTranscription() {
     const taskType      = document.getElementById('task-select').value;
     const filterFillers = document.getElementById('filter-toggle').checked;
     closeModal();
-    await sendUrl(urlVal, model, language, taskType, filterFillers, folder);
+    await sendUrl(urlVal, model, language, taskType, filterFillers, folder, edicao);
     return;
   }
 
@@ -2550,7 +2632,7 @@ async function startTranscription() {
     const taskType      = document.getElementById('task-select')?.value   || 'transcribe';
     const filterFillers = document.getElementById('filter-toggle')?.checked || false;
     closeModal();
-    await dispatchBatch(urls, model, language, taskType, filterFillers, folder);
+    await dispatchBatch(urls, model, language, taskType, filterFillers, folder, edicao);
     return;
   }
 
@@ -2568,7 +2650,7 @@ async function startTranscription() {
 
   // Queue all pending files
   for (const file of pendingFiles) {
-    await sendFile(file, model, language, taskType, filterFillers, folder);
+    await sendFile(file, model, language, taskType, filterFillers, folder, edicao);
   }
   clearPendingFiles();
   // The backend creates the destination folder (and ancestors) synchronously
@@ -2577,7 +2659,7 @@ async function startTranscription() {
   if (folder) loadFolders();
 }
 
-async function sendFile(file, model, language, taskType, filterFillers, folder = '') {
+async function sendFile(file, model, language, taskType, filterFillers, folder = '', edicao = null) {
   const fd = new FormData();
   fd.append('file',           file);
   fd.append('model',          model);
@@ -2585,6 +2667,7 @@ async function sendFile(file, model, language, taskType, filterFillers, folder =
   fd.append('task',           taskType);
   fd.append('filter_fillers', filterFillers ? 'true' : 'false');
   fd.append('folder',         folder);
+  _anexarEdicao(fd, edicao);
 
   showProgress(file.name);   // task_id known only after the POST returns
 
@@ -3158,7 +3241,7 @@ document.addEventListener('scroll', e => {
   _closeAllCustomSelects();
 }, true);
 
-    async function sendUrl(url, model, language, taskType, filterFillers, folder = '') {
+    async function sendUrl(url, model, language, taskType, filterFillers, folder = '', edicao = null) {
         showToast('Baixando e transcrevendo URL...', '');
         try {
             const fd = new FormData();
@@ -3168,6 +3251,7 @@ document.addEventListener('scroll', e => {
             fd.append('task',           taskType);
             fd.append('filter_fillers', filterFillers ? 'true' : 'false');
             fd.append('folder',         folder);
+            _anexarEdicao(fd, edicao);
             const r = await fetch('/api/transcribe-url', { method: 'POST', body: fd });
             let data = {};
             try { data = await r.json(); } catch {}

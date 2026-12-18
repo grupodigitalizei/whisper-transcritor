@@ -210,3 +210,27 @@ def test_validate_transcribe_params(app_iso):
         app_iso._validate_transcribe_params("modelo-fake", "transcribe")
     with pytest.raises(app_iso.HTTPException):
         app_iso._validate_transcribe_params("turbo", "tarefa-fake")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Acesso local sem senha (WHISPER_LOCAL_SEM_SENHA=1)
+# ════════════════════════════════════════════════════════════════════════════
+def test_acesso_local_sem_senha_desligado_por_padrao(monkeypatch):
+    monkeypatch.delenv("WHISPER_LOCAL_SEM_SENHA", raising=False)
+    assert not app._acesso_local_sem_senha("127.0.0.1", {"host": "127.0.0.1:7860"})
+
+
+@pytest.mark.parametrize("cliente,headers,esperado", [
+    ("127.0.0.1", {"host": "127.0.0.1:7860"}, True),
+    ("127.0.0.1", {"host": "localhost:7860"}, True),
+    ("::1", {"host": "[::1]:7860"}, True),
+    # túnel: chega como 127.0.0.1, mas com Host público ou cabeçalho de proxy
+    ("127.0.0.1", {"host": "maquina.tail1234.ts.net"}, False),
+    ("127.0.0.1", {"host": "127.0.0.1:7860", "x-forwarded-for": "203.0.113.9"}, False),
+    ("127.0.0.1", {"host": "127.0.0.1:7860", "tailscale-user-login": "x@y"}, False),
+    ("192.168.0.20", {"host": "127.0.0.1:7860"}, False),
+    (None, {"host": "127.0.0.1:7860"}, False),
+])
+def test_acesso_local_sem_senha_ligado(monkeypatch, cliente, headers, esperado):
+    monkeypatch.setenv("WHISPER_LOCAL_SEM_SENHA", "1")
+    assert app._acesso_local_sem_senha(cliente, headers) is esperado

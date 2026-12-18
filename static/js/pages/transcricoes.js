@@ -430,6 +430,7 @@ function _rowSignature(f) {
     f.id, f.status, f.name, f.date, f.dur, f.mode, f.folder || '',
     f.source || '', f.has_original ? '1' : '0', f.url || '',
     f.visibility || '', selected.has(f.id) ? '1' : '0',
+    f.edicao ? (f.edicao.encerrada ? 'E' : 'A') : '', f.edicao_estado || '',
   ].join('|');
 }
 
@@ -458,6 +459,7 @@ function _buildRowInner(f) {
           ${f.has_original
             ? `<button type="button" class="ftag ftag-orig-ok ftag-clicavel" title="O arquivo de áudio/vídeo original está no Repositório de Mídia — clique para abri-lo lá" onclick="irParaBiblioteca('${jsAttr(f.file)}')"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>Original na Biblioteca</button>`
             : `<span class="ftag ftag-orig-gone" title="Arquivo original foi apagado — a transcrição continua disponível"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>Original apagado</span>`}
+          ${_seloEdicao(f)}
           ${_chipsDeExtras(f)}
         </div>
       </td>
@@ -523,6 +525,15 @@ function _buildRowInner(f) {
               Baixar tudo em ZIP (transcrição + original + extras)
             </div>
             <div class="dd-sep"></div>
+            ${f.status === 'done' && !['preparando', 'pronto'].includes(f.edicao_estado) || (f.edicao && f.edicao.encerrada && f.status === 'done') ? `
+            <div class="dd-item" role="menuitem" tabindex="-1" onclick="prepararEdicao('${jsAttr(f.file)}')">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+              Preparar para edição
+            </div>` : ''}
+            <div class="dd-item" role="menuitem" tabindex="-1" onclick="abrirEditorTexto('${jsAttr(f.file)}')">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+              Editar o vídeo cortando o texto
+            </div>
             <div class="dd-item" role="menuitem" tabindex="-1" onclick="irParaBiblioteca('${jsAttr(f.file)}')">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="14" height="14" rx="2"/><path d="M3 7v12a2 2 0 0 0 2 2h12"/></svg>
               Ver no Repositório de Mídia
@@ -532,6 +543,12 @@ function _buildRowInner(f) {
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${_EXTRA_ICONES[x.label] || _EXTRA_ICONES['Metadados']}</svg>
               Ver ${esc(x.label.toLowerCase())} (baixar dentro)
             </div>`).join('') : ''}
+            <div class="dd-sep"></div>` : ''}
+            ${f.edicao && !f.edicao.encerrada ? `
+            <div class="dd-item" role="menuitem" tabindex="-1" onclick="encerrarEdicao('${jsAttr(f.file)}')">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+              Encerrar a edição
+            </div>
             <div class="dd-sep"></div>` : ''}
             ${f.url ? `
             <div class="dd-item" role="menuitem" tabindex="-1" onclick="openOriginalLink('${jsAttr(f.url)}')">
@@ -1399,6 +1416,67 @@ function dlViewerFile(fmt) {
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(a.href);
+    }
+
+    // Editor nativo (/editor/<arquivo>), na mesma aba: faz parte do Transcritor.
+    function abrirEditorTexto(file) {
+      closeAllDDs();
+      window.location.href = '/editor/' + encodeURIComponent(file);
+    }
+
+    // ── Editor de vídeo: selo na lista e ações do menu ──────────────
+    const _ICONE_TESOURA = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>';
+
+    function _seloEdicao(f) {
+      if (!f.edicao || f.edicao.encerrada) return '';
+      const est = f.edicao_estado;
+      if (est === 'pronto' && f.has_original) {
+        return `<button type="button" class="ftag ftag-edicao-ok ftag-clicavel" title="As palavras já têm o tempo exato — clique para abrir no editor" onclick="abrirEditorTexto('${jsAttr(f.file)}')">${_ICONE_TESOURA}Pronto para editar</button>`;
+      }
+      if (est === 'preparando') {
+        return `<span class="ftag ftag-edicao" title="Acertando o tempo de cada palavra">${_ICONE_TESOURA}Preparando a edição…</span>`;
+      }
+      if (est === 'erro') {
+        return `<button type="button" class="ftag ftag-edicao-erro ftag-clicavel" title="Não deu para preparar — clique para tentar de novo" onclick="prepararEdicao('${jsAttr(f.file)}')">${_ICONE_TESOURA}Erro ao preparar · tentar de novo</button>`;
+      }
+      if (!f.has_original) return '';
+      if (f.status === 'done') {
+        return `<button type="button" class="ftag ftag-edicao ftag-clicavel" title="Ainda não foi preparado — clique para preparar agora" onclick="prepararEdicao('${jsAttr(f.file)}')">${_ICONE_TESOURA}Preparar a edição</button>`;
+      }
+      return `<span class="ftag ftag-edicao" title="Vai ser preparado para edição quando a transcrição terminar">${_ICONE_TESOURA}Para editar</span>`;
+    }
+
+    async function prepararEdicao(file) {
+      closeAllDDs();
+      try {
+        const r = await fetch('/api/edicao/' + encodeURIComponent(file) + '/preparar', { method: 'POST' });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) { showToast(d.detail || 'Não deu para preparar para edição.', 'error'); return; }
+        showToast('Preparando para edição. Leva uns 3 segundos por minuto de áudio.', 'success');
+        await loadHistory();
+      } catch {
+        showToast('Erro de rede ao preparar para edição.', 'error');
+      }
+    }
+
+    async function encerrarEdicao(file) {
+      closeAllDDs();
+      const ok = await showConfirm({
+        title: 'Encerrar a edição?',
+        message: 'O original volta a poder ser apagado pela limpeza de arquivos antigos. '
+          + 'As palavras preparadas continuam salvas, e dá para preparar de novo depois.',
+        confirmText: 'Encerrar',
+      });
+      if (!ok) return;
+      try {
+        const r = await fetch('/api/edicao/' + encodeURIComponent(file) + '/encerrar', { method: 'POST' });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) { showToast(d.detail || 'Não deu para encerrar a edição.', 'error'); return; }
+        showToast('Edição encerrada.', 'success');
+        await loadHistory();
+      } catch {
+        showToast('Erro de rede ao encerrar a edição.', 'error');
+      }
     }
 
     // Transcrições -> Biblioteca: a Biblioteca é outra página; ela mesma abre o

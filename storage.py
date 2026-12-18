@@ -435,7 +435,7 @@ def sobras() -> list:
                  "public_folders.json", "uploads", "results", "social", "carousels",
                  "videos", "api_keys.json", "api_jobs.json", "webhooks.json",
                  "webhook_deliveries.json", "app.log", "server.out", "kb_folders.json",
-                 "roteiros"}
+                 "roteiros", "edicao"}
     out = []
     for nome in _listar(DATA_DIR):
         if nome in esperados or nome.startswith("."):

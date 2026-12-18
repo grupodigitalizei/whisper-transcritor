@@ -1016,11 +1016,28 @@ async function transcribeSelectedMedia() {
   });
   if (!escolha) return;
 
+  const temVideo = alvos.some(m => m.type === 'video');
+  const objetivo = await showChoice({
+    title: 'O que você quer?',
+    message: 'Para editar, as palavras ganham o tempo exato e o original fica protegido da limpeza até você encerrar a edição.',
+    iconKind: 'info',
+    choices: [
+      { value: 'transcrever', label: 'Só a transcrição', description: 'Texto, legenda e tempos',
+        icon: `<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>` },
+      { value: 'editar', label: temVideo ? 'Transcrever e editar o vídeo' : 'Transcrever e editar o áudio',
+        description: 'Já deixa pronto para cortar pelo texto, mantendo os respiros',
+        icon: `<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/>` },
+    ],
+  });
+  if (!objetivo) return;
+
   try {
     const fd = new FormData();
     fd.append('files', alvos.map(m => m.file).join('\n'));
     fd.append('model', escolha);
     fd.append('language', 'pt');
+    if (objetivo === 'editar') _anexarEdicao(fd, { perfil: 'adin', ia: true });
+    else fd.append('objetivo', 'transcrever');   // escolha explícita: tira um pedido antigo
     const r = await fetch('/api/transcribe-existing', { method: 'POST', body: fd });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { showToast(d.detail || 'Não foi possível transcrever.', 'error'); return; }

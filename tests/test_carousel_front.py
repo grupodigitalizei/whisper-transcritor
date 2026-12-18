@@ -62,7 +62,7 @@ def test_pagina_registrada_no_roteamento():
     assert re.search(r"'carrosseis':\s*'/carrosseis'", _ler("static/js/common.js"))
     grupo = [g for g in app._NAV if g["label"] == "Criar"][0]
     assert grupo["empty_for_public"] is False
-    assert [i["tab"] for i in grupo["items"]] == ["carousel", "scripts"]
+    assert [i["tab"] for i in grupo["items"]] == ["carousel", "scripts", "editor"]
     assert not any(i["admin_only"] for i in grupo["items"])
 
 

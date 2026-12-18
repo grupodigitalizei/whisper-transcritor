@@ -440,6 +440,10 @@
     .ftag-url       { background:var(--blue-50);   color:var(--blue-dk); }
     .ftag-orig-ok   { background:var(--ok-bg);          color:var(--ok-fg); }
     .ftag-orig-gone { background:var(--warn-bg);          color:var(--warn-fg); }
+    /* Editor de vídeo: estado da preparação */
+    .ftag-edicao      { background:var(--blue-50); color:var(--blue-dk); }
+    .ftag-edicao-ok   { background:var(--ok-bg);   color:var(--ok-fg); }
+    .ftag-edicao-erro { background:var(--warn-bg); color:var(--warn-fg); }
 
     /* CHECKBOX */
     /* 20x20 + gap >=4px em volta atende a exceção de espaçamento do WCAG 2.5.8;
@@ -559,6 +563,20 @@
     @media (max-width:480px) {
       .mode-switch { flex-direction:column; }
     }
+
+    /* Campos de transcrição: o mesmo respiro de 18px do resto do modal. Sem isto
+       (era display:block) modelo, idioma e pasta ficavam colados um no outro. */
+    #transcribe-fields { display:flex; flex-direction:column; gap:18px; }
+
+    /* "O que você quer?" — só transcrição ou transcrição + editor de vídeo */
+    .objetivo-bloco { display:flex; flex-direction:column; }
+    .objetivo-switch { margin-bottom:0; }
+    .edicao-opcoes { display:flex; flex-direction:column; gap:14px;
+                     margin-top:12px; padding:14px; border-radius:var(--r-md);
+                     background:var(--slate-50); border:1px solid var(--slate-200); }
+    .edicao-opcoes[hidden] { display:none; }
+    .edicao-opcoes .toggle-row { margin:0; }
+    .edicao-nota { font-size:12px; color:var(--slate-600); line-height:1.45; margin:0; }
 
     /* SEGMENTED TABS */
     .seg-tabs { display:flex; gap:3px; background:var(--slate-100); border-radius:var(--r-sm); padding:3px; }
@@ -2680,6 +2698,8 @@ body[data-role="public"] .nav-group-label.group-empty-for-public { display: none
               color: var(--slate-800); cursor: pointer; }
 .send-check input { width: 22px; height: 22px; flex: none; }
 .send-two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.send-two[hidden] { display: none; }
+.send-check-alinhado { align-self: end; }
 .send-submit { min-height: 48px; width: 100%; font-size: 15px; }
 .send-list { padding: 8px 16px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .send-empty { font-size: 13px; color: var(--slate-500); padding: 8px 0; }
